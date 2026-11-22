@@ -33,7 +33,7 @@ Confirmed 2026-11-18: an injected `app.stop` failure in `WebAppJob.cleanup` (`sr
 
 ### Release (REL)
 
-- [ ] **REL-07**: Release 1.8.1 passes its gates: fail-before/pass-after regressions for ARR and WEB, full test suite, whole-tree `ruff check src/python/`, release CI; dependency work limited to triage and justified fixes: open Dependabot alerts and PRs triaged and surfaced to the owner before the tag, only justified fixes rolled in.
+- [x] **REL-07**: Release 1.8.1 passes its gates: fail-before/pass-after regressions for ARR and WEB, full test suite, whole-tree `ruff check src/python/`, release CI; dependency work limited to triage and justified fixes: open Dependabot alerts and PRs triaged and surfaced to the owner before the tag, only justified fixes rolled in.
 - [ ] **REL-08**: The 1.8.1 release image is smoke-tested by digest (setup, queue completion check with a whitespace-padded key, stop/restart), then deployed to NAS production using that exact smoke-tested image digest (`:1.8.1@sha256:…`), followed by a successful scan and queue check and owner confirmation.
 
 ## Future Requirements
@@ -70,7 +70,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | ARR-03 | Phase 128 | Complete |
 | WEB-01 | Phase 129 | Complete |
 | WEB-02 | Phase 129 | Complete |
-| REL-07 | Phase 130 | Pending |
+| REL-07 | Phase 130 | Complete |
 | REL-08 | Phase 130 | Pending |
 
 **Coverage:**
