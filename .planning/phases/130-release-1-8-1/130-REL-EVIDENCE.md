@@ -499,3 +499,16 @@ Production fingerprint (read-only, before):
 `34470550b27f231b8acd67543e3336aaa4b3a131e2e099aaeb7408370d0dca39 ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f15865d7d9f68f8d8d42e8daccbe49f6fe888f3b1e3c1fe4fe4879aa7 2026-11-20T00:25:51.31866987Z running`
 
 `docker compose stop wud` -> `Container wud Stopped`; after: `exited 2026-11-22T20:40:34.716633538Z`.
+
+## Merge and tag
+
+Pre-merge re-read (immediately before the merge command):
+`gh pr view 157` -> `OPEN MERGEABLE CLEAN 37486d57f60ac719341f9d795467d2578aa7ee75`;
+`gh pr checks 157` -> 13 pass, 5 skipping (tag-only publish jobs), 0 fail, 0 pending;
+`git rev-parse origin/release/1.8.1` -> `37486d57f60ac719341f9d795467d2578aa7ee75` (= RELEASE_HEAD).
+
+`gh pr merge 157 --merge --match-head-commit 37486d57f60ac719341f9d795467d2578aa7ee75 --subject "Merge 1.8.1 release (#157)"` -> MERGED.
+
+MERGE_SHA=f94fc0a85ca61bd7d2d406db286ed8bcace1aeb8 (from `gh pr view 157 --json mergeCommit`)
+Parents: `9d89848c68e670a03c97331eca612f932003c933 37486d57f60ac719341f9d795467d2578aa7ee75` (two parents; second = RELEASE_HEAD).
+`origin/main` = MERGE_SHA after fetch (ancestor check OK).
