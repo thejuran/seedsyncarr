@@ -620,3 +620,24 @@ All nine checks pass on the exact published 1.8.1 digest
 SMOKE_IMAGE_ID `sha256:ad6ffe67ad4943826ea94d28de1c5a05b33208039c75434674194d17282b787d`).
 Sandbox wiring proven back at its exact pre-smoke values (six fields `SAME`), no copy of the
 production Radarr key left in the sandbox, sandbox left on 1.8.1. Production unchanged (P0 to P3).
+
+### Production probe readiness (read-only, for checkpoint 2)
+
+Host 2026-11-22T21:10:59Z. Three single-field GET reads of production's own API on the NAS
+(`http://localhost:8800/server/config/get`), each `curl --fail --max-time 15` under
+`set -o pipefail` with one type-asserting `jq -er` filter; the full response was never printed or
+stored.
+
+```
+read1 .autoqueue.enabled:                  rc=0 out=true
+read2 .autoqueue.patterns_only:            rc=0 out=false
+read3 .sonarr.enabled .radarr.enabled:     rc=0 out=true true
+production: 34470550b27f... ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f15865d7d9f68f8d8d42e8daccbe49f6fe888f3b1e3c1fe4fe4879aa7 2026-11-20T00:25:51.31866987Z running
+```
+
+Sonarr on, Radarr on, automatic queueing on, not limited to patterns.
+
+PROD_PROBE_READY=yes
+
+These reads changed nothing in production and created nothing on the seedbox. Snapshot only:
+Plan 06 reads the same settings again immediately before creating the placeholder.
