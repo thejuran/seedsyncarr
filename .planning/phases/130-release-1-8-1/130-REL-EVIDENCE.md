@@ -469,3 +469,33 @@ release date in CHANGELOG (2026-11-22) equals today, so no date commit or extra 
 `RELEASE_HEAD` from Plan 03 stands.
 
 OWNER_DECISION=approve
+
+## Dependabot re-check at tag time (D-07): pre-merge
+
+Observed 2026-11-22T20:40:10Z, before `gh pr merge`:
+
+```
+open alerts: 5
+108 soupsieve medium runtime
+109 soupsieve high runtime
+110 minimatch medium development
+111 soupsieve medium runtime
+112 soupsieve high runtime
+Dependabot PRs (7): #154, #153, #151, #149, #147, #146, #145
+```
+
+Identical to the 130-01 snapshot and the 130-03 pre-push re-check. No alert on a runtime/shipped
+dependency outside what 1.8.1 addresses (soupsieve #108/#109/#111/#112 are fixed by the release;
+#110 left open by owner decision). No stop.
+
+## wud pause (D-18)
+
+Before: `running 2026-11-20T00:27:05.111882591Z`. Trigger variable names only:
+WUD_TRIGGER_DOCKERCOMPOSE_LOCAL_DRYRUN, WUD_TRIGGER_DOCKERCOMPOSE_LOCAL_FILE,
+WUD_TRIGGER_DOCKERCOMPOSE_LOCAL_PRUNE, WUD_TRIGGER_DOCKERCOMPOSE_V5TEST_DRYRUN,
+WUD_TRIGGER_DOCKERCOMPOSE_V5TEST_FILE, WUD_TRIGGER_DOCKERCOMPOSE_V5TEST_PRUNE.
+
+Production fingerprint (read-only, before):
+`34470550b27f231b8acd67543e3336aaa4b3a131e2e099aaeb7408370d0dca39 ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f15865d7d9f68f8d8d42e8daccbe49f6fe888f3b1e3c1fe4fe4879aa7 2026-11-20T00:25:51.31866987Z running`
+
+`docker compose stop wud` -> `Container wud Stopped`; after: `exited 2026-11-22T20:40:34.716633538Z`.
