@@ -534,3 +534,94 @@ TAG_TARGET=f94fc0a85ca61bd7d2d406db286ed8bcace1aeb8 (MERGE_SHA from the PR recor
 `git tag -a v1.8.1 -m "SeedSyncarr 1.8.1 - Arr key and shutdown fixes" f94fc0a8…`
 `git cat-file -t v1.8.1` -> `tag`; `git rev-parse v1.8.1^{commit}` -> `f94fc0a85ca61bd7d2d406db286ed8bcace1aeb8`
 `git push origin v1.8.1` -> `[new tag] v1.8.1 -> v1.8.1`; remote tag object `d3df04e33dcd00aad5ab11633487c0ea07092173`.
+
+## Tag CI and publish verification (130-04 Task 3)
+
+Tag CI run: https://github.com/thejuran/seedsyncarr/actions/runs/45068049498 (`v1.8.1`, head f94fc0a8), `gh run watch --exit-status` -> 0. Jobs:
+
+```
+success Angular unit tests
+success Lint (Python)
+success Release metadata verifier tests
+success Verify release metadata
+success Verify Python package
+success Lint (Angular)
+success Python unit tests
+success Build Docker Image
+success End-to-end tests on Docker Image (amd64)
+success End-to-end tests on Docker Image (arm64)
+success Publish Docker Image
+success Publish Documentation
+success Publish to PyPI
+skipped Publish Docker Image (:dev)
+success Publish GitHub Release
+```
+
+### GHCR digest
+
+Method A (`docker buildx imagetools inspect ghcr.io/thejuran/seedsyncarr:1.8.1`): index `sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba`; linux/amd64 `sha256:09a218b3d9396ce0e2420f54640c836639ffb7baa8f866f5791c76a83b6d8894`, linux/arm64 `sha256:304e888cfe506b60e265629abb113520d70c10bb3b3e89ab851e451870e2e958`, plus one attestation manifest.
+Method B (anonymous pull token, not recorded; `curl -I` of `/v2/thejuran/seedsyncarr/manifests/1.8.1` with the OCI index Accept header): `docker-content-digest: sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba`. Methods agree.
+
+RELEASE_DIGEST=sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba
+
+`:latest`: index digest `sha256:49275e37b7e35d38c4b85ad2fb730821f6e340382e59fecefa356c0e846ef043` (differs at index level, as in 1.8.0: attestation manifests), but its per-platform manifests are the same `09a218b3…` (amd64) and `304e888c…` (arm64) as `:1.8.1`.
+
+### GitHub release
+
+`v1.8.1 — SeedSyncarr | v1.8.1 | https://github.com/thejuran/seedsyncarr/releases/tag/v1.8.1 | draft=false pre=false`; body contains `blob/v1.8.1/CHANGELOG.md`: true; contains `{{VERSION}}`: false.
+
+### PyPI
+
+Clean venv (`/opt/homebrew/bin/python3.12 -m venv`, scratch dir), `pip install --no-cache-dir seedsyncarr==1.8.1` on first try:
+INSTALL_EXIT=0
+`pip show seedsyncarr` -> `Name: seedsyncarr` / `Version: 1.8.1`
+
+### Published image contents (D-03, D-04, D-05)
+
+`docker run --rm --entrypoint sh ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764… -c 'pip list | grep -iE "soupsieve|beautifulsoup|webtest|paste|pytz"; python3 -c "import soupsieve"'`:
+
+```
+Paste              3.10.1
+pytz               2026.5
+ModuleNotFoundError: No module named 'soupsieve'
+```
+
+Matches what the owner was told.
+
+### Bundle version-only check: published 1.8.1 vs published 1.8.0
+
+OLD = `/app/html` from `ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f…`; NEW = `/app/html` from `ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764…` (`docker create` + `docker cp`, scratch dir outside the repo). Same fixed pairing script as Plan 03:
+
+```
+manifest old=21 new=21
+SAME=19
+CHANGED=index.html
+OLD_ONLY=main-PNOY3NS3.js
+NEW_ONLY=main-IUJV4FYG.js
+OLD_MAIN=main-PNOY3NS3.js bytes=592784
+NEW_MAIN=main-IUJV4FYG.js bytes=592784
+diff offset=810 old=60 new=61
+cmp normalized main exit=0
+cmp normalized index exit=1
+RULE_FAIL rule5 normalized index differs
+```
+
+Rules 1-4 pass as written (one differing byte, `1.8.0` -> `1.8.1`). Rule 5 fails as written for the same reason as in Plan 03, and is evaluated under the same narrowly scoped exception
+the owner was shown at the 130-04 checkpoint (only the CSP sha256 of the first inline loader
+script may differ, recomputed from both files). Exception checker (inline scripts and CSP hashes
+recomputed from each file; loader equal after name mapping; second inline script identical;
+exactly one CSP hash differs and it is the loader's; full index byte-identical after mapping name
+and that hash back):
+
+```
+RULE5_EXCEPTION ok old_hash=YfYMCWXRDftdQRERu89sZc+aoYHCHgh2z5zmg8GktJc= new_hash=4GfT9xUl0t4kuYbns0ZgR+hF//73QnZXVhi2jZeexK4= cmp_exit=0
+```
+
+The published main file name and loader hash are identical to the Plan 03 local build, so the published UI is what was gated.
+
+BUNDLE_VERSION_ONLY same=19 main=main-PNOY3NS3.js:main-IUJV4FYG.js bytes_changed=1
+
+### NAS after publish
+
+wud `exited`; production fingerprint unchanged
+(`34470550b27f… ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f… 2026-11-20T00:25:51.31866987Z running`).
