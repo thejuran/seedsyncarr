@@ -3,15 +3,15 @@ gsd_state_version: 1.0
 milestone: v1.8.1
 milestone_name: Configuration and Shutdown Correctness
 status: executing
-stopped_at: Completed 130-02-PLAN.md
-last_updated: "2026-11-22T20:05:00.000Z"
-last_activity: "2026-11-22 -- 130-02 complete (minimatch #110 left open by owner decision, UI bundle identical to 1.8.0)"
+stopped_at: Completed 130-03-PLAN.md
+last_updated: "2026-11-22T20:35:00.000Z"
+last_activity: "2026-11-22 -- 130-03 complete (release PR #157 open, CI and CodeQL green on RELEASE_HEAD 37486d57; nothing merged or tagged)"
 progress:
   total_phases: 5
   completed_phases: 3
   total_plans: 13
-  completed_plans: 9
-  percent: 69
+  completed_plans: 10
+  percent: 77
 ---
 
 # Project State
@@ -26,9 +26,9 @@ See: .planning/PROJECT.md (updated 2026-11-18)
 ## Current Position
 
 Phase: 130 (release-1-8-1) — EXECUTING
-Plan: 3 of 6
+Plan: 4 of 6
 Status: Executing Phase 130
-Last activity: 2026-11-22 -- 130-02 complete (minimatch #110 left open by owner decision, UI bundle identical to 1.8.0)
+Last activity: 2026-11-22 -- 130-03 complete (release PR #157 open, CI and CodeQL green on RELEASE_HEAD 37486d57; nothing merged or tagged)
 
 ## Accumulated Context
 
@@ -64,6 +64,8 @@ Last activity: 2026-11-22 -- 130-02 complete (minimatch #110 left open by owner 
 ### Decisions
 
 Decisions are logged in PROJECT.md Key Decisions table.
+
+**Phase 130-03 (2026-11-22): bundle check rule 5 met under a narrow exception.** The only extra `index.html` difference allowed is the CSP sha256 of the inline loader script, which names the renamed main file; recomputed and shown to match, index byte-identical to 1.8.0 after mapping name and hash back. Orchestrator technical call; flagged for the owner at the 130-04 checkpoint.
 
 **Phase 123 GAP-2 (2026-10-26): owner approved one exception to success criterion 4 ("no new sleeps").** The bounded reap wait in `Lftp.exit()` (≤2.0 s, 0.05 s polls, injectable) runs only when pexpect's forced close fails, never on a normal shutdown. Gate 5b in 123-15 must list exactly that one line.
 
@@ -205,9 +207,9 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 
 ## Session Continuity
 
-Last session: 2026-11-22T20:00:11.508Z
-Stopped at: Completed 130-02-PLAN.md
-Next action: Execute 130-03 on release/1.8.1.
+Last session: 2026-11-22T20:34:31.851Z
+Stopped at: Completed 130-03-PLAN.md
+Next action: Execute 130-04 (pre-tag owner checkpoint: notes, dependency list, CI on RELEASE_HEAD 37486d57, bundle rule 5 exception).
 
 **Prior session (2026-10-28):** Completed 126-06-PLAN.md -- production deployed to :1.8.0@sha256:6e8d453f...4879aa7 by digest, clean recovery confirmed, owner verbatim 'confirmed'. Phase 126 complete; v1.8.0 Reliability milestone (Phases 121-126, 13/13 requirements) fully delivered.
 
