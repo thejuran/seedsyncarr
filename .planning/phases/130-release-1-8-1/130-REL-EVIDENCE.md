@@ -447,3 +447,25 @@ RELEASE_HEAD=37486d57f60ac719341f9d795467d2578aa7ee75
 `gh pr checks 157`: 13 pass, 5 skipping, 0 failing, 0 pending.
 
 Safety: `git ls-remote --heads origin main` = `9d89848c68e670a03c97331eca612f932003c933` (the #156 merge, unchanged); `git tag -l v1.8.1` and `git ls-remote --tags origin v1.8.1` print nothing. Nothing merged, nothing tagged. This commit and the ones after it are planning-only and stay local; Plan 04 carries them to `main` after the merge.
+
+## Owner decision (Plan 130-04 Task 1, 2026-11-22)
+
+Verbatim (2026-11-22): "Approve as drafted"
+
+How it was given: the owner answered a question dialog (AskUserQuestion) put by the
+orchestrator in the owner's own session, presenting the Task 1 packet (readiness, CHANGELOG and
+release notes, D-07 dependency list including the D-03 correction and the three-way exposure
+statement, the minimatch decline, the bundle rule-5 CSP loader-hash exception, the secret-save
+wording question, the sandbox plan with the Radarr key copy-then-remove, wud pause, and
+irreversibility). The 130-04 executor correctly refused to act on a relayed approval
+(T-130-17), so the orchestrator, which received the owner's answer directly, runs Tasks 2 and 3
+itself under this record.
+
+Interpretation: approve publishing 1.8.1 **as drafted**. The secret-save CHANGELOG line is left out
+(the owner chose "as drafted" over "approve + add line"). Authorizes: pause wud, merge PR #157
+keeping history bound to `RELEASE_HEAD`, tag `v1.8.1` (publishes the Docker image as `1.8.1` and
+`latest`, a GitHub release, and PyPI 1.8.1). Production is not changed by this decision. The
+release date in CHANGELOG (2026-11-22) equals today, so no date commit or extra push is needed;
+`RELEASE_HEAD` from Plan 03 stands.
+
+OWNER_DECISION=approve
