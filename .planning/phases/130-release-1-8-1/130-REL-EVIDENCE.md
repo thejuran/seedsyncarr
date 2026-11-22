@@ -512,3 +512,25 @@ Pre-merge re-read (immediately before the merge command):
 MERGE_SHA=f94fc0a85ca61bd7d2d406db286ed8bcace1aeb8 (from `gh pr view 157 --json mergeCommit`)
 Parents: `9d89848c68e670a03c97331eca612f932003c933 37486d57f60ac719341f9d795467d2578aa7ee75` (two parents; second = RELEASE_HEAD).
 `origin/main` = MERGE_SHA after fetch (ancestor check OK).
+
+## Dependabot re-check after merge
+
+```
+poll 1 2026-11-22T20:41:20Z open=[108 soupsieve medium runtime;109 soupsieve high runtime;110 minimatch medium development;111 soupsieve medium runtime;112 soupsieve high runtime;] soupsieve_open=4
+poll 2 2026-11-22T20:43:21Z open=[110 minimatch medium development;] soupsieve_open=0
+```
+
+Soupsieve alerts #108, #109, #111, #112 closed after GitHub re-scanned main. Remaining open: #110
+minimatch (dev-only; left open by owner decision in 130-02). No new alert. Dependabot PR #151:
+CLOSED by Dependabot itself (main resolves a newer fixed version). #154, #153, #149, #147, #146, #145
+left open as decided.
+
+## Tag
+
+Pre-tag: wud `exited`; production fingerprint unchanged
+(`34470550b27f… ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f… 2026-11-20T00:25:51.31866987Z running`).
+
+TAG_TARGET=f94fc0a85ca61bd7d2d406db286ed8bcace1aeb8 (MERGE_SHA from the PR record, not local main)
+`git tag -a v1.8.1 -m "SeedSyncarr 1.8.1 - Arr key and shutdown fixes" f94fc0a8…`
+`git cat-file -t v1.8.1` -> `tag`; `git rev-parse v1.8.1^{commit}` -> `f94fc0a85ca61bd7d2d406db286ed8bcace1aeb8`
+`git push origin v1.8.1` -> `[new tag] v1.8.1 -> v1.8.1`; remote tag object `d3df04e33dcd00aad5ab11633487c0ea07092173`.
