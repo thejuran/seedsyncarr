@@ -419,3 +419,31 @@ BUNDLE_VERSION_ONLY same=19 main=main-PNOY3NS3.js:main-IUJV4FYG.js bytes_changed
 - Open Dependabot PRs: #154, #153, #151, #149, #147, #146, #145. 7 PRs.
 
 Identical to the Plan 01 snapshot. No new alert or PR, so there is no new owner item. The soupsieve alerts close only after the release merges to `main`.
+
+### CI
+
+Branch pushed with `git push -u origin release/1.8.1`. PR [#157](https://github.com/thejuran/seedsyncarr/pull/157) opened into `main` (`gh pr create --base main --head release/1.8.1 --title "Release 1.8.1"`; body = `release-notes.md` with `{{VERSION}}` replaced by `1.8.1`, plus the Claude Code attribution line).
+
+RELEASE_HEAD=37486d57f60ac719341f9d795467d2578aa7ee75
+
+`git rev-parse origin/release/1.8.1` and `gh pr view release/1.8.1 --json headRefOid` both equal `RELEASE_HEAD`. Every result below is for `RELEASE_HEAD`.
+
+- **CI run:** https://github.com/thejuran/seedsyncarr/actions/runs/45065188386 (conclusion `success`; `gh run watch 45065188386 --exit-status` exited 0)
+- **CodeQL run:** https://github.com/thejuran/seedsyncarr/actions/runs/45065184510 (conclusion `success`; `Analyze (actions)`, `Analyze (javascript-typescript)` and `Analyze (python)` all pass)
+
+| Gate job | Conclusion |
+|----------|------------|
+| Release metadata verifier tests | success |
+| Python unit tests | success |
+| Angular unit tests | success |
+| Lint (Python) | success |
+| Verify Python package | success |
+| Lint (Angular) | success |
+| Build Docker Image | success |
+| End-to-end tests on Docker Image (amd64) | success |
+| Verify release metadata | success |
+| Publish Docker Image / Publish to PyPI / Publish Documentation / Publish GitHub Release / Publish Docker Image (:dev) | skipped (PR, not a tag push; expected) |
+
+`gh pr checks 157`: 13 pass, 5 skipping, 0 failing, 0 pending.
+
+Safety: `git ls-remote --heads origin main` = `9d89848c68e670a03c97331eca612f932003c933` (the #156 merge, unchanged); `git tag -l v1.8.1` and `git ls-remote --tags origin v1.8.1` print nothing. Nothing merged, nothing tagged. This commit and the ones after it are planning-only and stay local; Plan 04 carries them to `main` after the merge.
