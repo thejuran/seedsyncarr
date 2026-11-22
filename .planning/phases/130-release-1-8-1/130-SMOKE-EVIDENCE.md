@@ -344,3 +344,279 @@ Verdict, real transfer: **PASS**
 Host 2026-11-22T21:05:18Z:
 `34470550b27f231b8acd67543e3336aaa4b3a131e2e099aaeb7408370d0dca39 ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f15865d7d9f68f8d8d42e8daccbe49f6fe888f3b1e3c1fe4fe4879aa7 2026-11-20T00:25:51.31866987Z running`
 (equals P0). wud: exited.
+
+### Container stop and start (D-10, Phase 129 D-08)
+
+Marker host 2026-11-22T21:06:15Z (app-log local 16:06:15). `sudo /usr/local/bin/docker stop seedsyncarr-test`
+issued at about 21:06:16Z:
+
+```
+stop duration: about 3.6 s (stop issued ~21:06:16Z after a 1 s sleep past the marker; .State.FinishedAt 21:06:19.588Z;
+               SIGTERM logged 16:06:16.992, Exited successfully 16:06:19.392). `bc` is not installed on the NAS, so the
+               in-script subtraction printed nothing; the duration is derived from the two timestamps. Under 10 s.
+ExitCode=0 OOMKilled=false Status=exited FinishedAt=2026-11-22T21:06:19.588406894Z
+```
+
+Shutdown sequence, identical in `docker logs` (stdout+stderr) and the app log file, in order:
+
+```
+2026-11-22 16:06:16,992 - INFO - seedsyncarr (MainProcess/MainThread) - Caught signal SIGTERM
+2026-11-22 16:06:16,993 - INFO - seedsyncarr (MainProcess/MainThread) - Exiting Seedsyncarr
+2026-11-22 16:06:17,916 - INFO - seedsyncarr.Controller (MainProcess/ControllerJob) - Exited controller
+2026-11-22 16:06:19,392 - INFO - seedsyncarr (MainProcess/MainThread) - Exited successfully
+```
+
+Start (host 21:06:29Z): `StartedAt=2026-11-22T21:06:31.439559531Z` (epoch 1795381591).
+
+```
+2026-11-22 16:06:39,718 - INFO - seedsyncarr (MainProcess/MainThread) - Starting SeedSyncarr
+up+scan after 4 polls: {"up":true,"err":null,"scan_failed":false,"scan_time":"1795381600.356863"}   (>= 1795381591)
+```
+
+Forbidden strings since the marker (app log 13 lines, container log 20 lines):
+
+| String | app log | container log |
+|---|---|---|
+| `Error stopping web app during web service cleanup` | 0 | 0 |
+| `Error stopping web server during web service cleanup` | 0 | 0 |
+| `Error joining web server thread during web service cleanup` | 0 | 0 |
+| `Web server did not stop within 5.0 seconds; continuing shutdown` | 0 | 0 |
+| `Address already in use` | 0 | 0 |
+| `Errno 98` | 0 | 0 |
+| `Exception in thread` | 0 | 0 |
+| `Traceback` | 0 | 0 |
+
+No other WARNING/ERROR line in the window (the two `[SECURITY] No API token` start-up warnings
+excluded; the sandbox has no api_token by design).
+
+Verdict, container stop and start: **PASS**
+
+### In-app restart (D-10, Phase 129 port-release path)
+
+`StartedAt` before: `2026-11-22T21:06:31.439559531Z`. Marker host 2026-11-22T21:06:56Z (local
+16:06:56). `curl -X POST http://127.0.0.1:8801/server/command/restart` -> `HTTP=200` (restart
+epoch 1795381617).
+
+```
+2026-11-22 16:06:57,758 - INFO - seedsyncarr.ServerActionHandler (MainProcess/worker 2) - Received a restart action
+2026-11-22 16:06:57,849 - INFO - seedsyncarr (MainProcess/MainThread) - Exiting Seedsyncarr
+2026-11-22 16:07:02,403 - INFO - seedsyncarr.Controller (MainProcess/ControllerJob) - Exited controller
+2026-11-22 16:07:03,069 - INFO - seedsyncarr (MainProcess/MainThread) - Restarting (auto=False, reset=False, consecutive=0/3)...
+2026-11-22 16:07:03,074 - INFO - seedsyncarr (MainProcess/MainThread) - Starting SeedSyncarr
+```
+
+(The same five lines appear in `docker logs` and in the app log file.)
+
+```
+up+scan after 3 polls: {"up":true,"err":null,"scan_failed":false,"scan_time":"1795381623.690024"}   (>= 1795381617)
+later scan (host 21:07:41Z): {"up":true,"scan_failed":false,"scan_time":"1795381653.69093"}
+StartedAt after: 2026-11-22T21:06:31.439559531Z  -> unchanged; RestartCount=0; Status=running
+```
+
+Docker did not restart the container; the process restarted itself and the status endpoint
+answered up again on the same port (8801 on the host, 8800 in the container), so the old web
+server released its port before the new one bound.
+
+Forbidden strings since the marker (app log 12 lines, container log 15 lines):
+
+| String | app log | container log |
+|---|---|---|
+| `Error stopping web app during web service cleanup` | 0 | 0 |
+| `Error stopping web server during web service cleanup` | 0 | 0 |
+| `Error joining web server thread during web service cleanup` | 0 | 0 |
+| `Web server did not stop within 5.0 seconds; continuing shutdown` | 0 | 0 |
+| `Address already in use` | 0 | 0 |
+| `Errno 98` | 0 | 0 |
+| `Exception in thread` | 0 | 0 |
+| `Traceback` | 0 | 0 |
+
+Verdict, in-app restart: **PASS**
+
+### Stored trimmed (count-only)
+
+Encryption at rest is off on the sandbox. Host 2026-11-22T21:07:26Z, `settings.cfg` last
+written 16:07:02 local (by the in-app restart). Each on-disk key value extracted from its own
+section into a 0600 temp file, compared with the clean key file, temp files removed:
+
+```
+on-disk sonarr key: len=32 expected_len=32 sha256 SAME
+on-disk radarr key: len=32 expected_len=32 sha256 SAME
+```
+
+Both keys are stored without the padding. After both restarts, Test Connection once each:
+
+```
+sonarr test-connection: {"success":true,"version":"4.0.20.3014"}
+radarr test-connection: {"success":true,"version":"7.0.3.10918"}
+```
+
+### No secrets in a fresh start's log
+
+Host 2026-11-22T21:07:49Z, temp dir (mode 700) inside the capture dir:
+
+```
+$ sudo /usr/local/bin/docker run --rm -i --read-only --network none --cap-drop ALL --user 1026:100 \
+    -v /volume1/docker/v5test/seedsyncarr:/c:ro --entrypoint python3 -w /app/python \
+    ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba - \
+    < 126-extract_secrets.py > "$T/values" 2> "$T/fields"
+extractor rc=0
+FIELDS General.webhook_secret Lftp.remote_password Sonarr.sonarr_api_key Radarr.radarr_api_key N=4 LINES=4
+values: wc -l=4
+$ sudo /usr/local/bin/docker logs seedsyncarr-test --since 2026-11-22T21:06:31Z > "$T/log" 2>&1   # step 1 start
+log lines=37 ; "Config ready at" count=1
+$ grep -cFf "$T/values" "$T/log"
+0   (grep rc=1)
+```
+
+Temp dir removed (confirmed). The log covers the container start and the in-app restart.
+
+Verdict, no secrets in log: **PASS**
+
+### Teardown and exact restore (D-11)
+
+**(a) First teardown run** (host 2026-11-22T21:08:07Z):
+
+```
+$ bash 130-teardown.sh <D>
+WAIT server/status ok
+IMAGE current=ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba
+RESTORED sonarr_url ok
+RESTORED sonarr_enabled ok (not set this session)
+RESTORED radarr_url DISK_CLEAR_REQUIRED (original was empty; the API cannot clear it)
+RESTORED radarr_enabled ok
+RESTORED sonarr_api_key ok
+RESTORED radarr_api_key DISK_CLEAR_REQUIRED (original was empty; the API cannot clear it)
+REMOVED synth roots count=2 refused=0
+REMOVED probe containers count=0 refused=0
+REMOVED probe dirs count=0 refused=0
+SANDBOX_RESTORED PENDING_DISK_CLEAR radarr_url,radarr_api_key
+rc=3
+```
+
+No `FAIL` or `REFUSED` line. Listing after the run: `sonarr_key.l0`, `radarr_key.l0`,
+`sonarr_v4.key`, `radarr.key`, `state.env`, `l0.fingerprint` all present, mode 600.
+
+**(b) On-disk clear** of exactly `radarr_url` and `radarr_api_key` (host 21:08:34Z to 21:08:55Z):
+the empty form was taken from the sandbox's own earlier settings files (`radarr_url = ` /
+`radarr_api_key = `, configparser's empty value).
+
+```
+stopped: exited ExitCode=0                     (seedsyncarr-test only)
+backup: settings.cfg.bak.20261122T210839Z 600  (same directory)
+before: inode=103178594 mode=600 owner=jule1651:users lines=61
+changed lines: 2 (names: radarr_url radarr_api_key)   ([Radarr] section only; awk to temp, cat back)
+after:  inode=103178594 mode=600 owner=jule1651:users lines=61
+[Radarr]: enabled value_len=6 (" False"), radarr_url value_len=1, radarr_api_key value_len=1 (empty after the separator)
+status up after 4 polls ; radarr.enabled=false
+```
+
+(The app itself rewrites `settings.cfg` by temp-file-and-rename when it persists, so the inode
+differs from the one seen before the first teardown; the on-disk clear itself preserved the
+inode.) Forbidden strings across this stop/start window (from 16:08:34 local): all eight 0 in
+both logs.
+
+**(c) Second teardown run, fresh `ssh nas` session** (host 2026-11-22T21:09:00Z):
+
+```
+WAIT server/status ok
+IMAGE current=ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba
+RESTORED sonarr_url ok (not set this session)
+RESTORED sonarr_enabled ok (not set this session)
+RESTORED radarr_url ok
+RESTORED radarr_enabled ok (not set this session)
+RESTORED sonarr_api_key ok (not set this session)
+RESTORED radarr_api_key ok
+REMOVED synth roots count=2 refused=0
+REMOVED probe containers count=0 refused=0
+REMOVED probe dirs count=0 refused=0
+SANDBOX_RESTORED ok
+rc=0
+```
+
+Listing (names and modes only), separate fresh session:
+
+```
+sonarr_key.l0 present mode=600
+radarr_key.l0 present mode=600
+sonarr_v4.key present mode=600
+radarr.key present mode=600
+state.env present mode=600
+l0.fingerprint present mode=600
+capture dir mode=700
+```
+
+**(d) Exact-value proof, another fresh session** (host 2026-11-22T21:09:11Z):
+
+```
+$ env -u L0_TEST_JSON -u L0_TEST_PORT bash 130-l0-fingerprint.sh verify <D>
+sonarr.enabled SAME
+sonarr.sonarr_url SAME
+sonarr.sonarr_api_key SAME
+radarr.enabled SAME
+radarr.radarr_url SAME
+radarr.radarr_api_key SAME
+L0_VERIFY ok
+rc=0
+```
+
+No `L0_TEST_HOOK active` line in any fingerprint run of this smoke; no `L0_READ FAIL`.
+
+**(e) Production Radarr key residue:** sandbox Radarr key: EMPTY (as before the smoke). The
+Step 0 capture showed `radarr.radarr_api_key EMPTY` and (d) shows it `SAME`, so the sandbox
+holds no Radarr key; the on-disk line is empty too.
+
+**(f) After `L0_VERIFY ok` only** (between 21:09:11Z and 21:09:48Z): `settings.cfg.bak.20261122T210839Z`
+removed with `shred -u` (confirmed absent; no `settings.cfg.bak*` left in the config dir);
+`sonarr_v4.key`, `radarr.key`, `sonarr_key.l0`, `radarr_key.l0` removed with `shred -u`.
+Capture dir now holds only the four harness files, `l0.fingerprint` and `state.env` (all 600);
+`.key`/`.l0` count 0.
+
+**(g)** Host 2026-11-22T21:09:48Z:
+
+```
+seedsyncarr-test: ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba sha256:ad6ffe67ad49... running
+compose line 20: image: ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba
+status: {"up":true,"err":null,"scan_failed":false}
+local SSA130 entries (/downloads and staging): 0
+seedbox SSA130 entries in /home/jules1651/v5test: 0 ; ssa130-stage dir: absent
+```
+
+Verdict, teardown and restore: **PASS**
+
+### Production fingerprint P3
+
+Host 2026-11-22T21:09:48Z:
+`34470550b27f231b8acd67543e3336aaa4b3a131e2e099aaeb7408370d0dca39 ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f15865d7d9f68f8d8d42e8daccbe49f6fe888f3b1e3c1fe4fe4879aa7 2026-11-20T00:25:51.31866987Z running`
+
+Identical to P0, P1 and P2. wud: exited. Production was only fingerprinted, never written.
+
+## Residual limitations
+
+- The queue checks used synthetic roots that neither Sonarr nor Radarr has in its queue, so they
+  prove that both Arr queue requests succeed with the keys saved padded (and stored trimmed); they
+  are not a full live import.
+- Auto-delete and the webhook paths were not re-run, because 1.8.1 did not change them (D-10).
+- Production Radarr was only read (Test Connection and queue reads, plus a host-side read of its
+  `config.xml` for the key); the `radarr` container was never stopped, started or exec'd into.
+- The container stop duration was derived from two timestamps (the NAS has no `bc`), not timed
+  directly; both bound it at about 3.6 s, well under Docker's 10 s grace.
+
+## Smoke verdict summary
+
+| # | Check | Verdict |
+|---|-------|---------|
+| 1 | Upgrade and start | **PASS** |
+| 2 | Sonarr v4 padded key | **PASS** |
+| 3 | Radarr padded key | **PASS** |
+| 4 | Queue check | **PASS** |
+| 5 | Real transfer | **PASS** |
+| 6 | Container stop and start | **PASS** |
+| 7 | In-app restart | **PASS** |
+| 8 | No secrets in log | **PASS** |
+| 9 | Teardown and restore | **PASS** |
+
+All nine checks pass on the exact published 1.8.1 digest
+(`sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba`,
+SMOKE_IMAGE_ID `sha256:ad6ffe67ad4943826ea94d28de1c5a05b33208039c75434674194d17282b787d`).
+Sandbox wiring proven back at its exact pre-smoke values (six fields `SAME`), no copy of the
+production Radarr key left in the sandbox, sandbox left on 1.8.1. Production unchanged (P0 to P3).
