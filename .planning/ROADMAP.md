@@ -77,7 +77,17 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
   5. When an imported item is not pruned because it has no transfer record, the app log says so with that reason; a skipped cleanup is never silent
 
 **Scope note:** backlog 999.9 also names a stale comment at `controller.py:31-32` (says a 300 s default safety delay; actual 60 s). Correct it here as a comment-only change; it is not a requirement.
-**Plans**: TBD
+**Plans**: 8 plans (7 waves)
+
+Plans:
+- [ ] 131-01-PLAN.md — Durable ownership store in the controller state file: record shape with per-file identity, validated load, capped eviction with a warning, legacy-upgrade flag
+- [ ] 131-02-PLAN.md — TransferOwnership lifecycle: claim only into an empty destination, verified completion with identity capture, extraction outputs, retirement and revocation
+- [ ] 131-03-PLAN.md — Prune eligibility check (every on-disk file owned and unchanged) and the deduplicated skipped-prune log
+- [ ] 131-04-PLAN.md — Claim and save ownership before every transfer start, re-grab reset, Delete Local retirement, one-time upgrade notice, stale comment fix
+- [ ] 131-05-PLAN.md — Model pipeline marks owned transfers complete and retires or revokes records (local copy gone, sustained absence)
+- [ ] 131-06-PLAN.md — Extractor reports published files so extracted owned releases stay prunable
+- [ ] 131-07-PLAN.md — Switch both auto-delete gates to ownership, the owner's regression list, existing-test migration, phase gate
+- [ ] 131-08-PLAN.md — Draft 1.8.2 upgrade notice in the CHANGELOG; README, configuration reference and SECURITY.md wording and residual risks
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
