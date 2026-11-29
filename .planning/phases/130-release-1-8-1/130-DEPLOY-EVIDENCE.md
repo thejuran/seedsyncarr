@@ -557,3 +557,20 @@ ran an independent check of production, separate from the 130-06 executor's evid
 On that delegation and the independent check passing, production on 1.8.1 is confirmed good.
 
 OWNER_CONFIRMATION=confirmed
+
+## Final Dependabot state
+
+Observed 2026-11-29T20:2xZ.
+
+Open alerts: 1
+- #110 minimatch, medium, development scope (`src/angular/package-lock.json`): left open by the
+  owner's decision in 130-02 (the fix needs a brand-new helper package with no signed build
+  provenance). Dev tooling only; not in the Docker image or the web UI.
+
+Open Dependabot PRs (none rolled in):
+- #158 (opened 2026-11-25, after the tag) mkdocs-material 9.8.0 -> 9.8.2: docs-site build tooling only; supersedes #149 (Dependabot closed #149 when it opened #158). Later release.
+- #154 Angular/npm group, 23 updates: build tooling and framework; left for a later release so the shipped UI stays byte-identical to 1.8.0.
+- #153 puppeteer: e2e test tooling only (dev). Later release.
+- #147 pytest: test tooling only (dev). Later release.
+- #146 paste 3.10.1 -> 3.11.0: its "critical" advisory is in `paste.session`, which SeedSyncarr never imports; 3.11.0 deprecates the library. Not rolled into a shutdown-fix release.
+- #145 pytz 2026.5 -> 2026.6: timezone data refresh; no runtime module imports pytz.

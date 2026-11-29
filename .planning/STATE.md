@@ -2,16 +2,16 @@
 gsd_state_version: 1.0
 milestone: v1.8.1
 milestone_name: Configuration and Shutdown Correctness
-status: executing
-stopped_at: Completed 130-05-PLAN.md
-last_updated: "2026-11-29T19:29:13.000Z"
-last_activity: "2026-11-29 -- 130-05 complete (sandbox smoke 9/9 PASS on 1.8.1@sha256:0e832764; sandbox restored; owner go-ahead: deploy with probe)"
+status: "Phase 130 executed — 1.8.1 released and deployed to production by digest; verifying"
+stopped_at: "All 6 Phase 130 plans executed; 1.8.1 deployed to production; phase verification next"
+last_updated: "2026-11-29T20:21:20.000Z"
+last_activity: "2026-11-29 -- 130-06 complete (production on 1.8.1@sha256:0e832764, probe queue check passed, wud restored; owner confirmation recorded)"
 progress:
   total_phases: 5
   completed_phases: 3
   total_plans: 13
-  completed_plans: 12
-  percent: 92
+  completed_plans: 13
+  percent: 100
 ---
 
 # Project State
@@ -25,10 +25,10 @@ See: .planning/PROJECT.md (updated 2026-11-18)
 
 ## Current Position
 
-Phase: 130 (release-1-8-1) — EXECUTING
-Plan: 6 of 6
-Status: Executing Phase 130
-Last activity: 2026-11-29 -- 130-05 complete (sandbox smoke 9/9 PASS on 1.8.1@sha256:0e832764; sandbox restored; owner go-ahead: deploy with probe)
+Phase: 130 (release-1-8-1) — EXECUTED, VERIFYING
+Plan: 6 of 6 complete
+Status: Phase 130 executed — 1.8.1 released and deployed to production by digest; verifying
+Last activity: 2026-11-29 -- 130-06 complete (production on 1.8.1@sha256:0e832764, probe queue check passed, wud restored; owner confirmation recorded)
 
 ## Accumulated Context
 
@@ -64,6 +64,15 @@ Last activity: 2026-11-29 -- 130-05 complete (sandbox smoke 9/9 PASS on 1.8.1@sh
 ### Decisions
 
 Decisions are logged in PROJECT.md Key Decisions table.
+
+**Phase 130 (2026-11-20 to 2026-11-29): 1.8.1 released and deployed.**
+- PR #156 (Phase 129) merged as `9d89848c`; release PR #157 merged as `f94fc0a8` (bound to CI-tested head `37486d57`); annotated `v1.8.1` on `f94fc0a8`.
+- Published: GHCR `1.8.1` and `latest`, `RELEASE_DIGEST=sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba`; GitHub release v1.8.1; PyPI 1.8.1.
+- Production `seedsyncarr` and sandbox `seedsyncarr-test` both run `1.8.1@sha256:0e832764…`; wud running again. Rollback target: `1.8.0@sha256:6e8d453f15865d7d9f68f8d8d42e8daccbe49f6fe888f3b1e3c1fe4fe4879aa7`, backups `.pre-1.8.1-20261129-1432`.
+- Owner decisions, verbatim, short form: minimatch helper package "Decline (Recommended)" (alert #110 left open); publish "Approve as drafted"; production "Deploy now (Recommended)"; confirmation "check this yourself" (the orchestrator then verified production independently, recorded as OWNER_CONFIRMATION=confirmed).
+- Production queue check proven by probe (`QUEUE_CHECK_RESULT=probe-pass`).
+- Dependencies: soupsieve 4.1.3 rolled in (alerts #108, #109, #111, #112 closed); paste/pytz/Angular group/puppeteer/pytest/mkdocs-material left open with reasons.
+- Post-tag planning commits are local on `main` and not pushed (pushing `main` publishes `:dev`; the owner decides when).
 
 **Phase 130-03 (2026-11-22): bundle check rule 5 met under a narrow exception.** The only extra `index.html` difference allowed is the CSP sha256 of the inline loader script, which names the renamed main file; recomputed and shown to match, index byte-identical to 1.8.0 after mapping name and hash back. Orchestrator technical call; flagged for the owner at the 130-04 checkpoint.
 
@@ -209,7 +218,7 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 
 Last session: 2026-11-22T20:34:31.851Z
 Stopped at: Completed 130-03-PLAN.md
-Next action: Execute 130-06 (production deploy of 1.8.1@sha256:0e832764 with backups, real queue probe, recovery checks, wud restored last; owner confirmation).
+Next action: Verify Phase 130 (bm-verifier), then complete the phase and the v1.8.1 milestone.
 
 **Prior session (2026-10-28):** Completed 126-06-PLAN.md -- production deployed to :1.8.0@sha256:6e8d453f...4879aa7 by digest, clean recovery confirmed, owner verbatim 'confirmed'. Phase 126 complete; v1.8.0 Reliability milestone (Phases 121-126, 13/13 requirements) fully delivered.
 
@@ -224,7 +233,8 @@ Earlier context: Reliability follows at Phase 121. Owner rotates credentials on 
 
 ## Operator Next Steps
 
-- Execute Phase 130 with `/bm:execute-phase 130` (6 sequential plans on the main working tree; owner checkpoints before package install, before tag, before prod deploy, and final confirmation)
+- Phase 130 verification, then milestone v1.8.1 close-out
+- Owner decides when to push the local planning commits on `main` (publishes `:dev`)
 - Phase 130 runs with temporary config overrides `workflow.use_worktrees=false` and `git.branching_strategy=none` (set 2026-11-20). After Phase 130 closes, restore `workflow.use_worktrees=true` and `git.branching_strategy=phase`.
 
 ## Deferred Items
