@@ -77,19 +77,20 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
   5. When an imported item is not pruned because it has no transfer record, the app log says so with that reason; a skipped cleanup is never silent
 
 **Scope note:** backlog 999.9 also names a stale comment at `controller.py:31-32` (says a 300 s default safety delay; actual 60 s). Correct it here as a comment-only change; it is not a requirement.
-**Plans**: 10 plans (9 waves)
+**Plans**: 11 plans (10 waves)
 
 Plans:
-- [ ] 131-01-PLAN.md — Durable ownership store in the controller state file: record shape with per-file identity, validated load, caps enforced on load and at runtime with a warning, legacy-upgrade flag
-- [ ] 131-02-PLAN.md — TransferOwnership lifecycle: claim only into an empty destination, save result reported, verified completion with identity capture, extraction outputs bound to owned archives, retirement, revocation and voiding of abandoned claims
-- [ ] 131-03-PLAN.md — Prune eligibility check (every on-disk file owned and unchanged) and the deduplicated skipped-prune log
-- [ ] 131-04-PLAN.md — Claim and save ownership before every transfer start (no save, no transfer), abandoned claims voided at startup, re-grab reset, Delete Local retirement, one-time upgrade notice, stale comment fix
+- [ ] 131-01-PLAN.md — Durable ownership store in the controller state file: record shape with per-file identity and run identifier, validated load and validated writes, caps enforced on load and at runtime with a warning, legacy-upgrade flag
+- [ ] 131-02-PLAN.md — TransferOwnership lifecycle: claim only into an empty destination with its claim time, save result reported, verified completion with identity capture, extraction outputs bound to a complete report of owned input files, retirement (failed-scan time never counts), revocation and voiding of abandoned claims
+- [ ] 131-03-PLAN.md — Prune eligibility check (every on-disk file owned and unchanged; device compared within a run only) and the deduplicated skipped-prune log
+- [ ] 131-04-PLAN.md — Claim and save ownership before every transfer start (no save, no transfer; generic error, retryable), abandoned claims voided at startup, re-grab reset, Delete Local retirement, one-time upgrade notice, stale comment fix
 - [ ] 131-05-PLAN.md — Model pipeline marks owned transfers complete and retires, revokes or voids records (local copy gone, sustained absence, abandoned claim), also when the model is unchanged
-- [ ] 131-06-PLAN.md — Extractor reports published files and source archives under the ownership record id so extracted owned releases stay prunable
-- [ ] 131-07-PLAN.md — Switch both auto-delete gates to ownership, the owner's regression list, import events older than the current claim rejected
+- [ ] 131-06-PLAN.md — Extractor reports published files and every input file (companion volumes included) under the ownership record id and a request number; one outcome per request
+- [ ] 131-07-PLAN.md — Switch both auto-delete gates to ownership, the owner's regression list in its own test module, import events older than the current claim rejected; controller suite green at the switch
 - [ ] 131-08-PLAN.md — Draft 1.8.2 upgrade notice in the CHANGELOG; README, configuration reference and SECURITY.md wording and residual risks
-- [ ] 131-09-PLAN.md — Existing auto-delete tests moved to ownership, ownership assertions after real transfers (PR CI), phase gate and validation sign-off
-- [ ] 131-10-PLAN.md — Extraction and pruning of the same item made mutually exclusive; EXTRACT passes the ownership record id
+- [ ] 131-09-PLAN.md — Ownership assertions after real transfers (PR CI), audit of the test migration, phase gate and validation sign-off
+- [ ] 131-10-PLAN.md — Extraction and pruning made mutually exclusive for every folder an extraction can write to, until its outputs are recorded; EXTRACT passes the ownership record id
+- [ ] 131-11-PLAN.md — Existing auto-delete tests given ownership records before the rule changes (test-support helpers with their own tests), so every wave ends green
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 

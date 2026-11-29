@@ -25,6 +25,8 @@ created: 2026-11-29
 
 macOS exclusions above are local-only (spawn / no sshd / no lftp); PR CI (Linux) is the authority.
 
+Selectors written as `-k ...` alone run against `tests/unittests/test_controller/test_prune_ownership.py tests/unittests/test_controller/test_prune_ownership_gates.py tests/unittests/test_controller/test_transfer_ownership.py` (the regression list of plan 131-07 lives in the `_gates` module; the earlier scenarios and the harness in `test_prune_ownership.py`). The request-outcome tests against the real extract process are in `test_extract_process.py`, which runs in PR CI only.
+
 ---
 
 ## Sampling Rate
@@ -55,6 +57,7 @@ Filled in by the planner and executor per task. Requirement → test map (from R
 | D-04 / D-17 | Mixed pack, mid-transfer extra file, late disk file, metadata file (`.DS_Store`/`@eaDir`) → not pruned; log names blocking file | unit | `-k "mixed_pack or extra_file or late_disk_file or metadata"` | ❌ W0 | ⬜ pending |
 | D-14 / D-18 | Failed scan doesn't retire; absence retires; local copy gone (seedbox remains) retires; same-named later file not prunable | unit | `-k "retire or failed_scan or local_gone"` | ❌ W0 | ⬜ pending |
 | D-19 | File replaced between scans (same name, different size/mtime/inode) → not pruned | unit (tmp_path) | `-k identity_mismatch` | ❌ W0 | ⬜ pending |
+| D-23 | Device compared within a process run, not after a restart; run boundary is the run identifier stored with each identity (no eviction can weaken it); missing, zero-inode or mistyped identity fields never match; an untouched transfer stays prunable across a restart | unit (tmp_path) | `pytest tests/unittests/test_controller/test_transfer_ownership.py -k "identity_device_policy or identity_run or identity_fail_closed"`; `pytest tests/unittests/test_controller/test_controller_persist.py -k "rejects_invalid or malformed"` | ❌ W0 | ⬜ pending |
 | D-15 | Eviction at cap logs WARNING; evicted root unprunable | unit | `-k eviction` | ❌ W0 | ⬜ pending |
 | D-16 | Re-grab with old import → not armed until new import | unit | `-k regrab_old_import` | ❌ W0 | ⬜ pending |
 | D-06 | Commit pass / import evidence / Delete Local never create ownership | unit | `-k never_creates` | ❌ W0 | ⬜ pending |
@@ -62,10 +65,19 @@ Filled in by the planner and executor per task. Requirement → test map (from R
 | D-21 | Empty local listing keeps the record; identity check fails closed (missing / unreadable / mismatched identity blocks deletion) | unit (tmp_path) | `-k "identity_fail_closed or identity_mismatch_after_empty_listing"` | ❌ W0 | ⬜ pending |
 | D-22 | Release grown by a follow-up transfer after completion is not extended and not pruned | unit (tmp_path) | `-k grown_release` | ❌ W0 | ⬜ pending |
 | D-01 | Claim save failure → transfer not started, no in-memory claim; real state file with injected write failures | unit (real file) | `-k claim_save` | ❌ W0 | ⬜ pending |
+| D-24 | Refused transfer: generic error to the user, details in the server log, nothing touched, item retryable; retry after the storage fix saves the record before lftp is asked to transfer | unit (real file) | `-k "claim_save_retry_after_fix or claim_save_generic_error"`; `pytest tests/unittests/test_controller/test_transfer_ownership.py -k persist_now` | ❌ W0 | ⬜ pending |
 | D-16 | Import event queued before the re-grab command, drained after → not credited | unit | `-k stale_queued_import`; `pytest tests/unittests/test_controller/test_webhook_manager.py -k not_before` | ❌ W0 | ⬜ pending |
+| D-16 | Claim time is read when the claim is created, before save and submission; an import enqueued inside the lftp.queue mock's side effect is accepted | unit | `-k "fresh_claim_time or import_during_submission"` | ❌ W0 | ⬜ pending |
 | D-03 | Extraction outputs bound to record id and owned, unchanged source archives; early results kept and applied at completion | unit (tmp_path) | `-k "unowned_source or pending_extraction"` | ❌ W0 | ⬜ pending |
+| D-03 | Multipart provenance: the extractor reports every file in the folder before each archive is read (companion `.rNN` volumes included) with a completeness flag; owned `.rar` + unowned `.r00` consumed, `.r00` removed before the result is processed → outputs not owned | unit (tmp_path) | `-k unowned_source_multipart`; `pytest tests/unittests/test_controller/test_extract/test_dispatch_staging.py -k "companion_volumes or request_outcome"` | ❌ W0 | ⬜ pending |
+| D-03 / T-131-56 | Pending extraction results bounded per root (entries) and in total, not only by root count | unit | `pytest tests/unittests/test_controller/test_transfer_ownership.py -k pending_extraction_bounded` | ❌ W0 | ⬜ pending |
 | D-04 | Extraction and pruning of the same item are mutually exclusive (EXTRACT under the reservation, pending guard in the Timer) | unit | `-k "extract_race or extract_reservation"`; `pytest tests/unittests/test_controller/test_file_operation_manager.py -k extraction_pending` | ❌ W0 | ⬜ pending |
+| D-04 | Cross-root publication: a single-file archive (or a separate extraction folder) blocks every Timer while open and is held back while any other reservation is held | unit | `-k extract_race_cross_root`; `pytest tests/unittests/test_controller/test_file_operation_manager.py -k "cross_root or parked"`; `pytest tests/unittests/test_controller/test_root_reservation.py -k any_held` | ❌ W0 | ⬜ pending |
+| PRUNE-07 | Terminal extract status delivered before the completion result: item stays pending until the result is applied; owned extracted release deferred, then pruned | unit | `pytest tests/unittests/test_controller/test_file_operation_manager.py -k status_before_result`; `-k "extract_result_applied or extract_result_delay"` | ❌ W0 | ⬜ pending |
 | D-14 | Completion retry and absence counting run on scan results when the model is unchanged; no retirement without a successful local scan | unit | `-k "unchanged_model or failed_scan"` | ❌ W0 | ⬜ pending |
+| D-14 | Failed-scan time and downtime never count toward absence: success → 25 h of failures → success keeps the record; a count from before a restart is not honoured | unit | `-k failed_scan_interval` | ❌ W0 | ⬜ pending |
+| D-15 | `ownership_put` and both mutators validate with the loader's rules (runtime contract == load contract) | unit | `pytest tests/unittests/test_controller/test_controller_persist.py -k "rejects_invalid or reject_invalid"` | ❌ W0 | ⬜ pending |
+| D-07 | Existing auto-delete tests seeded with ownership before the rule changes; helpers proven against the real check; every wave ends green | unit | `pytest tests/unittests/test_controller/test_ownership_support.py`; quick run command after plans 131-11 and 131-07 | ❌ W0 | ⬜ pending |
 | PRUNE-01 / PRUNE-07 | Whole path on a real state file (save, reload, prune) and with the real model builder | unit (real file) | `-k "real_persistence or real_model_builder"` | ❌ W0 | ⬜ pending |
 | PRUNE-07 | Real lftp transfer (file and directory): record complete, persisted, `content_reason` is None | integration (PR CI only; not runnable on macOS) | `pytest tests/integration/test_controller/test_controller.py -k "test_command_queue_file or test_command_queue_directory"` | ✅ (assertions added by 131-09) | ⬜ pending |
 
@@ -76,9 +88,10 @@ Filled in by the planner and executor per task. Requirement → test map (from R
 ## Wave 0 Requirements
 
 - [ ] `tests/unittests/test_controller/test_transfer_ownership.py` — collaborator unit tests
-- [ ] `tests/unittests/test_controller/test_prune_ownership.py` — CONTEXT.md regression list through `Controller.process()` with a real `WebhookManager`
-- [ ] Shared helper to seed an owned+complete record for migrated auto-delete tests
-- [ ] Migration of `BaseAutoDeleteTestCase` and ~5 other modules that rely on `downloaded` as deletion evidence
+- [ ] `tests/unittests/test_controller/test_prune_ownership.py` — scenario harness (`BaseOwnershipScenarioTestCase`) and the claim, completion, extraction and exclusion scenarios through `Controller.process()` with a real `WebhookManager`
+- [ ] `tests/unittests/test_controller/test_prune_ownership_gates.py` — CONTEXT.md regression list for ownership-gated pruning (plan 131-07), importing the scenario harness
+- [ ] `tests/unittests/test_controller/ownership_support.py` + `test_ownership_support.py` — shared helper to seed an owned+complete record for existing auto-delete tests, with its own tests (plan 131-11)
+- [ ] Additive seeding of `BaseAutoDeleteTestCase` and ~5 other modules that rely on `downloaded` as deletion evidence, done before the rule changes (plan 131-11)
 - [ ] `test_controller_persist.py` additions: ownership round-trip, legacy detection, malformed tolerance, cap eviction WARNING
 
 ---
