@@ -2,13 +2,13 @@
 gsd_state_version: 1.0
 milestone: v1.8.1
 milestone_name: Configuration and Shutdown Correctness
-status: "Phase 130 executed — 1.8.1 released and deployed to production by digest; verifying"
-stopped_at: "All 6 Phase 130 plans executed; 1.8.1 deployed to production; phase verification next"
-last_updated: "2026-11-29T20:21:20.000Z"
-last_activity: "2026-11-29 -- 130-06 complete (production on 1.8.1@sha256:0e832764, probe queue check passed, wud restored; owner confirmation recorded)"
+status: "Phase 130 complete — v1.8.1 shipped and deployed to production; milestone close-out next"
+stopped_at: "Phase 130 complete and verified (final phase of v1.8.1); milestone not yet archived"
+last_updated: "2026-11-29T20:30:39.000Z"
+last_activity: "2026-11-29 -- Phase 130 verified and complete (owner confirmed production on 1.8.1; release notes corrected)"
 progress:
-  total_phases: 5
-  completed_phases: 3
+  total_phases: 4
+  completed_phases: 4
   total_plans: 13
   completed_plans: 13
   percent: 100
@@ -21,14 +21,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-18)
 
 **Core value:** Reliable file sync from seedbox to local with automated media library integration
-**Current focus:** Phase 130: release-1-8-1
+**Current focus:** v1.8.1 milestone close-out (all four phases complete)
 
 ## Current Position
 
-Phase: 130 (release-1-8-1) — EXECUTED, VERIFYING
+Phase: 130 (release-1-8-1) — COMPLETE, VERIFIED
 Plan: 6 of 6 complete
-Status: Phase 130 executed — 1.8.1 released and deployed to production by digest; verifying
-Last activity: 2026-11-29 -- 130-06 complete (production on 1.8.1@sha256:0e832764, probe queue check passed, wud restored; owner confirmation recorded)
+Status: Phase 130 complete — v1.8.1 shipped and deployed to production; milestone close-out next
+Last activity: 2026-11-29 -- Phase 130 verified and complete
 
 ## Accumulated Context
 
@@ -218,7 +218,7 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 
 Last session: 2026-11-22T20:34:31.851Z
 Stopped at: Completed 130-03-PLAN.md
-Next action: Verify Phase 130 (bm-verifier), then complete the phase and the v1.8.1 milestone.
+Next action: Complete milestone v1.8.1 (`/bm:complete-milestone`).
 
 **Prior session (2026-10-28):** Completed 126-06-PLAN.md -- production deployed to :1.8.0@sha256:6e8d453f...4879aa7 by digest, clean recovery confirmed, owner verbatim 'confirmed'. Phase 126 complete; v1.8.0 Reliability milestone (Phases 121-126, 13/13 requirements) fully delivered.
 
@@ -233,9 +233,9 @@ Earlier context: Reliability follows at Phase 121. Owner rotates credentials on 
 
 ## Operator Next Steps
 
-- Phase 130 verification, then milestone v1.8.1 close-out
+- Close out milestone v1.8.1 (`/bm:complete-milestone`)
 - Owner decides when to push the local planning commits on `main` (publishes `:dev`)
-- Phase 130 runs with temporary config overrides `workflow.use_worktrees=false` and `git.branching_strategy=none` (set 2026-11-20). After Phase 130 closes, restore `workflow.use_worktrees=true` and `git.branching_strategy=phase`.
+- Phase 130 config overrides restored 2026-11-29 (`workflow.use_worktrees=true`, `git.branching_strategy=phase`).
 
 ## Deferred Items
 

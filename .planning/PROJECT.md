@@ -308,10 +308,11 @@ Dependency security fixes (hono/node-server overrides) and CI verification.
 - ✓ Sonarr/Radarr Test Connection accepts LAN IPs (10/8, 172.16/12, 192.168/16), IPv6 ULA, Tailscale/CGNAT and Docker container names (Phase 120's `http://sonarr-v5:8989` now succeeds), loopback only on 8989/7878; cloud-metadata/link-local (incl. `fd00:ec2::254`, `100.100.100.200`), unspecified, multicast, reserved, IPv6 transition forms and redirects stay refused with specific messages; a pre-existing parser-differential bypass (backslash URL) found in code review is closed by checking the exact requested URL and refusing ambiguous, credentialed, non-ASCII and `?`/`#` URLs; no other outbound path relaxed; 1.8.0 CHANGELOG draft records the minor-version behaviour change and a plain security note; sandbox live check owner-approved twice (LAN-01, LAN-02) — Validated in Phase 125: LAN Connection Tests (v1.8.0; merged via PR #140, released in 1.8.0)
 - ✓ 1.8.0 released and deployed: all open Dependabot PRs rolled in by lockfile regeneration plus post-merge setuptools/qs fixes (PR #143), 0 open alerts at tag; tag `v1.8.0` published GHCR (`sha256:6e8d453f…`), GitHub release and PyPI; 11/11 sandbox smoke checks on the exact digest; NAS production pinned to `:1.8.0@sha256:6e8d453f…` with a successful post-deploy scan, wud restored, owner confirmed (REL-05, REL-06) — Validated in Phase 126: Release 1.8.0 (2026-10-28)
 - ✓ Web-service shutdown steps (stop app, stop web server, join its thread) each run independently: a failure is logged and the rest still run; steps that do not apply after a partial startup are skipped quietly; the thread join is bounded at 5 s inside the 10 s Docker grace; the server adapter stops immediately and race-free at any point of startup (never binds the port if stopped first) and its server/worker threads are daemon so an unstopped server cannot hold the process open. Fail-before/pass-after tests incl. real-server stuck-request and child-process exit proofs; PR #156 CI green (WEB-01, WEB-02) — Validated in Phase 129: Web-Service Cleanup Isolation (v1.8.1; live restart check carried to Phase 130)
+- ✓ 1.8.1 released and deployed: Dependabot triaged with the owner before the tag. Soupsieve 4.1.3 rolled in, closing 4 alerts. Minimatch #110 declined by the owner. Paste and pytz left out with reasons. PR #156 merged as `9d89848c`, release PR #157 as `f94fc0a8`. Tag `v1.8.1` published GHCR (`sha256:0e832764…`), GitHub release and PyPI. Sandbox smoke 9/9 on the exact digest, including padded Sonarr v4 and Radarr keys, queue checks, a real transfer and clean stop/restart. NAS production pinned to `:1.8.1@sha256:0e832764…` with a successful scan, a probe queue check, wud restored and owner confirmed. Release notes corrected after publish to list the secret-echo removal (REL-07, REL-08). Validated in Phase 130: Release 1.8.1 (2026-11-29)
 
 ## Current State
 
-v1.8.0 Reliability shipped 2026-10-28 (Phases 121–126, 13/13 requirements, PRs #132/#134/#137/#139/#140/#142/#143). 1.8.0 is published to GHCR, GitHub and PyPI and runs on NAS production at `ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f…`. The milestone is archived (`milestones/v1.8.0-ROADMAP.md`, `v1.8.0-REQUIREMENTS.md`). Milestone v1.8.1 Configuration and Shutdown Correctness started 2026-11-18. Performance and Usability and narrow Pipeline Visibility remain conditional on evidence. Other review findings remain in the ROADMAP Backlog. Phase 127 README Accuracy complete 2026-11-18 (DOC-01–04 validated): README links all six guides, states which protections are off until configured, names the routes `api_token` does not cover, and conditions cleanup promises; the 'only releases SeedSyncarr downloaded' pruning claim runs ahead of the code until backlog 999.9 lands (owner ruling). Phase 128 Arr Key Normalization complete 2026-11-19 (ARR-01–03 validated, merged with Phase 127 via PR #155): save, Test Connection and queue checks share one key rule (trim, then printable ASCII without spaces); a padded stored key now works for queue checks without resaving; a missing or invalid key holds the download instead of deciding; save responses no longer echo any secret setting. Phase 129 Web-Service Cleanup Isolation complete 2026-11-20 (WEB-01–02 validated, PR #156 CI green, awaiting merge): each web-service shutdown step is isolated, the server-thread wait is bounded at 5 s and the web server can no longer hang or hold the process open at shutdown; owner accepted SA-01 (rare idle replacement threads after an in-app restart with a stuck request) and deferred SA-02 (silent port-bind failure at startup) to backlog 999.10.
+v1.8.0 Reliability shipped 2026-10-28 (Phases 121–126, 13/13 requirements, PRs #132/#134/#137/#139/#140/#142/#143). 1.8.0 is published to GHCR, GitHub and PyPI and runs on NAS production at `ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f…`. The milestone is archived (`milestones/v1.8.0-ROADMAP.md`, `v1.8.0-REQUIREMENTS.md`). Milestone v1.8.1 Configuration and Shutdown Correctness started 2026-11-18. Performance and Usability and narrow Pipeline Visibility remain conditional on evidence. Other review findings remain in the ROADMAP Backlog. Phase 127 README Accuracy complete 2026-11-18 (DOC-01–04 validated): README links all six guides, states which protections are off until configured, names the routes `api_token` does not cover, and conditions cleanup promises; the 'only releases SeedSyncarr downloaded' pruning claim runs ahead of the code until backlog 999.9 lands (owner ruling). Phase 128 Arr Key Normalization complete 2026-11-19 (ARR-01–03 validated, merged with Phase 127 via PR #155): save, Test Connection and queue checks share one key rule (trim, then printable ASCII without spaces); a padded stored key now works for queue checks without resaving; a missing or invalid key holds the download instead of deciding; save responses no longer echo any secret setting. Phase 129 Web-Service Cleanup Isolation complete 2026-11-20 (WEB-01–02 validated, PR #156 merged 2026-11-20 as `9d89848c`): each web-service shutdown step is isolated, the server-thread wait is bounded at 5 s and the web server can no longer hang or hold the process open at shutdown; owner accepted SA-01 (rare idle replacement threads after an in-app restart with a stuck request) and deferred SA-02 (silent port-bind failure at startup) to backlog 999.10. Phase 130 Release 1.8.1 complete 2026-11-29 (REL-07–08 validated): 1.8.1 is published to GHCR, GitHub and PyPI and runs on NAS production at `ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764…` (rollback target 1.8.0 `sha256:6e8d453f…`). All four v1.8.1 phases are complete and the milestone is awaiting close-out.
 
 ## Current Milestone: v1.8.1 Configuration and Shutdown Correctness
 
@@ -400,10 +401,10 @@ v1.8.0 Reliability shipped 2026-10-28 (Phases 121–126, 13/13 requirements, PRs
 
 ### Active
 
-- [ ] README setup and security guidance matches current defaults and SECURITY.md (v1.8.1)
-- [ ] Sonarr/Radarr keys normalized consistently on save and on read for queue requests (v1.8.1)
-- [ ] Web-service cleanup completes every step after a failure (v1.8.1)
-- [ ] 1.8.1 released and deployed to NAS production (v1.8.1)
+- [x] README setup and security guidance matches current defaults and SECURITY.md (v1.8.1)
+- [x] Sonarr/Radarr keys normalized consistently on save and on read for queue requests (v1.8.1)
+- [x] Web-service cleanup completes every step after a failure (v1.8.1)
+- [x] 1.8.1 released and deployed to NAS production (v1.8.1)
 
 
 <!-- v1.7.4 (shipped 2026-10-09) — Safety Patch. Three Python phases: deletion safety → transfer-state safety → durable state. -->
@@ -540,7 +541,7 @@ v1.4.0 hardened SeedSyncarr's public face for a Reddit launch: bounded hostile-r
 
 ## Project Status
 
-**Status:** Milestone v1.8.1 Configuration and Shutdown Correctness in progress (defining requirements). v1.8.0 Reliability shipped 2026-10-28 and is running on NAS production.
+**Status:** Milestone v1.8.1 Configuration and Shutdown Correctness: all four phases complete; 1.8.1 shipped 2026-11-29 and is running on NAS production. Awaiting milestone close-out.
 
 Shipped milestone history: `.planning/MILESTONES.md`.
 
@@ -562,4 +563,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-11-20 after Phase 129 completion*
+*Last updated: 2026-11-29 after Phase 130 completion*
