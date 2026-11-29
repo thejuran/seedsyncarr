@@ -3,7 +3,7 @@ phase: 131
 reviewers: [codex]
 reviewed_at: 2026-11-29T21:57:37Z
 plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md]
-round: 1
+round: 2
 ---
 
 # Cross-AI Plan Review — Phase 131
@@ -93,3 +93,153 @@ Single external reviewer this round. Codex HIGH and MEDIUM concerns feed the sam
 - MEDIUM: runtime vs load caps, aggregate size, bookkeeping lifetime (131-01, 131-02, 131-06)
 - MEDIUM: device-identity policy and dry-run "would delete" for non-deletable states (131-03, 131-07, 131-08)
 - MEDIUM: validation realism and README absolute-safety wording (131-07, 131-08)
+
+
+---
+
+## Codex Review — Round 2 (after revision 1)
+
+## Round-1 resolution table
+
+Statuses assess the revised plans, not an implemented fix.
+
+| Round-1 concern | Status | Assessment |
+|---|---|---|
+| HIGH: Failed claim persistence and withdrawal recovery | **RESOLVED** | Transfers now require a successful claim save; real-file failure tests and startup voiding cover recovery, subject to the explicitly documented downtime residual. |
+| HIGH: Queued imports crossing transfer lifecycles | **PARTIAL** | Arrival timestamps close the original stale-event case, but the cutoff is recorded after submission and can reject a valid new import. |
+| HIGH: Extraction without owned source archives | **PARTIAL** | Generation IDs and source identities help, but coalesced multipart volumes remain unreported; checking the folder afterward cannot establish their provenance. |
+| HIGH: Extraction results arriving before completion | **RESOLVED** | Bounded pending results and same-cycle/later-cycle tests address the original ordering problem. A separate result-delivery race remains below. |
+| HIGH: Extraction/delete mutual exclusion | **PARTIAL** | Plan 10 covers operations sharing a root name; extraction can publish into another root whose reservation it does not hold. |
+| MEDIUM: Scan health and unchanged-model reconciliation | **PARTIAL** | Unchanged scans now trigger reconciliation, but elapsed failed-scan time still counts toward the claimed “sustained successful absence” threshold. |
+| MEDIUM: Runtime/storage bounds and bookkeeping | **PARTIAL** | Aggregate identity limits and lightweight snapshots improve matters; pending extraction payloads remain unbounded within each root, and `ownership_put` bypasses validation. |
+| MEDIUM: Identity/device policy and dry-run | **PARTIAL** | Dry-run now checks content consistently. Ignoring available device identity after restart remains a relaxation of the locked decision, without an explicit owner ruling. |
+| MEDIUM: Integration evidence and overstated documentation | **RESOLVED** | Real persistence, real ModelBuilder scenarios, Linux transfer assertions, and qualified residual-risk wording address the original concern. Actual CI results remain required. |
+
+## Summary
+
+**Revise before execution.** This is a substantial improvement: the original durability blocker is addressed, the dependency order is coherent, and the validation strategy is much stronger.
+
+The remaining blockers concern extraction provenance and the scope of extraction/delete exclusion. There is also a new asynchronous delivery gap that can leave an owned, successfully extracted release permanently unpruned after an otherwise valid import.
+
+## Strengths
+
+- Claim persistence is now an explicit prerequisite for starting an owned transfer.
+- Tests cover real save/reload behavior and injected persistence failures.
+- Generation IDs connect extraction submission to ownership records.
+- Reconciliation no longer depends entirely on rebuilding the model.
+- Plan 10 correctly recognizes that submission acknowledgement is necessary; a model-state check alone is insufficient.
+- Documentation now describes the accepted external-writer window without inventing a time bound.
+- The revised order—06 → 10 → 07 → 09—makes sense and introduces no dependency cycle.
+
+## Concerns
+
+### HIGH — Remaining: Multipart extraction sources are still not fully proven  
+**Plans 131-02, 131-03, 131-06**
+
+Plan 06 records identities only for `task.archive_paths` after coalescing. The actual [coalescing code](/Users/julianamacbook/seedsyncarr/src/python/controller/extract/dispatch.py:413) removes `.rNN` volumes from that list, although the archive extractor consumes them.
+
+The subsequent whole-folder check is insufficient. For example:
+
+1. An owned `.rar` has an unowned companion `.r00`.
+2. Extraction reads both, but reports only the `.rar`.
+3. The companion disappears before the controller processes the result.
+4. The remaining folder contains owned files and reported outputs, so the outputs can become owned.
+
+This is the original source-provenance problem in a narrower form. It occurs before the final pruning check and is not covered by the accepted check-to-delete residual.
+
+**Required change:** capture and validate every input volume before extraction, or refuse ownership attribution when the complete input set cannot be established.
+
+### HIGH — New: Reservations do not cover extraction into another release root  
+**Plans 131-06, 131-10, 131-08**
+
+Plan 10 reserves and tracks the extraction **source root**, but the extractor can publish elsewhere.
+
+The existing [single-file extraction path](/Users/julianamacbook/seedsyncarr/src/python/controller/extract/dispatch.py:157) publishes directly into the configured extraction directory. An archive `bundle.rar` can therefore publish `Pack/video.mkv` while pruning holds the reservation for `Pack`. Its pending flag belongs to `bundle.rar`, so the timer for `Pack` sees no extraction pending.
+
+Ignoring single-file archive outputs for ownership does not prevent this write. Configured extraction destinations can create similar overlaps.
+
+**Required change:** exclusion must cover actual publication destinations. A conservative broader exclusion while such extractions run is acceptable; alternatively, coordinate publication with destination reservations. Add a cross-root race test.
+
+Until then, the documentation cannot claim that all SeedSyncarr extraction writes are excluded during pruning.
+
+### HIGH — New: “Extraction finished” can precede delivery of ownership outputs  
+**Plans 131-06, 131-07, 131-10**
+
+Plan 10 clears pending state once an acknowledged status no longer lists the task. However, the existing [worker](/Users/julianamacbook/seedsyncarr/src/python/controller/extract/dispatch.py:223) removes the task before notifying completion listeners. Status and completion results also travel through separate multiprocessing queues.
+
+Consequently, the controller can receive a terminal status before receiving the outputs:
+
+1. Pending extraction clears and the model becomes deletable.
+2. An already-armed timer fires.
+3. The disk contains extracted outputs that have not yet been recorded.
+4. The content gate treats them as terminal unowned content.
+5. The completion result arrives later and records them, but nothing re-arms deletion.
+
+The existing [arm-on-commit loop](/Users/julianamacbook/seedsyncarr/src/python/controller/controller.py:1006) skips roots already marked imported, so it does not reliably recover this case.
+
+**Required change:** retain a “completion result awaiting application” state until the controller processes the matching success/failure result. Test delayed completion delivery independently of status delivery.
+
+### MEDIUM — New: Fresh-claim timestamps are recorded too late  
+**Plans 131-04, 131-07**
+
+The cutoff is assigned after `CommandProcessor.handle()` returns, following persistence and `lftp.queue()`.
+
+A small transfer can complete and produce a legitimate import while queue submission is returning. That event is newer than the claim but older than the recorded cutoff, so it is discarded as belonging to the previous transfer. Without another webhook, pruning never starts.
+
+**Required change:** capture the monotonic cutoff when the fresh claim is created, before submission, and return that exact timestamp to the controller. Test an import enqueued inside the queue mock’s side effect.
+
+### MEDIUM — Remaining: Failed-scan intervals still count toward absence  
+**Plans 131-02, 131-05**
+
+`reconcile()` retains `absent_since` when either scan fails, then compares wall-clock elapsed time on the next successful observation.
+
+A successful absence observation, 25 hours of failed scans, and one successful absence observation therefore retire the record immediately. This contradicts the revised promise that the threshold is counted only while both scans succeed.
+
+**Required change:** reset or suspend the absence interval across scan failure, or explicitly revise the contract. Test success → prolonged failure → recovery, rather than only “failure on every call.”
+
+### MEDIUM — Remaining: Device identity policy still needs a decision  
+**Plans 131-02, 131-03, 131-08**
+
+The revision documents the tradeoff but still deliberately ignores an available persisted device number after restart. Calling that an interpretation of “where available” does not resolve the conflict with D-19.
+
+Also, evicting an ID from `_session_ids` silently weakens checking even within the same process.
+
+**Required change:** preserve fail-closed comparison unless the owner explicitly accepts the weaker policy. If accepted, document filesystem replacement as a concrete residual; it need not involve deliberate metadata forgery.
+
+### MEDIUM — Remaining/new: Bounds and test instructions contain executable contradictions  
+**Plans 131-01, 131-02, 131-03**
+
+Three corrections are needed before these plans can execute as written:
+
+- `_pending_extractions` limits root count but not entries or bytes per root. Repeated results for one incomplete root can grow indefinitely.
+- Plan 01 promises matching runtime/load limits, but explicitly says `ownership_put` does not validate. Its public contract therefore permits records that disappear on reload.
+- Plan 02’s shared fixture constructs `TransferOwnership` without a persistence callback, while its ordinary claim tests expect `FRESH`. The revised implementation requires `UNOWNED`. Plan 03 inherits this fixture.
+
+**Required change:** cap pending payloads before retaining them, enforce or narrow the mutation contract, and give ordinary fixtures a successful callback. Keep no-writer tests separate.
+
+## Suggestions
+
+Prioritize these focused additions:
+
+1. Multipart-source provenance test with a consumed companion removed before result processing.
+2. Cross-root extraction versus pruning race.
+3. Terminal extraction status delivered before its completion result.
+4. Valid import arriving during queue submission.
+5. Successful absence interrupted by prolonged scan failure.
+6. Pending extraction payload-cap and corrected fixture tests.
+
+Avoid adding more independent flags unless necessary. A per-request extraction lifecycle carrying sequence number, ownership generation, destination scope, and result-application status would make the exclusion contract easier to reason about.
+
+## Risk Assessment
+
+**HIGH.** Most round-1 issues are meaningfully addressed, but the plans still permit incomplete extraction provenance and an internal writer outside the claimed deletion exclusion. The new status/result ordering gap also threatens PRUNE-07 through ordinary asynchronous behavior. These should be resolved before implementation begins.
+
+
+### Round 2 concerns carried into revision 2
+- HIGH: multipart .rNN companion volumes not in reported source identities (02, 03, 06)
+- HIGH: extraction can publish into a different root than the reserved source root (06, 10, 08)
+- HIGH: terminal extract status can precede completion-result delivery (06, 07, 10)
+- MEDIUM: fresh-claim cutoff timestamp recorded after submission (04, 07)
+- MEDIUM: failed-scan intervals still count toward absence (02, 05)
+- MEDIUM: device identity after restart (owner decision)
+- MEDIUM: pending extraction payload bounds, ownership_put validation, fixture persist callback (01, 02, 03)
