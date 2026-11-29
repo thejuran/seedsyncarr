@@ -3,8 +3,8 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: "planning — roadmap created, Phase 131 next"
-stopped_at: "v1.8.2 roadmap created (Phases 131–134, 16/16 requirements mapped); awaiting owner approval, then Phase 131 (Prune Only Transferred Files)"
-last_updated: "2026-11-29T20:49:01.000Z"
+stopped_at: "v1.8.2 roadmap created (Phases 131–134, 16/16 requirements mapped); owner approved 2026-11-29; next: discuss/plan Phase 131 (Prune Only Transferred Files)"
+last_updated: "2026-11-29T20:51:30.000Z"
 last_activity: 2026-11-29
 progress:
   total_phases: 4
