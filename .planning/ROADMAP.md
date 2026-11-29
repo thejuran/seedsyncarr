@@ -1,6 +1,6 @@
 # Roadmap: SeedSyncarr
 
-Updated 2026-11-18. Milestone v1.8.1 Configuration and Shutdown Correctness is active (Phases 127–130, started 2026-11-18; Phases 127–128 complete and merged via PR #155 on 2026-11-19). Milestone v1.8.0 Reliability shipped 2026-10-28 (Phases 121–126; 1.8.0 published and running on NAS production by digest). Existing implementation must be checked before planning any carried-forward fix.
+Updated 2026-11-29. No milestone is active. Milestone v1.8.1 Configuration and Shutdown Correctness shipped 2026-11-29 (Phases 127–130; 1.8.1 published and running on NAS production by digest). Existing implementation must be checked before planning any carried-forward fix.
 
 ## Milestones
 
@@ -8,7 +8,7 @@ Updated 2026-11-18. Milestone v1.8.1 Configuration and Shutdown Correctness is a
 - ✅ v1.7.5 Safety Release -- Phases 119 and 119.1; includes release 1.7.6 (shipped 2026-10-15)
 - ✅ v1.7.7 Sonarr 5 Compatibility -- Phase 120 (closed 2026-10-20; verified, no release needed)
 - ✅ v1.8.0 Reliability -- Phases 121–126 (shipped 2026-10-28)
-- 🔨 v1.8.1 Configuration and Shutdown Correctness -- Phases 127–130 (in progress)
+- ✅ v1.8.1 Configuration and Shutdown Correctness -- Phases 127–130 (shipped 2026-11-29)
 
 Future milestone names and scope are below; their versions remain unassigned. Earlier release history remains in STATE.md and milestone archives.
 
@@ -33,143 +33,21 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
 
 </details>
 
-### 🔨 v1.8.1 Configuration and Shutdown Correctness (Phases 127–130, in progress)
+<details>
+<summary>✅ v1.8.1 Configuration and Shutdown Correctness (Phases 127–130) — SHIPPED 2026-11-29</summary>
 
-**Goal:** Make setup guidance accurate, Sonarr/Radarr connection diagnostics agree with real queue requests, and web-service cleanup complete after failures; release and deploy 1.8.1.
+- [x] Phase 127: README Accuracy (1/1 plans) — completed 2026-11-18
+- [x] Phase 128: Arr Key Normalization (4/4 plans) — completed 2026-11-19
+- [x] Phase 129: Web-Service Cleanup Isolation (2/2 plans) — completed 2026-11-20
+- [x] Phase 130: Release 1.8.1 (6/6 plans) — completed 2026-11-29
 
-**Requirements:** `REQUIREMENTS.md` (11: DOC-01..04, ARR-01..03, WEB-01..02, REL-07..08). Scope agreed 2026-11-18 from a code review of current local code; research skipped (small, code-confirmed fixes). Boundaries: no transfer-architecture replacement, runtime auto-restart expansion, blanket test project, UI redesign or speculative optimization; existing completion/import/deletion safeguards stay intact.
+[Archived roadmap](milestones/v1.8.1-ROADMAP.md) · [Requirements](milestones/v1.8.1-REQUIREMENTS.md)
 
-**CI gate (every phase):** full Python suite green AND whole-tree `ruff check src/python/` clean (CI runs ruff as a separate gate from pytest, so build-verify must run it on the whole tree, not just touched files); Python `fail_under` ≥ 88 holds; every targeted regression shown to fail before its fix and pass after.
-
-- [x] **Phase 127: README Accuracy** - Setup, security and documentation-discoverability claims in the README match current defaults, SECURITY.md and the repository guides (completed 2026-11-18)
-- [x] **Phase 128: Arr Key Normalization** - Sonarr/Radarr API keys normalize the same way on save and on read for queue requests, matching Test Connection (completed 2026-11-19)
-- [x] **Phase 129: Web-Service Cleanup Isolation** - Each web-service shutdown step runs independently so one failure never skips the rest (completed 2026-11-20)
-- [x] **Phase 130: Release 1.8.1** - Targeted regressions, required gates, release-image smoke test and NAS production deploy pinned to the tag (completed 2026-11-29)
-
-#### Phase Details
-
-### Phase 127: README Accuracy
-
-**Goal**: A reader following the README reaches every existing guide and sees setup, security and cleanup claims stated as they actually behave
-**Depends on**: Nothing (first phase of the milestone; follows Phase 126)
-**Requirements**: DOC-01, DOC-02, DOC-03, DOC-04
-**Success Criteria** (what must be TRUE):
-
-  1. A prominent README Documentation section links `docs/GETTING-STARTED.md`, `docs/CONFIGURATION.md`, `SECURITY.md`, `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md` and `docs/TESTING.md`, the installation section links repository guides instead of website-only docs, and every relative link resolves
-  2. "Security by default" is replaced with accurate wording: API authentication is off when `api_token` is empty, webhook verification is off when `webhook_secret` is empty, `webhook_require_secret` defaults to `False`, and encryption at rest is off by default (stored secrets plaintext) — rechecked against current code and SECURITY.md at implementation time
-  3. Absolute "never deletes" claims are replaced by an explanation of import confirmation, optional pruning (off by default) and the safety delay, and the whole README is reviewed for remaining unconditional claims
-  4. The Quick Start section tells the reader that the Docker examples publish port 8800 on all host interfaces, that untrusted access needs an authenticating reverse proxy and restricted network access, and that the API token does not protect the UI (which contains that token)
-
-**Plans:** 1/1 plans complete
-
-Plans:
-
-- [x] 127-01-PLAN.md — README structure, guide links and exposure note; conditioned cleanup and security wording; SECURITY.md posture intro sentence and webhook bullet
-
-### Phase 128: Arr Key Normalization
-
-**Goal**: A Sonarr/Radarr API key behaves the same whether it is being saved, tested, or used for a live queue check, regardless of incidental whitespace
-**Depends on**: Nothing (independent of Phase 127; disjoint code paths)
-**Requirements**: ARR-01, ARR-02, ARR-03
-**Success Criteria** (what must be TRUE):
-
-  1. Save, Test Connection and queue completion checks all use one consistent normalization rule: a key entered with leading/trailing whitespace is saved normalized, using the same rule Test Connection already applies
-  2. A previously saved whitespace-padded key works for queue completion checks **without the user resaving it** (normalized on read), so Test Connection and queue requests agree on the same stored key (regression test fails before the fix, passes after)
-  3. Invalid keys still fail safely: an empty or invalid key in queue completion checks produces no unsafe import or deletion decision, and no key value ever appears in logs
-
-**Scope note (2026-11-18 discuss):** owner added that the config save confirmation stops echoing values of `secret=True` settings (all secrets, not only Arr keys) — 128-CONTEXT D-07.
-**Plans**: 4 plans (3 waves)
-
-Plans:
-**Wave 1**
-
-- [x] 128-01-PLAN.md — shared Sonarr/Radarr key rule in `common/` (trim, then printable ASCII without space) with rule-table tests
-
-**Wave 2** *(blocked on Wave 1 completion)*
-
-- [x] 128-02-PLAN.md — Save trims or refuses Arr keys, save responses stop echoing secrets, Test Connection moved onto the shared rule
-- [x] 128-03-PLAN.md — queue checks normalize the key on read and skip safely on a missing or invalid key (fail-before/pass-after regression)
-
-**Wave 3** *(blocked on Wave 2 completion)*
-
-- [x] 128-04-PLAN.md — cross-path parity tests and phase gate (full pytest, whole-tree ruff, coverage 88)
-
-### Phase 129: Web-Service Cleanup Isolation
-
-**Goal**: A failure in one web-service shutdown step never skips the remaining steps, matching the per-step isolation already present elsewhere in the lifecycle code
-**Depends on**: Nothing (independent of Phases 127–128; disjoint code paths)
-**Requirements**: WEB-01, WEB-02
-**Success Criteria** (what must be TRUE):
-
-  1. With a failure injected into `app.stop()`, `server.stop()` and `thread.join()` still run and the failure is logged (regression test fails before the fix, passes after — confirmed 2026-11-18 that today's code skips both)
-  2. With a failure injected into `server.stop()` or `thread.join()` instead, the other steps still run and the failure is logged
-  3. Cleanup handles an uninitialized server and an unstarted thread (partial startup) without raising, and still attempts every step that applies
-  4. After any failure, cleanup attempts every applicable step and terminates cleanly; tests demonstrate clean termination for both the per-step-failure and the partial-startup scenarios, mirroring the isolation pattern already used by ScanManager/FileOperationManager/Controller
-
-**Plans**: 2 plans (2 waves)
-
-Plans:
-**Wave 1**
-
-- [x] 129-01-PLAN.md — `WebAppJob.cleanup()` runs its three steps independently, skips steps that do not apply, waits at most 5 s for the web-server thread (fail-before/pass-after regression for `app.stop()`)
-
-**Wave 2** *(blocked on Wave 1 completion)*
-
-- [x] 129-02-PLAN.md — web server adapter stops immediately (no worker teardown on the job thread; proven with stuck requests), is safe to stop during startup and cannot hold the process open (child-process exit proof), then the phase gate (full unit suite, whole-tree ruff)
-
-### Phase 130: Release 1.8.1
-
-**Goal**: 1.8.1 passes its release gates and is running on NAS production, pinned to the released digest
-**Depends on**: Phases 127, 128, 129 (all milestone work complete)
-**Requirements**: REL-07, REL-08
-**Success Criteria** (what must be TRUE):
-
-  1. Fail-before/pass-after regressions exist for the ARR and WEB fixes; full test suite, whole-tree `ruff check src/python/` and release CI are all green on the release commit
-  2. Dependency work stays limited to triage and justified fixes: before the tag, open Dependabot alerts and PRs are triaged and surfaced to the owner in plain terms; only justified fixes are rolled in (runtime/shipped fixes in-release; cheap dev-only ones folded in), with no broader dependency upgrades
-  3. The release image is smoke-tested by exact digest: setup, a queue completion check using a whitespace-padded key, and stop/restart
-  4. NAS production is deployed using the **exact smoke-tested image digest** (pinned `:1.8.1@sha256:…`), followed by a successful scan and queue check, and owner confirmation
-
-**Plans**: 6 plans (6 waves)
-
-Plans:
-**Wave 1**
-
-- [x] 130-01-PLAN.md — merge PR #156, cut `release/1.8.1`, Dependabot snapshot and triage reasons, soupsieve fix to 4.x (Poetry Python floor + lock regeneration)
-
-**Wave 2** *(blocked on Wave 1 completion)*
-
-- [x] 130-02-PLAN.md — owner check of the one new helper package, lockfile-only minimatch fix, UI bundle proven identical to 1.8.0, draft owner dependency list
-
-**Wave 3** *(blocked on Wave 2 completion)*
-
-- [x] 130-03-PLAN.md — version bump to 1.8.1, CHANGELOG and release notes with rollback to 1.8.0, smoke harness, ARR/WEB regression confirmation, local gate, release PR with CI green
-
-**Wave 4** *(blocked on Wave 3 completion)*
-
-- [x] 130-04-PLAN.md — owner checkpoint 1 (notes, dependency list, CI), wud pause, merge, post-merge Dependabot polls, `v1.8.1` tag, publish verification and release digest
-
-**Wave 5** *(blocked on Wave 4 completion)*
-
-- [x] 130-05-PLAN.md — sandbox smoke on the exact digest (in-place upgrade, padded key on Sonarr v4 and Radarr, queue check, real transfer, clean stop and restarts), restore, owner checkpoint 2
-
-**Wave 6** *(blocked on Wave 5 completion)*
-
-- [x] 130-06-PLAN.md — production deploy by the smoked digest with backups, scan and queue-check verification, rollback rule, wud restored, owner confirmation, close-out
-
-#### Progress
-
-| Phase | Plans Complete | Status | Completed |
-|-------|----------------|--------|-----------|
-| 127. README Accuracy | 1/1 | Complete    | 2026-11-18 |
-| 128. Arr Key Normalization | 4/4 | Complete    | 2026-11-19 |
-| 129. Web-Service Cleanup Isolation | 2/2 | Complete    | 2026-11-20 |
-| 130. Release 1.8.1 | 6/6 | Complete    | 2026-11-29 |
-
-**Done when:** all four success-criteria sets are verified, targeted regression/integration checks and required repository gates pass, a release-image smoke check covers setup, queue completion checks and stop/restart, and 1.8.1 is deployed to NAS production. Boundaries: no transfer-architecture replacement, runtime auto-restart expansion, blanket test project, UI redesign or speculative optimization; existing completion/import/deletion safeguards stay intact.
+</details>
 
 ## Backlog
 
-Items marked Narrow fed the now-active v1.8.1 milestone (promoted into phases 127–129 below); Deferred items remain conditional candidates, not promised fixes or additional phases. Promote a fix only for a demonstrated gap, recording the evidence, smallest scope and finish line. A reproduced data-loss risk or measured resource problem may change the priority order.
+Items marked Narrow fed the v1.8.1 milestone (promoted into phases 127–129, shipped in 1.8.1); Deferred items remain conditional candidates, not promised fixes or additional phases. Promote a fix only for a demonstrated gap, recording the evidence, smallest scope and finish line. A reproduced data-loss risk or measured resource problem may change the priority order.
 
 ### Deferred: Scanner buffering (first investigation candidate)
 
@@ -315,6 +193,7 @@ The 2026-11-18 prioritization used current local code and the recorded October 2
 
 ## Completed releases
 
+- **1.8.1:** Configuration and Shutdown Correctness, Phases 127–130; deployed to NAS production 2026-11-29 by digest. [Archived roadmap](milestones/v1.8.1-ROADMAP.md).
 - **1.8.0:** Reliability, Phases 121–126; deployed to NAS production 2026-10-28 by digest. [Archived roadmap](milestones/v1.8.0-ROADMAP.md).
 - **1.7.4:** safety patch, Phases 116–118. [Archived roadmap](milestones/v1.7.4-ROADMAP.md).
 - **v1.7.7 (no release):** Sonarr 5.0.0.2701 compatibility verified on the sandbox and pinned in CI, Phase 120. [Archived roadmap](milestones/v1.7.7-ROADMAP.md).

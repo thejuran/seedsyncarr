@@ -2,10 +2,10 @@
 gsd_state_version: 1.0
 milestone: v1.8.1
 milestone_name: Configuration and Shutdown Correctness
-status: "Phase 130 complete — v1.8.1 shipped and deployed to production; milestone close-out next"
-stopped_at: "Phase 130 complete and verified (final phase of v1.8.1); milestone not yet archived"
-last_updated: "2026-11-29T20:30:39.000Z"
-last_activity: "2026-11-29 -- Phase 130 verified and complete (owner confirmed production on 1.8.1; release notes corrected)"
+status: Awaiting next milestone
+stopped_at: "v1.8.1 Configuration and Shutdown Correctness milestone closed and archived (Phases 127-130, 11/11 requirements); 1.8.1 running on NAS production"
+last_updated: "2026-11-29T20:32:56.195Z"
+last_activity: 2026-11-29 — Milestone v1.8.1 completed and archived
 progress:
   total_phases: 4
   completed_phases: 4
@@ -18,17 +18,17 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-11-18)
+See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** Reliable file sync from seedbox to local with automated media library integration
-**Current focus:** v1.8.1 milestone close-out (all four phases complete)
+**Current focus:** Planning next milestone (v1.8.1 Configuration and Shutdown Correctness shipped and archived 2026-11-29)
 
 ## Current Position
 
-Phase: 130 (release-1-8-1) — COMPLETE, VERIFIED
-Plan: 6 of 6 complete
-Status: Phase 130 complete — v1.8.1 shipped and deployed to production; milestone close-out next
-Last activity: 2026-11-29 -- Phase 130 verified and complete
+Phase: Milestone v1.8.1 complete
+Plan: —
+Status: Awaiting next milestone
+Last activity: 2026-11-29 — Milestone v1.8.1 completed and archived
 
 ## Accumulated Context
 
@@ -66,6 +66,7 @@ Last activity: 2026-11-29 -- Phase 130 verified and complete
 Decisions are logged in PROJECT.md Key Decisions table.
 
 **Phase 130 (2026-11-20 to 2026-11-29): 1.8.1 released and deployed.**
+
 - PR #156 (Phase 129) merged as `9d89848c`; release PR #157 merged as `f94fc0a8` (bound to CI-tested head `37486d57`); annotated `v1.8.1` on `f94fc0a8`.
 - Published: GHCR `1.8.1` and `latest`, `RELEASE_DIGEST=sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba`; GitHub release v1.8.1; PyPI 1.8.1.
 - Production `seedsyncarr` and sandbox `seedsyncarr-test` both run `1.8.1@sha256:0e832764…`; wud running again. Rollback target: `1.8.0@sha256:6e8d453f15865d7d9f68f8d8d42e8daccbe49f6fe888f3b1e3c1fe4fe4879aa7`, backups `.pre-1.8.1-20261129-1432`.
@@ -183,7 +184,7 @@ Decisions are logged in PROJECT.md Key Decisions table.
 
 ## Future Work
 
-ROADMAP.md is authoritative. v1.8.0 is complete and archived. Milestone v1.8.1 Configuration and Shutdown Correctness now has a drafted roadmap (Phases 127–130): README accuracy, Arr API key normalization, web-service cleanup isolation, then release 1.8.1. Next: plan Phase 127 (README Accuracy) with `/bm:plan-phase 127`.
+ROADMAP.md is authoritative. v1.8.1 Configuration and Shutdown Correctness is complete and archived (2026-11-29); 1.8.1 runs on NAS production by digest. No next milestone is active. Next: `/bm:new-milestone`.
 
 Performance and Usability and Pipeline Visibility remain conditional on measured need or recurring friction. Scanner buffering is a bounded investigation; residual recovery needs a specific reproducible failure. Sonarr API v5 remains backlog 999.5. Symlink filtering is already delivered and 999.4 was closed with no fix needed at release; see the 2026-11-18 reconciliation archive.
 
@@ -233,9 +234,8 @@ Earlier context: Reliability follows at Phase 121. Owner rotates credentials on 
 
 ## Operator Next Steps
 
-- Close out milestone v1.8.1 (`/bm:complete-milestone`)
-- Owner decides when to push the local planning commits on `main` (publishes `:dev`)
-- Phase 130 config overrides restored 2026-11-29 (`workflow.use_worktrees=true`, `git.branching_strategy=phase`).
+- Start the next milestone with /bm:new-milestone
+- Owner decides when to push the local planning commits on `main` (pushing `main` publishes `:dev`)
 
 ## Deferred Items
 
@@ -269,6 +269,17 @@ Backlog items promoted into the v1.8.1 roadmap (2026-11-18), retained above for 
 
 | Category | Item | Status |
 |----------|------|--------|
-| Backlog 999.6 | README documentation discoverability and accurate security defaults | Promoted into Phase 127 (README Accuracy) |
-| Backlog Narrow (Phase 122 review WR-04) | Arr API key normalization | Promoted into Phase 128 (Arr Key Normalization) |
-| Backlog Narrow (Phase 123 PR #137 review) | WebAppJob cleanup per-step isolation | Promoted into Phase 129 (Web-Service Cleanup Isolation) |
+| Backlog 999.6 | README documentation discoverability and accurate security defaults | Promoted into Phase 127 (README Accuracy); delivered in 1.8.1 |
+| Backlog Narrow (Phase 122 review WR-04) | Arr API key normalization | Promoted into Phase 128 (Arr Key Normalization); delivered in 1.8.1 |
+| Backlog Narrow (Phase 123 PR #137 review) | WebAppJob cleanup per-step isolation | Promoted into Phase 129 (Web-Service Cleanup Isolation); delivered in 1.8.1 |
+
+Open artifacts acknowledged at v1.8.1 close (2026-11-29): the same three verification files listed for v1.8.0 above (Phases 119, 123, 124), unchanged and from earlier milestones. Nothing open from Phases 127–130.
+
+Items deferred during v1.8.1:
+
+| Category | Item | Status |
+|----------|------|--------|
+| Accepted risk (Phase 129 SA-01) | Web request stuck in its handler at an in-app restart leaves one idle paste worker thread | Accepted by owner 2026-11-20; cleared by container restart |
+| Backlog 999.10 (Phase 129 SA-02) | Port-bind failure at web-server startup logs only to stderr | Deferred to backlog |
+| Dependabot #110 | minimatch helper package | Declined by owner at 1.8.1 (Phase 130-02) |
+| Dependabot | paste #146, pytz #145, Angular group, puppeteer, pytest, mkdocs-material | Left open at 1.8.1 with reasons (Phase 130-01) |
