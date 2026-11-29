@@ -3,15 +3,15 @@ gsd_state_version: 1.0
 milestone: v1.8.1
 milestone_name: Configuration and Shutdown Correctness
 status: executing
-stopped_at: Completed 130-04-PLAN.md
-last_updated: "2026-11-22T20:56:28.000Z"
-last_activity: "2026-11-22 -- 130-04 complete (owner approved; PR #157 merged f94fc0a8; v1.8.1 tagged and published; RELEASE_DIGEST sha256:0e832764; wud paused; production still 1.8.0)"
+stopped_at: Completed 130-05-PLAN.md
+last_updated: "2026-11-29T19:29:13.000Z"
+last_activity: "2026-11-29 -- 130-05 complete (sandbox smoke 9/9 PASS on 1.8.1@sha256:0e832764; sandbox restored; owner go-ahead: deploy with probe)"
 progress:
   total_phases: 5
   completed_phases: 3
   total_plans: 13
-  completed_plans: 11
-  percent: 85
+  completed_plans: 12
+  percent: 92
 ---
 
 # Project State
@@ -26,9 +26,9 @@ See: .planning/PROJECT.md (updated 2026-11-18)
 ## Current Position
 
 Phase: 130 (release-1-8-1) — EXECUTING
-Plan: 5 of 6
+Plan: 6 of 6
 Status: Executing Phase 130
-Last activity: 2026-11-22 -- 130-04 complete (owner approved; PR #157 merged f94fc0a8; v1.8.1 tagged and published; RELEASE_DIGEST sha256:0e832764; wud paused; production still 1.8.0)
+Last activity: 2026-11-29 -- 130-05 complete (sandbox smoke 9/9 PASS on 1.8.1@sha256:0e832764; sandbox restored; owner go-ahead: deploy with probe)
 
 ## Accumulated Context
 
@@ -209,7 +209,7 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 
 Last session: 2026-11-22T20:34:31.851Z
 Stopped at: Completed 130-03-PLAN.md
-Next action: Execute 130-05 (sandbox smoke of ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba, upgraded in place from 1.8.0; then owner go-ahead for production).
+Next action: Execute 130-06 (production deploy of 1.8.1@sha256:0e832764 with backups, real queue probe, recovery checks, wud restored last; owner confirmation).
 
 **Prior session (2026-10-28):** Completed 126-06-PLAN.md -- production deployed to :1.8.0@sha256:6e8d453f...4879aa7 by digest, clean recovery confirmed, owner verbatim 'confirmed'. Phase 126 complete; v1.8.0 Reliability milestone (Phases 121-126, 13/13 requirements) fully delivered.
 
