@@ -62,28 +62,28 @@ None committed. These stay in the ROADMAP Backlog or as conditional milestones:
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| PRUNE-01 | TBD | Pending |
-| PRUNE-02 | TBD | Pending |
-| PRUNE-03 | TBD | Pending |
-| PRUNE-04 | TBD | Pending |
-| PRUNE-05 | TBD | Pending |
-| PRUNE-06 | TBD | Pending |
-| PRUNE-07 | TBD | Pending |
-| HOOK-06 | TBD | Pending |
-| HOOK-07 | TBD | Pending |
-| HOOK-08 | TBD | Pending |
-| HOOK-09 | TBD | Pending |
-| HOOK-10 | TBD | Pending |
-| WEB-03 | TBD | Pending |
-| WEB-04 | TBD | Pending |
-| REL-09 | TBD | Pending |
-| REL-10 | TBD | Pending |
+| PRUNE-01 | Phase 131 | Pending |
+| PRUNE-02 | Phase 131 | Pending |
+| PRUNE-03 | Phase 131 | Pending |
+| PRUNE-04 | Phase 131 | Pending |
+| PRUNE-05 | Phase 131 | Pending |
+| PRUNE-06 | Phase 131 | Pending |
+| PRUNE-07 | Phase 131 | Pending |
+| HOOK-06 | Phase 132 | Pending |
+| HOOK-07 | Phase 132 | Pending |
+| HOOK-08 | Phase 132 | Pending |
+| HOOK-09 | Phase 132 | Pending |
+| HOOK-10 | Phase 132 | Pending |
+| WEB-03 | Phase 133 | Pending |
+| WEB-04 | Phase 133 | Pending |
+| REL-09 | Phase 134 | Pending |
+| REL-10 | Phase 134 | Pending |
 
 **Coverage:**
 - v1.8.2 requirements: 16 total
-- Mapped to phases: 0 (roadmap pending)
-- Unmapped: 16
+- Mapped to phases: 16 (Phase 131: 7, Phase 132: 5, Phase 133: 2, Phase 134: 2)
+- Unmapped: 0
 
 ---
 *Requirements defined: 2026-11-29*
-*Last updated: 2026-11-29 after initial definition*
+*Last updated: 2026-11-29 after roadmap creation (Phases 131–134)*

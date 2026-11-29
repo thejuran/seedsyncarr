@@ -2,12 +2,12 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "planning — defining v1.8.2 requirements"
-stopped_at: "v1.8.2 Pruning and Webhook Trust started; defining requirements (999.9, 999.8, 999.10)"
-last_updated: "2026-11-29T20:43:43.577Z"
+status: "planning — roadmap created, Phase 131 next"
+stopped_at: "v1.8.2 roadmap created (Phases 131–134, 16/16 requirements mapped); awaiting owner approval, then Phase 131 (Prune Only Transferred Files)"
+last_updated: "2026-11-29T20:49:01.000Z"
 last_activity: 2026-11-29
 progress:
-  total_phases: 0
+  total_phases: 4
   completed_phases: 0
   total_plans: 0
   completed_plans: 0
@@ -21,18 +21,20 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** Reliable file sync from seedbox to local with automated media library integration
-**Current focus:** v1.8.2 Pruning and Webhook Trust — defining requirements (prune only transferred files, *arr-compatible webhook auth, startup-failure logging)
+**Current focus:** v1.8.2 Pruning and Webhook Trust — roadmap created (Phases 131–134); Phase 131 (Prune Only Transferred Files) next
 
 ## Current Position
 
-Phase: Not started (defining requirements)
+Phase: 131 (Prune Only Transferred Files) — not started
 Plan: —
-Status: Defining requirements
-Last activity: 2026-11-29 — Milestone v1.8.2 started
+Status: Roadmap created; awaiting owner approval, Phase 131 next
+Last activity: 2026-11-29 — v1.8.2 roadmap created (Phases 131–134)
 
 ## Accumulated Context
 
 ### Roadmap Evolution
+
+- 2026-11-29: Milestone v1.8.2 Pruning and Webhook Trust roadmap drafted: four phases, 131–134, mapping all 16 requirements (PRUNE-01..07 → 131 Prune Only Transferred Files; HOOK-06..10 → 132 Arr-Compatible Webhook Authentication; WEB-03/04 → 133 Startup Failure Visibility; REL-09/10 → 134 Release 1.8.2, depends on 131–133). Owner order kept: pruning, webhook authentication, startup-failure logging, release. Backlog items promoted into phases: 999.9 → 131, 999.8 → 132, 999.10 → 133; all three retained in the ROADMAP Backlog for provenance only. Research skipped by the owner; each phase is researched at plan-phase. Owner rulings carried: strict upgrade (legacy downloaded list never grants pruning eligibility, pre-upgrade files untouched, upgrade notice in release notes and first-startup app log); either authentication method alone satisfies required authentication; startup failure uses the existing shutdown/restart path; version stays 1.8.2 unless compatibility must break (then 1.9.0). Awaiting owner approval. Nothing implemented.
 
 - 2026-11-18: Phase 127 planned. Research found Sonarr/Radarr cannot compute the body HMAC SeedSyncarr verifies; owner chose to state the limit (no webhook_secret recommendation for *arr) and widened D-08 to fix SECURITY.md lines ~40 and ~43. Backlog 999.8 (webhook auth the *arrs can send) captured. D-14 annotated: three Usage Examples accuracy corrections.
 
@@ -171,6 +173,7 @@ Decisions are logged in PROJECT.md Key Decisions table.
 
 ### Blockers/Concerns
 
+- None new at v1.8.2 roadmap creation (2026-11-29). The NAS local-build watch-out below still applies: Phase 134 deploys the CI-published `:1.8.2` image pinned by digest, never a local build and never `:dev`.
 - None at v1.8.1 roadmap creation. Watch-out carried from v1.8.0: NAS local-build is blocked by the QEMU limitation (deploy-environment, not a code defect) — Phase 130 deploys the CI-published multi-arch `:1.8.1` image pinned by digest, never a local build and never `:dev`.
 - Phase 123 D-01 live check: GAP-1 (scanner false ERROR) CLOSED live on DEV_PIN_GAP (123-11/12, 2026-10-26, 0 occurrences in 6 restarts). GAP-2 (lftp `Error stopping lftp during controller exit` / `Could not terminate the child`) also now CLOSED live on DEV_PIN_GAP2 (123-16/123-17, 2026-10-26): zero occurrences of the old detector strings across 5 restarts (I1, I2, A1, A2, I3) plus the A1r rerun; A2 independently confirmed the 123-13 fallback genuinely reaping lftp out of a live `state=D` condition during an actual active-transfer restart (0.35s, well inside the 2.0s bound). `CHECK_STATUS_GAP2=PASS` recorded in 123-LIFE-EVIDENCE.md. 123-07 wrote the Phase 123 final verdict (PASSED) and restored the sandbox to 1.7.6 (`IMAGE_PIN_L0`) via `teardown.sh --final`, fresh-session verified; the owner reviewed an independent PR #137 deep review and replied verbatim "approve, backlog both items", closing LIFE-01/LIFE-02. Phase 123 closed 2026-10-27: verified (7/7 must-haves; `gaps_found` with one minor, non-blocking gap — 123-REVIEW WR-01 SIGINT grace — auto-parked to the ROADMAP backlog together with the two owner-backlogged PR #137 items, one of which — WebAppJob cleanup per-step isolation — is now promoted into Phase 129). PR #137 remains a draft awaiting the owner's merge decision; local docs commits after its head (4074b0c) are unpushed.
 
@@ -184,7 +187,7 @@ Decisions are logged in PROJECT.md Key Decisions table.
 
 ## Future Work
 
-ROADMAP.md is authoritative. v1.8.1 Configuration and Shutdown Correctness is complete and archived (2026-11-29); 1.8.1 runs on NAS production by digest. No next milestone is active. Next: `/bm:new-milestone`.
+ROADMAP.md is authoritative. v1.8.1 Configuration and Shutdown Correctness is complete and archived (2026-11-29); 1.8.1 runs on NAS production by digest. v1.8.2 Pruning and Webhook Trust is active (Phases 131–134, roadmap created 2026-11-29, nothing implemented). Next: owner approval of the roadmap, then Phase 131.
 
 Performance and Usability and Pipeline Visibility remain conditional on measured need or recurring friction. Scanner buffering is a bounded investigation; residual recovery needs a specific reproducible failure. Sonarr API v5 remains backlog 999.5. Symlink filtering is already delivered and 999.4 was closed with no fix needed at release; see the 2026-11-18 reconciliation archive.
 
@@ -217,9 +220,11 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 
 ## Session Continuity
 
-Last session: 2026-11-22T20:34:31.851Z
-Stopped at: Completed 130-03-PLAN.md
-Next action: Complete milestone v1.8.1 (`/bm:complete-milestone`).
+Last session: 2026-11-29T20:49:01.000Z
+Stopped at: v1.8.2 roadmap created (Phases 131–134); awaiting owner approval
+Next action: Owner approves the roadmap, then `/bm:discuss-phase 131`.
+
+**Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
 
 **Prior session (2026-10-28):** Completed 126-06-PLAN.md -- production deployed to :1.8.0@sha256:6e8d453f...4879aa7 by digest, clean recovery confirmed, owner verbatim 'confirmed'. Phase 126 complete; v1.8.0 Reliability milestone (Phases 121-126, 13/13 requirements) fully delivered.
 
@@ -234,7 +239,8 @@ Earlier context: Reliability follows at Phase 121. Owner rotates credentials on 
 
 ## Operator Next Steps
 
-- Start the next milestone with /bm:new-milestone
+- Review and approve the v1.8.2 roadmap (Phases 131–134)
+- Then start Phase 131 (Prune Only Transferred Files) with /bm:discuss-phase 131
 - Owner decides when to push the local planning commits on `main` (pushing `main` publishes `:dev`)
 
 ## Deferred Items
@@ -273,6 +279,14 @@ Backlog items promoted into the v1.8.1 roadmap (2026-11-18), retained above for 
 | Backlog Narrow (Phase 122 review WR-04) | Arr API key normalization | Promoted into Phase 128 (Arr Key Normalization); delivered in 1.8.1 |
 | Backlog Narrow (Phase 123 PR #137 review) | WebAppJob cleanup per-step isolation | Promoted into Phase 129 (Web-Service Cleanup Isolation); delivered in 1.8.1 |
 
+Backlog items promoted into the v1.8.2 roadmap (2026-11-29), retained in the ROADMAP Backlog for provenance only:
+
+| Category | Item | Status |
+|----------|------|--------|
+| Backlog 999.9 | Prune only files SeedSyncarr transferred | Promoted into Phase 131 (Prune Only Transferred Files); not started |
+| Backlog 999.8 | Webhook authentication Sonarr/Radarr can send | Promoted into Phase 132 (Arr-Compatible Webhook Authentication); not started |
+| Backlog 999.10 | Surface web-server startup failure (port in use) to the app log | Promoted into Phase 133 (Startup Failure Visibility); not started |
+
 Open artifacts acknowledged at v1.8.1 close (2026-11-29): the same three verification files listed for v1.8.0 above (Phases 119, 123, 124), unchanged and from earlier milestones. Nothing open from Phases 127–130.
 
 Items deferred during v1.8.1:
@@ -280,6 +294,6 @@ Items deferred during v1.8.1:
 | Category | Item | Status |
 |----------|------|--------|
 | Accepted risk (Phase 129 SA-01) | Web request stuck in its handler at an in-app restart leaves one idle paste worker thread | Accepted by owner 2026-11-20; cleared by container restart |
-| Backlog 999.10 (Phase 129 SA-02) | Port-bind failure at web-server startup logs only to stderr | Deferred to backlog |
+| Backlog 999.10 (Phase 129 SA-02) | Port-bind failure at web-server startup logs only to stderr | Deferred to backlog; promoted into Phase 133 (v1.8.2) 2026-11-29 |
 | Dependabot #110 | minimatch helper package | Declined by owner at 1.8.1 (Phase 130-02) |
 | Dependabot | paste #146, pytz #145, Angular group, puppeteer, pytest, mkdocs-material | Left open at 1.8.1 with reasons (Phase 130-01) |

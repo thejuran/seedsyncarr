@@ -1,6 +1,6 @@
 # Roadmap: SeedSyncarr
 
-Updated 2026-11-29. No milestone is active. Milestone v1.8.1 Configuration and Shutdown Correctness shipped 2026-11-29 (Phases 127–130; 1.8.1 published and running on NAS production by digest). Existing implementation must be checked before planning any carried-forward fix.
+Updated 2026-11-29. Milestone v1.8.2 Pruning and Webhook Trust is active (Phases 131–134, started 2026-11-29; roadmap created, nothing implemented). Milestone v1.8.1 Configuration and Shutdown Correctness shipped 2026-11-29 (Phases 127–130; 1.8.1 published and running on NAS production by digest). Existing implementation must be checked before planning any carried-forward fix.
 
 ## Milestones
 
@@ -9,6 +9,7 @@ Updated 2026-11-29. No milestone is active. Milestone v1.8.1 Configuration and S
 - ✅ v1.7.7 Sonarr 5 Compatibility -- Phase 120 (closed 2026-10-20; verified, no release needed)
 - ✅ v1.8.0 Reliability -- Phases 121–126 (shipped 2026-10-28)
 - ✅ v1.8.1 Configuration and Shutdown Correctness -- Phases 127–130 (shipped 2026-11-29)
+- 🔨 v1.8.2 Pruning and Webhook Trust -- Phases 131–134 (in progress)
 
 Future milestone names and scope are below; their versions remain unassigned. Earlier release history remains in STATE.md and milestone archives.
 
@@ -45,9 +46,97 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
 
 </details>
 
+### 🔨 v1.8.2 Pruning and Webhook Trust (Phases 131–134, in progress)
+
+**Goal:** Make deletion depend on proof that SeedSyncarr itself transferred the file, give Sonarr/Radarr a webhook authentication method they can actually send, and make web-server startup failures visible in the app log; release and deploy 1.8.2 (1.9.0 only if a fix cannot stay backward compatible).
+
+**Requirements:** `REQUIREMENTS.md` (16: PRUNE-01..07, HOOK-06..10, WEB-03..04, REL-09..10). Scope agreed 2026-11-29 from backlog 999.9, 999.8 and 999.10; research skipped by the owner, so each phase gets focused research during plan-phase. Order is the owner's: pruning, then webhook authentication, then startup-failure logging, then the release. Boundaries: cleanup backlog items, the conditional Performance/Pipeline Visibility milestones and Sonarr API v5 (999.5) stay out; existing completion/import/deletion safeguards stay intact.
+
+**Owner rulings carried into every phase:** strict upgrade (the legacy name/size "downloaded" list never grants pruning eligibility; files already in the downloads folder before the upgrade are left untouched; the release notes and a first-startup app-log message explain the one-time manual cleanup). "Forged" means a webhook that fails authentication when authentication is enabled; with authentication disabled the app cannot tell forged from real, so the transfer record is the protection. Either authentication method alone (body HMAC, or credentials Sonarr/Radarr can send) satisfies required authentication. A web-server startup failure goes through the existing orderly shutdown/restart path. The strict rule is a safety fix; it does not claim zero data-loss risk overall.
+
+**CI gate (every phase):** full Python suite green AND whole-tree `ruff check src/python/` clean (CI runs ruff as a separate gate from pytest, so build-verify must run it on the whole tree, not just touched files); Python `fail_under` ≥ 88 holds; every targeted regression shown to fail before its fix and pass after.
+
+- [ ] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion
+- [ ] **Phase 132: Arr-Compatible Webhook Authentication** - Sonarr/Radarr can authenticate import webhooks with credentials they can send, alongside the existing body HMAC, with clear setup and rejection messages
+- [ ] **Phase 133: Startup Failure Visibility** - A web server that cannot start (for example port 8800 in use) says so in the app log and the app shuts down in an orderly way
+- [ ] **Phase 134: Release 1.8.2** - Release gate on the exact image digest, publication with the upgrade notice, and NAS production deploy pinned to that digest
+
+#### Phase Details
+
+### Phase 131: Prune Only Transferred Files
+
+**Goal**: A local item is pruned only when SeedSyncarr holds its own durable record of having transferred it; an import webhook, the legacy downloaded list or a name/size match never authorizes deletion on its own
+**Depends on**: Nothing (first phase of the milestone; follows Phase 130)
+**Requirements**: PRUNE-01, PRUNE-02, PRUNE-03, PRUNE-04, PRUNE-05, PRUNE-06, PRUNE-07
+**Success Criteria** (what must be TRUE):
+
+  1. An item SeedSyncarr finishes transferring gets a transfer record that survives a restart, and that item is still pruned as before: after import confirmation and the safety delay, with pruning enabled (regression guard)
+  2. A file placed in the downloads folder by hand or by another tool, whose name and size match a seedbox item, is never pruned: not after a legitimate import webhook, and not after a forged one. Every deletion needs both the transfer record and a matching import. With webhook authentication enabled, a webhook that fails authentication is rejected before it is processed; with it disabled, the transfer-record requirement is what protects the file (regression test fails before the fix, passes after)
+  3. Strict upgrade: starting the new version on existing state that contains the legacy name/size "downloaded" list prunes nothing that was in the downloads folder before the upgrade, whatever import webhooks arrive; the legacy list never grants pruning eligibility
+  4. The first startup after the upgrade writes an app-log message saying that pre-upgrade files need a one-time manual cleanup and why, and the draft 1.8.2 release notes carry the same upgrade notice (published in Phase 134)
+  5. When an imported item is not pruned because it has no transfer record, the app log says so with that reason; a skipped cleanup is never silent
+
+**Scope note:** backlog 999.9 also names a stale comment at `controller.py:31-32` (says a 300 s default safety delay; actual 60 s). Correct it here as a comment-only change; it is not a requirement.
+**Plans**: TBD
+
+### Phase 132: Arr-Compatible Webhook Authentication
+
+**Goal**: The user can secure import webhooks with credentials entered in Sonarr's and Radarr's own webhook connection settings, while existing body-HMAC setups keep working unchanged
+**Depends on**: Phase 131 (owner-mandated order: pruning first; no known code dependency)
+**Requirements**: HOOK-06, HOOK-07, HOOK-08, HOOK-09, HOOK-10
+**Success Criteria** (what must be TRUE):
+
+  1. With credentials entered in Sonarr's and Radarr's own webhook connection settings and no body signature, an import webhook is accepted and processed
+  2. Existing `X-Webhook-Signature` body-HMAC setups work unchanged. When authentication is required, either supported method on its own satisfies it (a valid HMAC signature, or valid credentials Sonarr/Radarr can send); Sonarr and Radarr never also need a signature they cannot send
+  3. When authentication is required, a webhook that passes neither method is rejected. Credentials are compared in constant time, and the new credential is handled like the other secrets: redacted in config responses, encryptable at rest, never logged or echoed
+  4. A rejected webhook writes a clear, secret-free reason to the app log (missing credentials, wrong credentials, or authentication required but not configured), and Sonarr's and Radarr's webhook Test button shows a failure
+  5. Settings and the docs (README, SECURITY.md, `docs/CONFIGURATION.md`) tell the user exactly what to enter in Sonarr and Radarr, and now recommend enabling webhook authentication for them
+
+**Plans**: TBD
+**UI hint**: yes
+
+### Phase 133: Startup Failure Visibility
+
+**Goal**: A web server that cannot start is reported in the app log with an actionable message, and the app stops in an orderly way instead of syncing with nothing to explain the missing UI
+**Depends on**: Phase 132 (owner-mandated order; no known code dependency on Phases 131–132)
+**Requirements**: WEB-03, WEB-04
+**Success Criteria** (what must be TRUE):
+
+  1. With the web port already taken (for example 8800 in use), the app log itself, not only container stderr, records a clear "web server could not start" error naming the port and the likely cause (test with a pre-bound port fails before the fix, passes after)
+  2. After that failure the app shuts down through its existing shutdown/restart path, with no new mechanism: the other components stop cleanly and it does not keep syncing with an unreachable UI
+  3. A normal start, stop and in-app restart behave as before: no startup-failure error is logged when the server starts successfully (regression guard)
+
+**Plans**: TBD
+
+### Phase 134: Release 1.8.2
+
+**Goal**: 1.8.2 passes its release gate on the exact release image digest and is running on NAS production, pinned to that digest
+**Depends on**: Phases 131, 132, 133 (all milestone work complete)
+**Requirements**: REL-09, REL-10
+**Success Criteria** (what must be TRUE):
+
+  1. Before the tag, open Dependabot alerts and PRs get the routine release triage with the owner in plain terms, and that triage does not widen the milestone into unrelated fixes. The version stays 1.8.2 unless a fix must break compatibility, in which case it becomes 1.9.0
+  2. On the sandbox, against the exact release image digest: hand-placed files survive a legitimate import webhook and a forged one (rejected when authentication is enabled; not pruned when it is disabled), and an item SeedSyncarr transferred is still pruned after import
+  3. On the same digest: webhook authentication works end to end with real Sonarr and real Radarr, and a port-in-use startup failure appears in the app log and the app shuts down in an orderly way
+  4. 1.8.2 is published to GHCR, GitHub and PyPI, with release notes that include the upgrade notice (pre-upgrade files need a one-time manual cleanup, and why)
+  5. NAS production is deployed using the **exact smoke-tested image digest** (pinned `:1.8.2@sha256:…`), followed by a successful post-deploy scan and owner confirmation
+
+**Plans**: TBD
+
+#### Progress
+
+| Phase | Plans Complete | Status | Completed |
+|-------|----------------|--------|-----------|
+| 131. Prune Only Transferred Files | 0/TBD | Not started | - |
+| 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
+| 133. Startup Failure Visibility | 0/TBD | Not started | - |
+| 134. Release 1.8.2 | 0/TBD | Not started | - |
+
+**Done when:** all four success-criteria sets are verified, targeted regressions and required repository gates pass, the release gate passes on the exact image digest (hand-placed files survive legitimate and forged import webhooks, a transferred item is still pruned, authentication works with real Sonarr and Radarr, a startup failure appears in the app log), and 1.8.2 is deployed to NAS production. Boundaries: no automatic cleanup of pre-upgrade files, no removal of body-HMAC verification, no running without a UI after a web-server startup failure, no cleanup-backlog or conditional-milestone work.
+
 ## Backlog
 
-Items marked Narrow fed the v1.8.1 milestone (promoted into phases 127–129, shipped in 1.8.1); Deferred items remain conditional candidates, not promised fixes or additional phases. Promote a fix only for a demonstrated gap, recording the evidence, smallest scope and finish line. A reproduced data-loss risk or measured resource problem may change the priority order.
+Items marked Narrow fed the v1.8.1 milestone (promoted into phases 127–129, shipped in 1.8.1); 999.9, 999.8 and 999.10 feed the active v1.8.2 milestone (promoted into Phases 131, 132 and 133); Deferred items remain conditional candidates, not promised fixes or additional phases. Promote a fix only for a demonstrated gap, recording the evidence, smallest scope and finish line. A reproduced data-loss risk or measured resource problem may change the priority order.
 
 ### Deferred: Scanner buffering (first investigation candidate)
 
@@ -145,13 +234,19 @@ Plans:
 
 ### 999.8: Webhook authentication Sonarr/Radarr can send
 
+**Disposition (2026-11-29):** Selected for v1.8.2 Pruning and Webhook Trust; promoted into Phase 132 (v1.8.2) on 2026-11-29 at roadmap creation. Retained here for provenance only; plan and track implementation in Phase 132, not as a separate backlog phase.
+
 **Captured:** 2026-11-18 (Phase 127 research). SeedSyncarr verifies inbound import webhooks only via an HMAC-SHA256 of the request body in `X-Webhook-Signature` (`src/python/web/handler/webhook.py`). Sonarr (confirmed in `WebhookProxy.cs`, PR #7371) and Radarr (assumed same) send only fixed custom headers or basic auth and never compute a signature, so setting `webhook_secret` or `webhook_require_secret = true` rejects every import webhook (401/503) and pruning silently stops (fail-safe, nothing deleted). **Scope:** accept an authentication method the *arrs can send (e.g. a fixed shared-secret header or basic-auth credentials, constant-time compared) alongside or instead of body HMAC, then update README/SECURITY.md advice. Owner chose backlog 2026-11-18. Not in v1.8.1.
 
 ### 999.9: Prune only files SeedSyncarr transferred
 
+**Disposition (2026-11-29):** Selected for v1.8.2 Pruning and Webhook Trust; promoted into Phase 131 (v1.8.2) on 2026-11-29 at roadmap creation. Retained here for provenance only; plan and track implementation in Phase 131, not as a separate backlog phase.
+
 **Captured:** 2026-11-18 (Phase 127 code review WR-02 / SA-01). The README (How It Works, the Security section's forged-import sentence) and `docs/CONFIGURATION.md:169` say pruning applies only to releases SeedSyncarr itself downloaded. The code does not check that: an item is treated as downloaded when a local entry has the same name as a seedbox entry and is at least as large (`src/python/controller/model_builder.py:510-525`, `model_pipeline.py:205-227`, `controller.py:828-970`), so a copy placed in the downloads folder by hand or by another tool can be pruned after a real or forged import webhook. **Owner ruling 2026-11-18:** keep the docs' promise and make the code true (record which files SeedSyncarr transferred and prune only those), rather than weakening the wording. The README ships with this claim ahead of the code until the fix lands. Also fix the stale comment at `controller.py:31-32` (says 300 s default safety delay; actual 60 s, review SA-02). Milestone placement is the owner's call.
 
 ### 999.10: Surface web-server startup failure (port in use) to the app log
+
+**Disposition (2026-11-29):** Selected for v1.8.2 Pruning and Webhook Trust; promoted into Phase 133 (v1.8.2) on 2026-11-29 at roadmap creation. Retained here for provenance only; plan and track implementation in Phase 133, not as a separate backlog phase.
 
 **Captured:** 2026-11-20 (Phase 129 code review SA-02). If the web server cannot bind its port at startup (e.g. port 8800 taken by another NAS service, or the old server still holding it during a fast in-app restart), `httpserver.serve()` raises on the daemon server thread in `MyWSGIRefServer.run()` (`src/python/web/web_app_job.py`). The traceback goes to container stderr via `threading.excepthook`, not the app log, and `WebAppJob` keeps running: syncing continues but the UI is unreachable with nothing in the app log to explain it. Pre-existing (not introduced by Phase 129). **Scope:** record the startup exception in `run()` and have `WebAppJob.execute()` raise it so `Job.run` logs a clear "web server could not start" error to the app log and the existing shutdown/restart path handles it; add a test with a pre-bound port. **Owner ruling 2026-11-20:** fix as its own backlog item, not inside Phase 129; not in v1.8.1 unless the owner promotes it.
 
