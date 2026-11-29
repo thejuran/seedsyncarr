@@ -1,17 +1,17 @@
 ---
 gsd_state_version: 1.0
-milestone: v1.8.1
-milestone_name: Configuration and Shutdown Correctness
-status: Awaiting next milestone
-stopped_at: "v1.8.1 Configuration and Shutdown Correctness milestone closed and archived (Phases 127-130, 11/11 requirements); 1.8.1 running on NAS production"
-last_updated: "2026-11-29T20:32:56.195Z"
-last_activity: 2026-11-29 — Milestone v1.8.1 completed and archived
+milestone: v1.8.2
+milestone_name: Pruning and Webhook Trust
+status: "planning — defining v1.8.2 requirements"
+stopped_at: "v1.8.2 Pruning and Webhook Trust started; defining requirements (999.9, 999.8, 999.10)"
+last_updated: "2026-11-29T20:43:43.577Z"
+last_activity: 2026-11-29
 progress:
-  total_phases: 4
-  completed_phases: 4
-  total_plans: 13
-  completed_plans: 13
-  percent: 100
+  total_phases: 0
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -21,14 +21,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** Reliable file sync from seedbox to local with automated media library integration
-**Current focus:** Planning next milestone (v1.8.1 Configuration and Shutdown Correctness shipped and archived 2026-11-29)
+**Current focus:** v1.8.2 Pruning and Webhook Trust — defining requirements (prune only transferred files, *arr-compatible webhook auth, startup-failure logging)
 
 ## Current Position
 
-Phase: Milestone v1.8.1 complete
+Phase: Not started (defining requirements)
 Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-11-29 — Milestone v1.8.1 completed and archived
+Status: Defining requirements
+Last activity: 2026-11-29 — Milestone v1.8.2 started
 
 ## Accumulated Context
 

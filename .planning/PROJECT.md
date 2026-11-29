@@ -310,9 +310,22 @@ Dependency security fixes (hono/node-server overrides) and CI verification.
 - ✓ Web-service shutdown steps (stop app, stop web server, join its thread) each run independently: a failure is logged and the rest still run; steps that do not apply after a partial startup are skipped quietly; the thread join is bounded at 5 s inside the 10 s Docker grace; the server adapter stops immediately and race-free at any point of startup (never binds the port if stopped first) and its server/worker threads are daemon so an unstopped server cannot hold the process open. Fail-before/pass-after tests incl. real-server stuck-request and child-process exit proofs; PR #156 CI green (WEB-01, WEB-02) — Validated in Phase 129: Web-Service Cleanup Isolation (v1.8.1; live restart check carried to Phase 130)
 - ✓ 1.8.1 released and deployed: Dependabot triaged with the owner before the tag. Soupsieve 4.1.3 rolled in, closing 4 alerts. Minimatch #110 declined by the owner. Paste and pytz left out with reasons. PR #156 merged as `9d89848c`, release PR #157 as `f94fc0a8`. Tag `v1.8.1` published GHCR (`sha256:0e832764…`), GitHub release and PyPI. Sandbox smoke 9/9 on the exact digest, including padded Sonarr v4 and Radarr keys, queue checks, a real transfer and clean stop/restart. NAS production pinned to `:1.8.1@sha256:0e832764…` with a successful scan, a probe queue check, wud restored and owner confirmed. Release notes corrected after publish to list the secret-echo removal (REL-07, REL-08). Validated in Phase 130: Release 1.8.1 (2026-11-29)
 
+## Current Milestone: v1.8.2 Pruning and Webhook Trust
+
+**Goal:** Make deletion depend on proof that SeedSyncarr itself transferred the file, give Sonarr/Radarr a webhook authentication method they can actually send, and make web-server startup failures visible in the app log; release and deploy 1.8.2 (1.9.0 if a fix cannot stay backward compatible).
+
+**Target features (in order):**
+- Prune only files SeedSyncarr transferred (backlog 999.9). An import webhook alone never authorizes deletion. Only verified transfers recorded after the upgrade qualify. The legacy name/size "downloaded" list never grants pruning eligibility, so pre-upgrade files stay untouched and an upgrade notice explains the one-time manual cleanup.
+- Webhook authentication Sonarr/Radarr can send (backlog 999.8), alongside the existing body-HMAC check, with clear configuration guidance and clear rejection messages.
+- Web-server startup failures, such as port 8800 already in use, appear in the app log with an actionable message (backlog 999.10).
+
+**Release gate:** hand-placed files survive both legitimate and forged import webhooks; supported authentication works end to end with real Sonarr/Radarr; a startup failure appears in the app log.
+
+**Key context:** The strict upgrade rule is a safety fix. It stops legacy records from authorizing deletion; it does not claim zero data-loss risk overall. Cleanup backlog items and the conditional Performance/Pipeline Visibility milestones stay out of this release.
+
 ## Current State
 
-v1.8.1 Configuration and Shutdown Correctness shipped 2026-11-29 (Phases 127–130, 11/11 requirements, PRs #155/#156/#157). 1.8.1 is published to GHCR, GitHub and PyPI and runs on NAS production at `ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764…` (rollback target 1.8.0 `sha256:6e8d453f…`). The milestone is archived (`milestones/v1.8.1-ROADMAP.md`, `v1.8.1-REQUIREMENTS.md`). No next milestone is active. Performance and Usability and narrow Pipeline Visibility remain conditional on evidence; other review findings remain in the ROADMAP Backlog (including 999.9, pruning only files SeedSyncarr transferred, which the README pruning wording runs ahead of, and 999.10, port-bind failure at startup).
+v1.8.1 Configuration and Shutdown Correctness shipped 2026-11-29 (Phases 127–130, 11/11 requirements, PRs #155/#156/#157). 1.8.1 is published to GHCR, GitHub and PyPI and runs on NAS production at `ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764…` (rollback target 1.8.0 `sha256:6e8d453f…`). The milestone is archived (`milestones/v1.8.1-ROADMAP.md`, `v1.8.1-REQUIREMENTS.md`). v1.8.2 Pruning and Webhook Trust started 2026-11-29 (backlog 999.9, 999.8, 999.10). Performance and Usability and narrow Pipeline Visibility remain conditional on evidence.
 
 ## Previous Milestone: v1.8.1 Configuration and Shutdown Correctness (Shipped 2026-11-29, tagged v1.8.1)
 
@@ -395,7 +408,12 @@ v1.8.1 Configuration and Shutdown Correctness shipped 2026-11-29 (Phases 127–1
 
 ### Active
 
-(None — next milestone not yet defined. v1.8.1 items moved to Validated.)
+v1.8.2 Pruning and Webhook Trust (scoped REQ-IDs in `.planning/REQUIREMENTS.md`):
+
+- [ ] Pruning requires a verified SeedSyncarr transfer record; a webhook alone, the legacy downloaded list, or a name/size match never authorizes deletion (999.9)
+- [ ] Sonarr/Radarr can authenticate import webhooks with a method they can send, alongside body HMAC, with clear setup and rejection messages (999.8)
+- [ ] Web-server startup failures are logged to the app log with an actionable message (999.10)
+- [ ] 1.8.2 released and deployed after the release gate passes
 
 
 <!-- v1.7.4 (shipped 2026-10-09) — Safety Patch. Three Python phases: deletion safety → transfer-state safety → durable state. -->
@@ -539,7 +557,7 @@ v1.4.0 hardened SeedSyncarr's public face for a Reddit launch: bounded hostile-r
 
 ## Project Status
 
-**Status:** Between milestones. v1.8.1 Configuration and Shutdown Correctness shipped 2026-11-29 and is archived; 1.8.1 runs on NAS production. Next milestone not yet defined.
+**Status:** Planning v1.8.2 Pruning and Webhook Trust (started 2026-11-29). v1.8.1 Configuration and Shutdown Correctness shipped 2026-11-29 and is archived; 1.8.1 runs on NAS production.
 
 Shipped milestone history: `.planning/MILESTONES.md`.
 
@@ -561,4 +579,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-11-29 after v1.8.1 milestone*
+*Last updated: 2026-11-29 after starting v1.8.2 milestone*
