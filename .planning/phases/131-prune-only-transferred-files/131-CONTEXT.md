@@ -1,0 +1,127 @@
+# Phase 131: Prune Only Transferred Files - Context
+
+**Gathered:** 2026-11-29
+**Status:** Ready for planning
+
+<domain>
+## Phase Boundary
+
+Automatic pruning (auto-delete after import) removes a local item only when SeedSyncarr holds its own durable ownership record for everything it would delete. An import webhook, the legacy name/size "downloaded" list, or a name/size match never authorizes deletion on its own. Covers PRUNE-01..07 plus the stale safety-delay comment at `src/python/controller/controller.py:31-32` (comment-only fix: it says 300 s; the actual default is 60 s).
+
+Not in this phase: webhook authentication (Phase 132), startup-failure logging (Phase 133), publishing the release notes (Phase 134; this phase drafts the upgrade notice), per-file pruning (deferred). Manual "Delete local" from the UI is a user action and is not gated by ownership.
+
+</domain>
+
+<decisions>
+## Implementation Decisions
+
+### What counts as transferred (ownership)
+- **D-01:** Ownership is recorded durably **before** SeedSyncarr starts a transfer into a new, empty destination. Ownership follows from that pre-start record, not from seeing a transfer complete.
+- **D-02:** A resumed transfer keeps pruning eligibility only if its ownership record already exists, so SeedSyncarr's own transfers interrupted by a restart or stop/resume stay eligible. If SeedSyncarr completes a partial copy that was already present without a record (placed by hand, by another tool, or by an older version), the item never becomes prunable.
+- **D-03:** Ownership is per file. It covers the files SeedSyncarr transferred under a valid ownership record, plus extraction outputs SeedSyncarr records itself creating from archives that have valid transfer ownership. It never covers pre-existing files or files extracted by another tool.
+- **D-04:** Whole-folder pruning needs provenance covering **every** file it would delete. If any file in the folder lacks transfer or extraction provenance, the whole folder is left alone and the reason is logged. This applies to mixed packs (some episodes already present locally), even if SeedSyncarr later completes the pack, and to files added mid-transfer by another tool or by hand (for example Bazarr subtitles). Owning the destination folder does not grant ownership of files added to it.
+- **D-05:** A transfer that started under the old version and finishes after the upgrade counts as pre-upgrade: no trustworthy ownership record, not eligible, manual cleanup. Only transfers started under the new version are eligible.
+- **D-06:** Ownership is a new, separate durable record. The legacy `downloaded` list keeps its existing jobs (preventing re-downloads, the UI's DOWNLOADED state, the absence/re-grab lifecycle) but never grants pruning eligibility (PRUNE-04). Name/size matching, import evidence, and manual-delete membership must never create or recreate an ownership record.
+- **D-07:** Every deletion still needs both ownership and a matching import (PRUNE-03). Existing safeguards stay in place: the completion gate, the coverage check, the re-arm and defer logic, the state guard, and the safety delay.
+
+### Upgrade notice (PRUNE-05)
+- **D-08:** The notice is logged once, on the first startup that upgrades **existing** state. A marker is then persisted so restarts don't repeat it. Fresh installs get no legacy-cleanup notice. The release notes are the lasting reference.
+- **D-09:** The notice is generic and needs no folder scan. Use this wording (the owner's text; minor edits allowed for log formatting only):
+  > "Pruning safety upgrade: existing files without a SeedSyncarr ownership record will no longer be automatically deleted, including partial downloads started before this upgrade. Review and clean up these files manually when appropriate. New transfers recorded by SeedSyncarr remain eligible for pruning after import."
+- **D-10:** The draft 1.8.2 release notes (CHANGELOG) carry the same notice. Publication happens in Phase 134.
+
+### Skipped-prune message (PRUNE-06)
+- **D-11:** When an imported item isn't pruned for lack of ownership, log at **INFO**, once per item per reason, naming the item and the specific reason (for example no SeedSyncarr ownership record, or unowned content in the folder). Repeated checks with the same reason go to DEBUG. Log again at INFO if the reason changes.
+- **D-12:** Pre-upgrade items are logged the same way. Use "no SeedSyncarr ownership record" unless the item is reliably known to have started before the upgrade. Don't add migration tracking just to change the wording.
+- **D-13:** Log values that come from webhooks or the remote scanner are sanitized (CWE-117, `sanitize_log_value`), as with existing log lines.
+
+### Record lifetime
+- **D-14:** An ownership record is retired when its item is **confirmed** gone: pruned, deleted, or absent from both the seedbox and the local folder under the existing absence rules. A failed scan or a temporarily unavailable folder doesn't count as gone.
+- **D-15:** If a record is evicted at the capacity limit, log it visibly (not just at DEBUG). Eviction fails safe: the item becomes unprunable, and nothing (including name/size matching) recreates its record.
+- **D-16:** Each transfer gets a fresh record. After confirmed deletion the old record is retired. A re-grab writes new ownership before transferring into an empty destination, and becomes eligible only after verified completion. Resuming the same interrupted transfer keeps its existing record. Import confirmations from before the re-grab must not authorize pruning the new transfer.
+
+### Claude's Discretion
+- Storage shape and location of the ownership records (for example a new key in the controller persist file, written through the atomic `Persist.to_file`), the marker key, and the capacity numbers, within D-14 and D-15.
+- How "transfer started into an empty destination" is detected at queue time, covering both auto-queue and manual queue.
+- How extraction outputs are recorded and how the prune-time "every file covered" check is performed.
+- Whether the existing "Auto-delete refused ... not downloaded by SeedSyncarr" WARNING lines are kept, reworded, or folded into the new INFO skip reasons, as long as D-11's no-repeat rule holds for ownership skips.
+- Wording updates to README / docs/CONFIGURATION.md / SECURITY.md wherever they describe pruning eligibility, so they match the new behavior exactly. They already promise "only releases SeedSyncarr itself downloaded", which this phase makes true.
+
+</decisions>
+
+<specifics>
+## Specific Ideas
+
+- Owner principle: "Option 2's claimed downside is avoidable: durable ownership records let SeedSyncarr resume its own interrupted transfers without losing pruning eligibility." Safety comes first, and correctness for SeedSyncarr's own resumes is kept by recording ownership before the transfer starts.
+- Regression tests must cover, at minimum, each of these, and fail before the fix and pass after:
+  - a hand-placed name/size match with a legitimate webhook, and with a forged one
+  - a mixed pack
+  - an extra file added mid-transfer
+  - an in-flight transfer at upgrade
+  - a resume of an owned transfer, still pruned (PRUNE-07)
+  - an extracted release, still pruned
+  - a re-grab with an old import confirmation
+  - eviction at the cap
+  - a failed scan not retiring a record
+  - the upgrade notice logged once on upgraded state and never on a fresh install
+- The strict rule is a safety fix. It does not claim zero data-loss risk overall (ROADMAP owner rulings).
+
+</specifics>
+
+<canonical_refs>
+## Canonical References
+
+**Downstream agents MUST read these before planning or implementing.**
+
+### Requirements and scope
+- `.planning/REQUIREMENTS.md` — PRUNE-01..07 (Pruning Eligibility), Out of Scope table (strict upgrade, no automatic cleanup of pre-upgrade files)
+- `.planning/ROADMAP.md` — v1.8.2 owner rulings, CI gate, Phase 131 goal and success criteria and the scope note; Backlog 999.9 (provenance for this work, with the code locations from review WR-02 / SA-01 / SA-02)
+
+### User-facing promises this phase makes true
+- `README.md` — How It Works (~line 86, "applies only to releases SeedSyncarr itself downloaded"), Security section (~lines 218-226, forged-import sentence)
+- `docs/CONFIGURATION.md` §[AutoDelete] (~line 169) — eligibility promise, `delay_seconds` default 60
+- `SECURITY.md` — security posture text about pruning and forged imports
+- `CHANGELOG.md` — draft 1.8.2 entry carries the D-09 upgrade notice
+
+### Codebase maps
+- `.planning/codebase/ARCHITECTURE.md`, `.planning/codebase/CONCERNS.md`, `.planning/codebase/TESTING.md`
+
+</canonical_refs>
+
+<code_context>
+## Existing Code Insights
+
+### Reusable Assets
+- `ControllerPersist` (`src/python/controller/controller_persist.py`): JSON keys `downloaded`, `extracted`, `stopped`, `imported`, `imported_children`, `absent_since`; `BoundedOrderedSet` with per-collection eviction counters. This is the natural home for an ownership key and the upgrade marker. It loads in `from_str` and is written by the atomic `Persist.to_file` (Phase 118).
+- `sanitize_log_value` (`common`) for CWE-117-safe log values.
+- The absence/lifecycle tracking in `ModelPipeline` (`_LIFECYCLE_ABSENCE_THRESHOLD_SECONDS`, `absent_since`, `_on_root_lifecycle_reset`) already detects re-grabs and "confirmed gone", which D-14 and D-16 can hook into.
+
+### Established Patterns (and why `downloaded` can't be ownership)
+- `downloaded_file_names` has several writers with different meanings:
+  - `ModelPipeline.detect_and_track_download` / `_commit_downloaded_membership`: any model DOWNLOADED/EXTRACTED state, which comes from `ModelBuilder._check_downloaded_state` (local_size ≥ remote_size, the name/size match that admits hand-placed files)
+  - the import-evidence commit in `Controller.__check_webhook_imports` (~line 970)
+  - `CommandProcessor` DELETE_LOCAL (~line 300, "completed and intentionally removed")
+  - the `imported` + remote-copy commit
+- Pruning reads it at two gates: the webhook evidence gate (`controller.py` ~line 839) and the Timer-fire evidence gate (`controller.py` ~line 1413, "Auto-delete refused ... not downloaded by SeedSyncarr"). Both must move to ownership plus coverage of every file.
+- `AutoDeleteManager.run_bfs_and_coverage` (`auto_delete_manager.py`) already walks on-disk children for the per-child import coverage check. The "every file owned" check (D-04) can reuse that walk.
+- Early child credits (`__credit_early_child`, pending notices, the post-transfer grace window) write `imported_children` only and never arm deletion on their own. They stay as they are; final deletion additionally needs ownership.
+
+### Integration Points
+- Transfer start: auto-queue (`controller/auto_queue.py`) and manual queue commands (`controller/command_processor.py`) feeding `LftpManager`. Ownership is written before the transfer starts (D-01), together with the "destination empty" check.
+- Extraction completion: `ModelPipeline` extracted results (`extracted_file_names`) and `controller/extract/` record outputs from owned archives (D-03).
+- Auto-delete Timer fire path in `controller.py` (~lines 1395-1500) and webhook acceptance (~lines 820-1040).
+- Startup: persist load in `Controller.__init__` (~line 197), where the D-08 upgrade detection and marker go.
+
+</code_context>
+
+<deferred>
+## Deferred Ideas
+
+- Per-file pruning: deleting only the SeedSyncarr-owned files from a mixed folder and leaving the rest. The owner kept it out of this milestone; backlog candidate.
+
+</deferred>
+
+---
+
+*Phase: 131-prune-only-transferred-files*
+*Context gathered: 2026-11-29*
