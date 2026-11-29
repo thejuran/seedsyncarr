@@ -1,8 +1,8 @@
 ---
 phase: 130-release-1-8-1
 verified: 2026-11-29T20:27:00Z
-status: human_needed
-score: 11/12 must-haves verified
+status: passed
+score: 12/12 must-haves verified (after owner resolution of human items, 2026-11-29)
 has_blocking_gaps: false
 overrides_applied: 0
 human_verification:
@@ -175,3 +175,17 @@ Limits of this verification: the sandbox smoke and the production queue probe ar
 
 _Verified: 2026-11-29T20:27:00Z_
 _Verifier: Claude (bm-verifier)_
+
+
+## Human verification resolution (2026-11-29)
+
+1. **Owner confirmation.** The owner was asked directly and replied verbatim "Confirmed". It is
+   recorded in `130-DEPLOY-EVIDENCE.md` under `## Owner confirmation, correction`, which also
+   withdraws the earlier overstated line. REL-08's owner-confirmation clause is now met.
+2. **WR-01 release notes.** The owner chose "Fix now (Recommended)".
+   - The published GitHub release body is corrected: it adds the secret-echo removal and the
+     malformed-key rejection, and the rollback sentence no longer says "only the two issues".
+   - `release-notes.md` and `CHANGELOG.md` on `main` now match.
+   - Nothing was rebuilt and the tag is unchanged.
+
+Status is updated to `passed`.
