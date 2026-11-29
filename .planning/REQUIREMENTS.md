@@ -1,0 +1,89 @@
+# Requirements: SeedSyncarr
+
+**Defined:** 2026-11-29
+**Core Value:** Reliable file sync from seedbox to local with automated media library integration
+
+## v1.8.2 Requirements
+
+Milestone v1.8.2 Pruning and Webhook Trust. Order of work: pruning, then webhook authentication, then startup-failure logging, then release. Each requirement maps to one roadmap phase.
+
+### Pruning Eligibility (backlog 999.9)
+
+- [ ] **PRUNE-01**: When SeedSyncarr finishes transferring an item, it keeps a durable record of that transfer, and the record survives restarts.
+- [ ] **PRUNE-02**: An item is pruned only when it has that transfer record. A local file whose name and size match a seedbox item, but which was placed by hand or by another tool, is never pruned, even after a legitimate import webhook.
+- [ ] **PRUNE-03**: Every deletion requires both independent transfer provenance (PRUNE-01) and a matching import. An import webhook alone never authorizes deletion. When webhook authentication is enabled, a forged webhook (one that fails authentication) is rejected before it is processed. When authentication is disabled, the app cannot reliably tell a forged webhook from a real one, so the transfer-record requirement is what protects files.
+- [ ] **PRUNE-04**: After the upgrade, the legacy name/size "downloaded" list never grants pruning eligibility. Items already in the downloads folder before the upgrade are left untouched.
+- [ ] **PRUNE-05**: The upgrade explains the change. The release notes, and an app-log message at first startup after the upgrade, say that pre-upgrade files need a one-time manual cleanup and why.
+- [ ] **PRUNE-06**: When an imported item is not pruned because it has no transfer record, the app log says so with that reason, so a skipped cleanup is never silent.
+- [ ] **PRUNE-07**: Items SeedSyncarr transferred after the upgrade are still pruned as before, after import confirmation and the safety delay, with pruning enabled. This is a regression guard.
+
+### Webhook Authentication (backlog 999.8)
+
+- [ ] **HOOK-06**: The user can secure import webhooks with credentials entered in Sonarr's and Radarr's own webhook connection settings, without a body signature.
+- [ ] **HOOK-07**: Existing body-HMAC (`X-Webhook-Signature`) verification keeps working unchanged for existing setups. When authentication is required, either supported method on its own satisfies it: a valid HMAC signature, or valid *arr-sendable credentials. Sonarr and Radarr never also need a signature they cannot send.
+- [ ] **HOOK-08**: When webhook authentication is required, a webhook that passes neither supported method is rejected. Credentials are compared in constant time. The new credential is treated like the other secrets: it is redacted in config responses, can be encrypted at rest, and is never logged or echoed.
+- [ ] **HOOK-09**: A rejected webhook writes a clear, secret-free reason to the app log (missing credentials, wrong credentials, or authentication required but not configured). Sonarr's and Radarr's webhook Test button shows a failure.
+- [ ] **HOOK-10**: Settings and the docs (README, SECURITY.md, docs/CONFIGURATION.md) tell the user exactly what to enter in Sonarr and Radarr, and now recommend enabling webhook authentication for the *arrs.
+
+### Startup Failure Visibility (backlog 999.10)
+
+- [ ] **WEB-03**: If the web server cannot start, for example because port 8800 is already in use, the app log records a clear "web server could not start" error naming the port and the likely cause.
+- [ ] **WEB-04**: After a web-server startup failure, the app shuts down in an orderly way through its existing shutdown/restart path: the other components stop cleanly, and it does not keep syncing with an unreachable UI.
+
+### Release (1.8.2)
+
+- [ ] **REL-09**: The release gate passes on the sandbox against the exact release image digest, showing all of the following:
+  - Hand-placed files survive a legitimate import webhook.
+  - Hand-placed files survive a forged import webhook.
+  - An item SeedSyncarr transferred is still pruned after import.
+  - Webhook authentication works end to end with real Sonarr and real Radarr.
+  - A port-in-use startup failure appears in the app log and the app shuts down in an orderly way.
+- [ ] **REL-10**: 1.8.2 is published to GHCR, GitHub and PyPI, with release notes that include the upgrade notice, and NAS production is deployed by that digest with a successful post-deploy scan. Before the tag, open Dependabot alerts get the routine release triage with the owner; that triage does not widen this milestone into unrelated fixes. The version stays 1.8.2 unless a fix must break compatibility, in which case it becomes 1.9.0.
+
+## Future Requirements
+
+None committed. These stay in the ROADMAP Backlog or as conditional milestones:
+
+- Cleanup backlog: the SIGINT shutdown grace, model-stream resync comment and tests, the extract-staging items (max-deferrals config key, helper module split, log sanitization, test gaps), and 999.7 (CI Docker build speedup).
+- The conditional milestones: Performance and Usability, and Pipeline Visibility.
+- 999.5: Sonarr API v5.
+
+## Out of Scope
+
+| Feature | Reason |
+|---------|--------|
+| Trusting the legacy downloaded list for pruning | Owner ruling 2026-11-29 (strict): the list was built from name/size matching and is not proof of a transfer |
+| Automatic cleanup of pre-upgrade files | Follows from the strict rule. The user cleans them up by hand once, guided by the upgrade notice |
+| Removing body-HMAC verification | Backward compatibility; existing setups keep working |
+| Keeping the app running without a UI after a web-server startup failure | Owner ruling 2026-11-20 (999.10): failures go through the existing shutdown/restart path |
+| Cleanup backlog items and conditional milestones | Owner scope decision 2026-11-29: keep this release focused |
+
+## Traceability
+
+| Requirement | Phase | Status |
+|-------------|-------|--------|
+| PRUNE-01 | TBD | Pending |
+| PRUNE-02 | TBD | Pending |
+| PRUNE-03 | TBD | Pending |
+| PRUNE-04 | TBD | Pending |
+| PRUNE-05 | TBD | Pending |
+| PRUNE-06 | TBD | Pending |
+| PRUNE-07 | TBD | Pending |
+| HOOK-06 | TBD | Pending |
+| HOOK-07 | TBD | Pending |
+| HOOK-08 | TBD | Pending |
+| HOOK-09 | TBD | Pending |
+| HOOK-10 | TBD | Pending |
+| WEB-03 | TBD | Pending |
+| WEB-04 | TBD | Pending |
+| REL-09 | TBD | Pending |
+| REL-10 | TBD | Pending |
+
+**Coverage:**
+- v1.8.2 requirements: 16 total
+- Mapped to phases: 0 (roadmap pending)
+- Unmapped: 16
+
+---
+*Requirements defined: 2026-11-29*
+*Last updated: 2026-11-29 after initial definition*
