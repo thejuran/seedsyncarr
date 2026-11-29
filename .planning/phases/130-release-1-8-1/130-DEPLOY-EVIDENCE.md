@@ -535,3 +535,25 @@ Production downtime: stop issued 14:33:43, first successful scan 14:36:32 (about
 Production runs `ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba`.
 
 Pending: owner confirmation (Plan 130-06 Task 2).
+
+## Owner confirmation (Plan 130-06, 2026-11-29)
+
+Verbatim (2026-11-29): "check this yourself"
+
+How it was given: the orchestrator put the Task 2 summary to the owner in a question dialog in the
+owner's own session, with options "Confirmed" and "Something's wrong" and the optional port-8800
+check. The owner replied in their own words, handing the confirmation check to the orchestrator (the owner's standing rule:
+verification comes from running the app and tooling, not from the owner). The orchestrator then
+ran an independent check of production, separate from the 130-06 executor's evidence, at
+2026-11-29T20:19Z (about 43 minutes after the start at 19:36:06Z):
+
+- Container: `ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba`, `running`, started `2026-11-29T19:36:06Z`, `restarts=0`.
+- Version shown in About: the served bundle `/app/html/main-IUJV4FYG.js` (the published 1.8.1 bundle checked in 130-04) contains exactly one version literal, `1.8.1`.
+- `/server/status`: `server.up=true`, `error_msg=null`, `latest_remote_scan_failed=false`, last remote scan 25 s before the check.
+- File list (`/server/stream` model-init, counted recursively): 975 entries; states 863 default, 100 deleted, 12 downloaded; 0 holds. This is identical to the post-deploy snapshot recorded above (975 entries, 863 default, 100 deleted, 12 downloaded, no hold), so nothing has become stuck or disappeared since the deploy.
+- App log, last 400 lines: 0 lines matching error, exception or traceback.
+- wud: `running` since `2026-11-29T19:43:17Z`.
+
+On that delegation and the independent check passing, production on 1.8.1 is confirmed good.
+
+OWNER_CONFIRMATION=confirmed
