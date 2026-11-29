@@ -27,7 +27,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 Phase: 131 (Prune Only Transferred Files) — not started
 Plan: —
-Status: Roadmap created; awaiting owner approval, Phase 131 next
+Status: Roadmap approved 2026-11-29; Phase 131 next (discuss/plan)
 Last activity: 2026-11-29 — v1.8.2 roadmap created (Phases 131–134)
 
 ## Accumulated Context
@@ -221,7 +221,7 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 ## Session Continuity
 
 Last session: 2026-11-29T20:49:01.000Z
-Stopped at: v1.8.2 roadmap created (Phases 131–134); awaiting owner approval
+Stopped at: v1.8.2 roadmap approved (Phases 131–134); Phase 131 next
 Next action: Owner approves the roadmap, then `/bm:discuss-phase 131`.
 
 **Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
