@@ -3,7 +3,7 @@ phase: 131
 reviewers: [codex]
 reviewed_at: 2026-11-29T21:57:37Z
 plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md]
-round: 2
+round: 3
 ---
 
 # Cross-AI Plan Review — Phase 131
@@ -243,3 +243,105 @@ Avoid adding more independent flags unless necessary. A per-request extraction l
 - MEDIUM: failed-scan intervals still count toward absence (02, 05)
 - MEDIUM: device identity after restart (owner decision)
 - MEDIUM: pending extraction payload bounds, ownership_put validation, fixture persist callback (01, 02, 03)
+
+
+---
+
+## Codex Review — Round 3 (after revision 2)
+
+## Round-2 resolution table
+
+These statuses assess the plans, not an implemented fix.
+
+| Round-2 concern | Status | Assessment |
+|---|---|---|
+| HIGH: Multipart extraction sources incompletely proven | **RESOLVED** | Plans 02/06 require a complete pre-read folder inventory, validate every reported source, and test a foreign companion removed before result processing. |
+| HIGH: Reservations miss publication into another root | **RESOLVED** | Plan 10 registers cross-root requests before checking reservations and blocks all prune attempts until their outcomes are applied. The two-sided ordering closes the identified race. |
+| HIGH: Terminal status precedes delivery of ownership outputs | **PARTIAL** | Request outcomes replace status-based clearance, fixing the original queue-ordering gap. Clearance still precedes application of outputs retained pending transfer completion; see concern 2. |
+| MEDIUM: Fresh-claim timestamp recorded too late | **RESOLVED** | The claim captures its cutoff before persistence and submission; plans 04/07 test an import arriving inside `lftp.queue()`. |
+| MEDIUM: Failed-scan intervals count toward absence | **RESOLVED** | Failed scans clear the interval, and a new process cannot honor an earlier interval. Recovery and restart tests cover both. |
+| MEDIUM: Device policy lacks an owner decision | **RESOLVED** | D-23 explicitly authorizes the policy. Persisted run identifiers replace evictable session bookkeeping, and documentation names the residual risks. |
+| MEDIUM: Pending bounds, mutation validation, and fixtures contradict their contracts | **RESOLVED** | Pending payloads now have per-root and aggregate entry caps; insert/completion/extraction mutations validate; ordinary fixtures supply a persistence callback. |
+
+The previously resolved durability and integration-evidence concerns remain addressed. Linux CI evidence is still required before implementation can be declared verified.
+
+## Summary
+
+**Make a focused revision before execution.** Most round-2 concerns are resolved convincingly.
+
+The principal new regression is that conservative cross-root extraction exclusion can exhaust unrelated releases’ prune timers during healthy, ordinary extraction work. A smaller concurrency gap remains when pending extraction outputs are applied during transfer completion.
+
+## Concerns
+
+### HIGH — NEW: Healthy cross-root extraction can permanently strand unrelated imported releases  
+**Plans 131-10, 131-07**
+
+Plan 10 makes every root extraction-pending while any cross-root request is open—including parked requests. Each affected timer consumes the existing bounded re-arm budget.
+
+A normal extraction or extraction backlog lasting longer than approximately 24 minutes at the default delay can therefore cause **every imported release whose timer expires during that period** to give up. When extraction finishes, the plans close the request but do not reschedule those releases.
+
+This follows directly from the existing behavior:
+
+- [`__defer_auto_delete`](/Users/julianamacbook/seedsyncarr/src/python/controller/controller.py:1270) stops retrying after budget exhaustion.
+- The [arm-on-commit loop](/Users/julianamacbook/seedsyncarr/src/python/controller/controller.py:1006) skips roots already marked imported.
+
+This is broader than the accepted dead-extractor residual: the extractor can be healthy and making progress throughout. Separate extraction destinations make this blocking global for every extraction.
+
+**Required change:** retain a bounded, lifecycle-aware record of prune attempts exhausted specifically by extraction exclusion, and reconsider them when the blocking requests close. Preserve import, epoch, ownership, and safety checks. Alternatively, introduce another explicit recovery mechanism without removing the existing bounded retry policy.
+
+**Test:** hold a healthy cross-root request open through budget exhaustion, close it, and verify an unrelated owned/imported release becomes scheduled and prunes without another webhook.
+
+### MEDIUM — REMAINING: Pending outputs are exposed between completion publication and output application  
+**Plans 131-02, 131-05, 131-10**
+
+Plan 10 closes a completed extraction request after `add_extracted()` has either recorded **or retained** its outputs. For an incomplete transfer record, retaining them is sufficient to clear extraction-pending.
+
+Later, plan 02’s `mark_complete()`:
+
+1. Calls `ownership_mark_complete()`, making the record complete.
+2. Applies `_pending_extractions` through a separate operation.
+
+Plan 05 runs this outside the model lock. A timer can run between these steps, observe a complete record with unrecorded extracted files, and terminally skip the release. Applying the outputs afterward does not re-arm deletion.
+
+The incomplete-record deferral protects the period **before** step 1, but not this intermediate state.
+
+**Required change:** make completion and pending-output application indivisible from the prune decision, or retain an explicit application-pending guard until both finish. Handing results to a pending queue must not be treated as finished application.
+
+**Test:** pause completion immediately after `ownership_mark_complete()`, fire the timer from another thread, then release completion. Assert no terminal ownership skip and eventual pruning.
+
+### MEDIUM — NEW: Test migration classifies eligibility by expected deletion outcome  
+**Plans 131-11, 131-09**
+
+The blanket instruction that a test whose point is “must not be deleted” must never receive ownership is too broad.
+
+An owned item can correctly remain undeleted because of incomplete import coverage, lifecycle state, stale epochs, shutdown, or another existing safeguard. Such tests need ownership to reach the safeguard they test. Without it, the new early ownership gate can make their no-deletion assertions pass while bypassing their original subject.
+
+The migration audit repeats this problematic rule.
+
+**Required change:** classify tests by **which gate they exercise**, not whether they expect deletion:
+
+- Ownership-negative tests remain unowned.
+- Tests of downstream safeguards receive valid ownership.
+- Those tests retain evidence that their intended safeguard ran, such as its deferral reason, coverage result, or subsequent successful retry.
+
+## Suggestions
+
+Keep the next revision narrow:
+
+1. Add extraction-completion recovery for timers exhausted by global exclusion.
+2. Close the completion/pending-output application window with a deterministic concurrency test.
+3. Correct the test-migration classification rule.
+
+The per-request extraction lifecycle is a substantial improvement; these changes can build on it without another broad redesign.
+
+## Risk Assessment
+
+**HIGH**, specifically because healthy cross-root extraction can systematically leave otherwise eligible imported releases unpruned after the retry budget expires.
+
+I found no new unowned-file deletion path beyond the explicitly accepted residuals. The remaining application race is narrower and rated MEDIUM.
+
+
+### Round 3 concerns carried forward
+- HIGH: global cross-root extraction exclusion can exhaust unrelated releases' re-arm budgets with no recovery (10, 07)
+- MEDIUM: window between ownership_mark_complete and pending-output application (02, 05, 10)
+- MEDIUM: test-migration classification must be by gate exercised, not by expected outcome (11, 09)
