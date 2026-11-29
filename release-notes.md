@@ -1,9 +1,10 @@
-SeedSyncarr 1.8.1 is a small patch release with two fixes. Existing config and state files load unchanged; no configuration changes are needed.
+SeedSyncarr 1.8.1 is a small patch release with two fixes and a small security improvement. Existing config and state files load unchanged; no configuration changes are needed.
 
 ### What changed in 1.8.1
 
 - **API keys with stray spaces now work** — a Sonarr or Radarr API key saved with spaces or tabs around it, for example from copy-paste, now works for saving, Test Connection and queue checks alike. A missing or malformed key holds downloads safely instead of being sent.
 - **Stopping or restarting no longer hangs** — stopping or restarting SeedSyncarr no longer hangs or leaves the web server half-stopped, and one part of the web service failing to stop no longer prevents the rest from stopping.
+- **Saving a password or key no longer echoes it back** — when you save a password, API key, token or webhook secret, the server's reply now says the setting was updated instead of repeating the value. Save also refuses a Sonarr or Radarr API key that contains invalid characters, with a message saying so.
 
 ### Should you update?
 
@@ -28,6 +29,6 @@ Make a copy of your settings and state first, so you can go back to 1.8.0 if you
 
 No data conversion is needed — 1.8.1 did not change the settings or state file formats, so 1.8.0 reads them unchanged, including API keys saved by 1.8.1. Percent signs (`%`) in a saved password, key or token are handled the same way on 1.8.0 as on 1.8.1, so there is no extra step for those.
 
-Rolling back brings back only the two issues fixed in 1.8.1: an API key with stray spaces can be rejected by Sonarr or Radarr again, and a stop or restart can hang again. The security fixes from 1.8.0 remain in place.
+Rolling back brings back what 1.8.1 changed: an API key with stray spaces can be rejected by Sonarr or Radarr again, a stop or restart can hang again, saving a password or key repeats it back in the server's reply again, and Save accepts a Sonarr or Radarr key with invalid characters again. The security fixes from 1.8.0 remain in place.
 
 **Full changelog:** https://github.com/thejuran/seedsyncarr/blob/v{{VERSION}}/CHANGELOG.md

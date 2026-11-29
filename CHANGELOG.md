@@ -6,8 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [1.8.1] - 2026-11-22
 
-A patch release with two fixes. Upgrading from 1.8.0 needs
-no configuration changes.
+A patch release with two fixes and a small security improvement. Upgrading
+from 1.8.0 needs no configuration changes.
 
 ### Fixed
 
@@ -19,11 +19,17 @@ no configuration changes.
   half-stopped, and one part of the web service failing to stop no longer
   prevents the rest from stopping. (WEB-01, WEB-02)
 
+### Security
+
+- Saving a password, API key, token or webhook secret no longer repeats the
+  value back in the server's reply; the reply now says the setting was
+  updated. Save also refuses a Sonarr or Radarr API key that contains invalid
+  characters, with a message saying so. (ARR-01)
+
 ### Changed
 
-- Development-only dependency updates for test and lint tooling; nothing
-  inside the Docker image, the web UI or the PyPI package changed because of
-  them.
+- A development-only dependency update for test tooling; nothing inside the
+  Docker image, the web UI or the PyPI package changed because of it.
 
 ## [1.8.0] - 2026-10-28
 

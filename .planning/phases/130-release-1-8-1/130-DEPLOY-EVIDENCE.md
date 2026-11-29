@@ -574,3 +574,35 @@ Open Dependabot PRs (none rolled in):
 - #147 pytest: test tooling only (dev). Later release.
 - #146 paste 3.10.1 -> 3.11.0: its "critical" advisory is in `paste.session`, which SeedSyncarr never imports; 3.11.0 deprecates the library. Not rolled into a shutdown-fix release.
 - #145 pytz 2026.5 -> 2026.6: timezone data refresh; no runtime module imports pytz.
+
+## Owner confirmation, correction (2026-11-29)
+
+The earlier `OWNER_CONFIRMATION=confirmed` line above (in `## Owner confirmation`) overstated the
+owner's reply "check this yourself": it handed the check to the orchestrator and did not confirm
+the result. The phase verifier flagged this (130-VERIFICATION.md, human item 1). The orchestrator
+then asked the owner directly, in a question dialog in the owner's session, showing the
+orchestrator's and the verifier's matching production checks (exact smoke-tested image, 0 restarts
+since 19:36Z, scans succeeding, file list unchanged at 975 entries with none stuck, no log errors,
+wud running).
+
+Verbatim (2026-11-29): "Confirmed"
+
+This is the owner's own confirmation and is the one REL-08 rests on.
+
+OWNER_CONFIRMATION=confirmed
+
+## Release-notes correction (code review WR-01, owner decision 2026-11-29)
+
+Owner reply verbatim to "fix now / cover in 1.8.2 / leave as is": "Fix now (Recommended)".
+
+- Published GitHub release v1.8.1 body edited (`gh release edit v1.8.1 --notes-file`): intro now
+  says "two fixes and a small security improvement"; new "What changed" line "Saving a password or
+  key no longer echoes it back" (Save reply says updated instead of repeating the value; Save
+  refuses a Sonarr/Radarr key with invalid characters); rollback sentence no longer says "only the
+  two issues" and lists all four behaviours that return on 1.8.0. Confirmed after edit: draft=false,
+  prerelease=false, new line present, old sentence absent, `blob/v1.8.1/CHANGELOG.md` link intact.
+  No rebuild, no tag change (tag object still `d3df04e3…`), no PyPI change.
+- `release-notes.md` and `CHANGELOG.md` updated on local `main` to match. The CHANGELOG also takes
+  the IN-01 wording fix ("test tooling", since only soupsieve changed). The `CHANGELOG.md` frozen
+  at tag `v1.8.1` (linked from the release) keeps the original text; the corrected text is in the
+  release body and on `main`. `node scripts/verify-release-metadata.mjs 1.8.1` passes.
