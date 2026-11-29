@@ -33,6 +33,14 @@
 - **D-14:** An ownership record is retired when its item is **confirmed** gone: pruned, deleted, or absent from both the seedbox and the local folder under the existing absence rules. A failed scan or a temporarily unavailable folder doesn't count as gone.
 - **D-15:** If a record is evicted at the capacity limit, log it visibly (not just at DEBUG). Eviction fails safe: the item becomes unprunable, and nothing (including name/size matching) recreates its record.
 - **D-16:** Each transfer gets a fresh record. After confirmed deletion the old record is retired. A re-grab writes new ownership before transferring into an empty destination, and becomes eligible only after verified completion. Resuming the same interrupted transfer keeps its existing record. Import confirmations from before the re-grab must not authorize pruning the new transfer.
+- **D-17 (owner decision 2026-11-29, post-research):** D-04 stays strict with no metadata exceptions. NAS/OS metadata files (`@eaDir`, `.DS_Store`, `Thumbs.db`, etc.) count as untransferred content: they block pruning and the INFO skip log names the blocking file. No deletion allowlist.
+- **D-18 (owner decision 2026-11-29, extends D-14):** Once SeedSyncarr observes that a completed owned item's local copy is gone, it revokes that record's permission to delete, even if the seedbox copy remains. A later same-named file must not inherit the old record.
+- **D-19 (owner decision 2026-11-29):** Before pruning, each file on disk must match the recorded identity of the file SeedSyncarr transferred: at minimum size plus modification time captured at transfer completion; inode/device too where available. Any mismatch counts as unowned content. Name match alone never authorizes deletion.
+- **D-20 (orchestrator ruling 2026-11-29, follows from PRUNE-02/D-06):** An incomplete ownership record whose transfer is abandoned (stopped before writing, lftp job failed after acceptance, queue lost on restart) must be voided once no transfer is in flight and nothing it wrote is on disk, so a later hand-placed copy is never marked complete. Regression test: queue, stop at 0 bytes, hand-place, import, not pruned (red before fix).
+- **D-21 (owner decision 2026-11-29, empty-folder limit of D-18):** A successful but empty local scan does not revoke records immediately. Accepted with two conditions: (a) D-19 fails closed (a missing, unreadable or mismatched identity always blocks deletion); (b) docs describe the limit precisely and promise no 24-hour maximum while the seedbox copy remains.
+- **D-22 (owner decision 2026-11-29, grown releases):** Fail safe. Identity records are captured once and never extended; a file added by a follow-up transfer after verified completion blocks pruning of the whole folder, with the reason logged. Named regression test plus a docs sentence. No re-verification.
+
+D-17 to D-22 were locked after this research was written. Where a pattern below differs from them, the decision wins; the affected patterns carry a note. CONTEXT.md holds the full text.
 
 ### Claude's Discretion
 - Storage shape and location of the ownership records (for example a new key in the controller persist file, written through the atomic `Persist.to_file`), the marker key, and the capacity numbers, within D-14 and D-15.
@@ -225,11 +233,13 @@ for root, rec in (ownership_dct or {}).items():
 **Injection:** `CommandProcessor.__init__` gains `ownership` (and needs `local_path`, held by `TransferOwnership` from `context.config.lftp.local_path`). Controller-thread side effects on a fresh claim (`_discard_pending_notices`, `_cancel_auto_delete`) happen in `Controller.__process_commands`, extending the existing USER-QUEUE block, driven by a return flag or `ownership.pop_fresh_claims()`. Lock order stays valid: reservation → (model lock) → auto_delete_lock.
 
 ### Pattern 3: Verified completion + manifest (D-03, D-16)
+> **Superseded in part by D-18/D-19 (and D-22).** The manifest is no longer a list of names: at verified completion the identity (size, mtime_ns, inode, device) of every transferred file is captured from disk, once, outside the model lock (plans 131-02, 131-05). It is never refreshed or extended (D-22). The "where" and the BFS rule below still describe how the transferred paths are collected.
 **Where:** `ModelPipeline.build_and_apply_model`, inside the model lock, right after `_commit_downloaded_membership()`.
 **Rule:** for each owned root with `complete == False` in the model whose state is DOWNLOADED or EXTRACTED: BFS the frozen child tree (node limit `_AUTO_DELETE_BFS_NODE_LIMIT`). Collect the `/`-joined relative paths of every non-dir node with `remote_size is not None and local_size is not None`. For a file root, the manifest is `[name]`. Set `files = manifest`, `complete = True`, INFO log "Transfer of '{}' verified complete; eligible for pruning after import". Over the node limit: leave incomplete with a WARNING (unprunable).
 **Why here:** the webhook pass runs after `update_model()` in `process()` [VERIFIED: `controller.py:391-405`], so by the time an import is accepted the completion flag reflects the same cycle's model.
 
 ### Pattern 4: Fire-time eligibility (replaces `controller.py:1409-1420`)
+> **Superseded by D-18/D-19.** The model-based membership test in step 3 and the single `ineligibility_reason(file)` call are replaced by a record gate (`record_reason`) and a disk-based content gate (`content_reason`) that compares every on-disk file with its recorded identity (plans 131-03, 131-07). The disk walk described as "recommended hardening" in step 4 is the check, not an addition to it. Dry-run always runs the content check.
 ```python
 # In __execute_auto_delete, under __model_lock, replacing the downloaded_file_names check
 reason = self.__ownership.ineligibility_reason(file)   # None == eligible
@@ -261,6 +271,7 @@ Keep the dry-run check **after** this gate, so dry-run reports what would really
 - For a single-file archive root (`x.rar`), outputs land as separate top-level roots, which prune never touches, so there is nothing to record.
 
 ### Pattern 8: Retirement (D-14)
+> **Superseded in part by D-18, D-20 and D-21.** In addition to the table: a completed record is revoked as soon as a successful, non-empty local scan shows its local copy gone, even while the seedbox copy remains (D-18); a successful but empty local listing does not revoke at once (D-21); an incomplete record whose transfer was abandoned with nothing on disk is voided (D-20). The both-sides absence rule needs the local scan to be succeeding as well as the remote one. The rules live in `TransferOwnership.reconcile` (plan 131-02), fed by the pipeline (plan 131-05), not in a `_prune_downloaded_files` sibling pass.
 | Event | Where | Action |
 |---|---|---|
 | Auto-delete dispatched | `__execute_auto_delete` after `delete_local` hand-off | retire "pruned" |
@@ -388,19 +399,25 @@ if accepted_roots and self.__context.config.autodelete.enabled:
 | A3 | `mirror -c` into an empty destination writes only remote-named files (plus transient temps) | Pattern 3 manifest | If lftp leaves other artifacts, same PRUNE-07 effect as A2 |
 | A4 | Sonarr/Radarr import within the 24 h absence threshold and before the seedbox drops the torrent in most cases | Pattern 8 | Only affects retirement timing; the manifest makes eligibility independent of remote presence |
 
-## Open Questions
+## Open Questions (RESOLVED)
+
+All four questions are resolved; none is open for planning or execution.
 
 1. **OS/NAS metadata files inside an owned release folder (`@eaDir`, `.DS_Store`, `Thumbs.db`)**
    - What we know: D-04 says any file without provenance blocks the whole folder. The local scanner models these files (no exclusion). The owner's NAS downloads folder has none today [VERIFIED: ssh read-only].
    - What's unclear: whether the owner wants these ignored for coverage.
    - Recommendation: stay strict (D-04 as written). The skip is logged, so it's never silent. Revisit only if a walkthrough shows them.
+   - **RESOLVED (D-17):** strict, no metadata exceptions, no allowlist; the skip log names the blocking file.
 2. **Corrupt persist on upgrade**
    - What we know: a corrupt file is backed up and replaced with blank state, so no notice is shown.
    - Recommendation: no notice (D-08 talks about upgrading existing state; that state is gone). Planner may log the notice in that branch too if it wants; low stakes.
+   - **RESOLVED (plan 131-04 decision):** no notice on a state file reset after corruption; the existing corruption log and backup announce that case.
 3. **Local copy removed outside the app while the remote remains (record not retired by D-14)**
    - What we know: D-14 retires only when gone from **both** sides. If a user deletes an owned copy by hand and later hand-places a same-named file, the stale record (and manifest) could authorize pruning it.
    - Recommendation: accept as a documented residual for this phase (it requires two manual actions plus an import). Optionally retire on a successful local scan showing an owned **complete** root's local copy gone. That's fail-safe, but it goes beyond D-14, so it needs an owner nod before planning includes it.
+   - **RESOLVED (D-18, D-19, D-21):** the record is revoked when a successful non-empty local scan shows the local copy gone (D-18); every file must match its recorded identity at prune time (D-19); the empty-listing case is an accepted, documented limit with the identity check failing closed (D-21).
 4. **Residual: claim succeeded, transfer never wrote anything, same-name file hand-placed.** The window is narrow, and verified completion can't distinguish this. Document it in SECURITY.md wording as "does not claim zero risk" (consistent with the owner ruling).
+   - **RESOLVED (D-20):** not accepted as a residual. An incomplete record is voided once no transfer is in flight and nothing is on disk (and at startup when the destination is empty), so a later hand-placed copy is never marked complete. What remains and is documented: a copy placed before the void is observed, and a partial SeedSyncarr wrote that another tool finished.
 
 ## Environment Availability
 

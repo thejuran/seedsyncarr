@@ -58,6 +58,16 @@ Filled in by the planner and executor per task. Requirement → test map (from R
 | D-15 | Eviction at cap logs WARNING; evicted root unprunable | unit | `-k eviction` | ❌ W0 | ⬜ pending |
 | D-16 | Re-grab with old import → not armed until new import | unit | `-k regrab_old_import` | ❌ W0 | ⬜ pending |
 | D-06 | Commit pass / import evidence / Delete Local never create ownership | unit | `-k never_creates` | ❌ W0 | ⬜ pending |
+| D-20 | Abandoned claim (stop at 0 bytes, failed job, lost queue, unsaved withdrawal) is voided; queue → stop → hand-place → import → not pruned | unit (tmp_path) | `-k abandoned_claim` | ❌ W0 | ⬜ pending |
+| D-21 | Empty local listing keeps the record; identity check fails closed (missing / unreadable / mismatched identity blocks deletion) | unit (tmp_path) | `-k "identity_fail_closed or identity_mismatch_after_empty_listing"` | ❌ W0 | ⬜ pending |
+| D-22 | Release grown by a follow-up transfer after completion is not extended and not pruned | unit (tmp_path) | `-k grown_release` | ❌ W0 | ⬜ pending |
+| D-01 | Claim save failure → transfer not started, no in-memory claim; real state file with injected write failures | unit (real file) | `-k claim_save` | ❌ W0 | ⬜ pending |
+| D-16 | Import event queued before the re-grab command, drained after → not credited | unit | `-k stale_queued_import`; `pytest tests/unittests/test_controller/test_webhook_manager.py -k not_before` | ❌ W0 | ⬜ pending |
+| D-03 | Extraction outputs bound to record id and owned, unchanged source archives; early results kept and applied at completion | unit (tmp_path) | `-k "unowned_source or pending_extraction"` | ❌ W0 | ⬜ pending |
+| D-04 | Extraction and pruning of the same item are mutually exclusive (EXTRACT under the reservation, pending guard in the Timer) | unit | `-k "extract_race or extract_reservation"`; `pytest tests/unittests/test_controller/test_file_operation_manager.py -k extraction_pending` | ❌ W0 | ⬜ pending |
+| D-14 | Completion retry and absence counting run on scan results when the model is unchanged; no retirement without a successful local scan | unit | `-k "unchanged_model or failed_scan"` | ❌ W0 | ⬜ pending |
+| PRUNE-01 / PRUNE-07 | Whole path on a real state file (save, reload, prune) and with the real model builder | unit (real file) | `-k "real_persistence or real_model_builder"` | ❌ W0 | ⬜ pending |
+| PRUNE-07 | Real lftp transfer (file and directory): record complete, persisted, `content_reason` is None | integration (PR CI only; not runnable on macOS) | `pytest tests/integration/test_controller/test_controller.py -k "test_command_queue_file or test_command_queue_directory"` | ✅ (assertions added by 131-09) | ⬜ pending |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
