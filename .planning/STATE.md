@@ -2,10 +2,10 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "planning — roadmap created, Phase 131 next"
-stopped_at: "v1.8.2 roadmap created (Phases 131–134, 16/16 requirements mapped); owner approved 2026-11-29; next: discuss/plan Phase 131 (Prune Only Transferred Files)"
-last_updated: "2026-11-29T20:51:30.000Z"
-last_activity: 2026-11-29
+status: "planning — Phase 131 context gathered, plan-phase next"
+stopped_at: Phase 131 context gathered
+last_updated: "2026-11-29T21:15:23.424Z"
+last_activity: 2026-11-29 — Phase 131 context gathered
 progress:
   total_phases: 4
   completed_phases: 0
@@ -25,10 +25,10 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 131 (Prune Only Transferred Files) — not started
+Phase: 131 (Prune Only Transferred Files) — context gathered, not planned
 Plan: —
-Status: Roadmap approved 2026-11-29; Phase 131 next (discuss/plan)
-Last activity: 2026-11-29 — v1.8.2 roadmap created (Phases 131–134)
+Status: Context gathered 2026-11-29 (131-CONTEXT.md); plan-phase next
+Last activity: 2026-11-29 — Phase 131 context gathered
 
 ## Accumulated Context
 
@@ -220,9 +220,9 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 
 ## Session Continuity
 
-Last session: 2026-11-29T20:49:01.000Z
-Stopped at: v1.8.2 roadmap approved (Phases 131–134); Phase 131 next
-Next action: Owner approves the roadmap, then `/bm:discuss-phase 131`.
+Last session: 2026-11-29T21:15:23.420Z
+Stopped at: Phase 131 context gathered
+Next action: `/bm:plan-phase 131` (Codex plan review alongside the plan checker).
 
 **Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
 
