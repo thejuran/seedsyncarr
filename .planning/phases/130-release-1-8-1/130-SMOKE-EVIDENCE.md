@@ -641,3 +641,23 @@ PROD_PROBE_READY=yes
 
 These reads changed nothing in production and created nothing on the seedbox. Snapshot only:
 Plan 06 reads the same settings again immediately before creating the placeholder.
+
+## Owner go-ahead (Plan 130-05 Task 3, 2026-11-29)
+
+Verbatim (2026-11-29): "Deploy now (Recommended)"
+
+How it was given: the owner answered a question dialog (AskUserQuestion) put by the orchestrator in
+the owner's own session. The dialog presented the checkpoint packet in plain terms: the nine PASS
+smoke results on `1.8.1@sha256:0e832764…`; the known limit (unknown-to-arr test files, not a full
+live import); the deploy steps (wud stays paused, stop and back up, pin by digest, start, then
+verify scan, Sonarr and Radarr reachable, queue check, nothing stuck, no secrets in the log, wud
+last); the production probe placeholder `SSA130.ProdProbe.*`, which is held, not downloaded, then
+deleted; a few minutes without syncing; the rollback rule to 1.8.0. Options offered: deploy now
+(probe), connection tests only (deviation), later, hold. The owner picked the first.
+The executor did not record this itself; the orchestrator, which received the reply directly,
+records it here (same handling as 130-04, T-130-17).
+
+Interpretation: deploy 1.8.1 to production now, with the real production queue probe.
+
+DEPLOY_DECISION=deploy
+QUEUE_CHECK_METHOD=probe
