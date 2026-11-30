@@ -30,12 +30,14 @@ import threading
 from collections import OrderedDict
 from unittest.mock import ANY, patch
 
+from common import Constants
 from controller import Controller
 from controller.controller_persist import ControllerPersist
 from controller.model_builder import ModelBuilder
 from controller.scan import ScannerResult
 from model import Model, ModelFile
-from system import SystemFile
+from lftp import LftpJobStatus
+from system import SystemFile, SystemScanner
 from tests.unittests.test_controller import test_prune_ownership as _scenarios
 from tests.unittests.test_controller.test_prune_ownership import BaseOwnershipScenarioTestCase, LEGACY_JSON
 
@@ -49,6 +51,13 @@ AUTO = Controller.Command.Origin.AUTO
 
 def _skip_line(name, reason):
     return "Auto-delete skipped for '{}': {}; local copy left in place".format(name, reason)
+
+
+def _remote_pack():
+    """The seedbox listing of the folder release Pack: one file e1.mkv of 10 bytes."""
+    pack = SystemFile("Pack", 10, True)
+    pack.add_child(SystemFile("e1.mkv", 10, False))
+    return pack
 
 
 class GateScenarioBase(BaseOwnershipScenarioTestCase):
@@ -1079,3 +1088,197 @@ class TestPruneOwnershipRealModel(GateScenarioBase):
         self._fire("Hand.mkv")
         self._assert_deleted_once("a.mkv")
         self.assertTrue(os.path.exists(self._path("Hand.mkv")))
+
+    # --- folder releases whose folder holds no bytes (owner decision 2026-11-30) ---
+
+    def _feed_tree(self, remote, local):
+        """_feed with SystemFile listings passed through unchanged (folders included)."""
+        def _result(files):
+            return ScannerResult(timestamp=self._clock, files=list(files), failed=False)
+        self.mock_scan_manager.pop_latest_results.return_value = (_result(remote), _result(local), None)
+        try:
+            self.controller.process()
+        finally:
+            self.mock_scan_manager.pop_latest_results.return_value = (None, None, None)
+
+    def _local_listing(self):
+        """What the real local scanner reports for the downloads folder."""
+        scanner = SystemScanner(self.tmp)
+        scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
+        return scanner.scan()
+
+    def _step(self):
+        """One scan cycle: the clock moves on, then the real listings are fed."""
+        self._tick()
+        self._feed_tree([_remote_pack()], self._local_listing())
+
+    def _local_size(self, name):
+        return self.controller._Controller__model.get_file(name).local_size
+
+    def _queue_pack(self):
+        self._step()
+        self._queue("Pack", AUTO)
+        record = self._record("Pack")
+        self.assertIsNotNone(record)
+        self.assertFalse(record["complete"])
+        return record["id"]
+
+    def _assert_hand_copy_never_pruned(self, leave_behind):
+        """Abandon a folder transfer with leave_behind() on disk, then copy e1.mkv in by hand."""
+        self._queue_pack()
+        leave_behind()
+        self._step()
+        self.assertIsNotNone(self._record("Pack"))
+        self._step()
+        # The cause: the scanner reports a folder with the sum of what is
+        # inside it, so the model shows a local copy of size 0.
+        self.assertEqual(0, self._local_size("Pack"))
+        self.assertIsNone(self._record("Pack"))
+        self._write("Pack/e1.mkv")
+        for _ in range(4):
+            self._step()
+        self._import("e1.mkv")
+        self._fire("Pack")
+        self.assertIsNone(self._record("Pack"))
+        self._assert_not_deleted("Pack/e1.mkv")
+        self.assertIn(_skip_line("Pack", "no SeedSyncarr ownership record"), self._skips("Pack"))
+
+    def _complete_and_prune(self):
+        """Feeds until the record is complete, then import and fire: Pack is deleted once."""
+        self._step()
+        self._step()
+        self.assertTrue(self._record("Pack")["complete"])
+        self._import("e1.mkv")
+        self._fire("Pack")
+        self._assert_deleted_once("Pack")
+
+    def test_empty_folder_hand_placed_not_pruned(self):
+        """A folder transfer abandoned with an empty Pack/ left on disk, then a hand
+        copy of Pack/e1.mkv and an import: before the fix the claim was kept, sealed
+        on the hand copy, and the hand copy was deleted."""
+        self._assert_hand_copy_never_pruned(lambda: os.makedirs(self._path("Pack")))
+
+    def test_empty_folder_sub_folders_hand_placed_not_pruned(self):
+        """The same with only empty sub-folders left in Pack/; before the fix the
+        hand copy was deleted."""
+        def leave_behind():
+            os.makedirs(self._path("Pack/Season 1/Extras"))
+            os.makedirs(self._path("Pack/Sample"))
+        self._assert_hand_copy_never_pruned(leave_behind)
+
+    def test_empty_folder_empty_leftovers_hand_placed_not_pruned(self):
+        """The same with only empty lftp leftover files left in Pack/, still there
+        when the hand copy is made; before the fix the hand copy was deleted."""
+        def leave_behind():
+            self._write("Pack/e1.mkv.lftp", data=b"")
+            self._write("Pack/sub/e2.mkv.lftp.lftp-pget-status", data=b"")
+        self._assert_hand_copy_never_pruned(leave_behind)
+
+    def test_empty_folder_depth_33_hand_placed_not_pruned(self):
+        """A claim kept because the folder was too deep to check to the end could
+        later seal a hand copy: an abandoned transfer that left a chain of 33 empty
+        folders loses its claim (production limits, nothing patched); before the
+        fix the hand copy was deleted."""
+        self._assert_hand_copy_never_pruned(
+            lambda: os.makedirs(self._path("Pack/" + "/".join(["d"] * 33))))
+
+    def test_empty_folder_1001_siblings_hand_placed_not_pruned(self):
+        """A claim kept because the folder was too wide to check to the end could
+        later seal a hand copy: an abandoned transfer that left 1,001 empty
+        sub-folders loses its claim (production limits, nothing patched); before
+        the fix the hand copy was deleted."""
+        def leave_behind():
+            for i in range(1001):
+                os.makedirs(self._path("Pack/s{:04d}".format(i)))
+        self._assert_hand_copy_never_pruned(leave_behind)
+
+    def test_empty_folder_partial_inside_claim_kept(self):
+        """A partial temp file is content: the claim survives for a resume."""
+        record_id = self._queue_pack()
+        self._write("Pack/e1.mkv.lftp", data=b"x" * 4)
+        for _ in range(4):
+            self._step()
+        self.assertEqual(record_id, self._record("Pack")["id"])
+
+    def test_empty_folder_normal_transfer_pruned(self):
+        """PRUNE-07: a normal folder transfer still completes and is pruned."""
+        self._queue_pack()
+        self._write("Pack/e1.mkv")
+        self._complete_and_prune()
+
+    def test_empty_folder_stopped_resumed_pruned(self):
+        """PRUNE-07: a folder transfer stopped with a partial inside and resumed
+        keeps its record, completes and is pruned."""
+        record_id = self._queue_pack()
+        self._write("Pack/e1.mkv.lftp", data=b"x" * 4)
+        for _ in range(3):
+            self._step()
+            self.assertEqual(record_id, self._record("Pack")["id"])
+        self._queue("Pack", AUTO)
+        self.assertEqual(record_id, self._record("Pack")["id"])
+        os.remove(self._path("Pack/e1.mkv.lftp"))
+        self._write("Pack/e1.mkv")
+        self._complete_and_prune()
+
+    def test_empty_folder_stopped_at_zero_requeued_pruned(self):
+        """PRUNE-07: a folder transfer stopped before the first byte loses its claim;
+        queuing it again makes a fresh claim that completes and is pruned."""
+        first_id = self._queue_pack()
+        os.makedirs(self._path("Pack/sub"))
+        self._step()
+        self._step()
+        self.assertIsNone(self._record("Pack"))
+        self._queue("Pack", AUTO)
+        self.assertIsNotNone(self._record("Pack"))
+        self.assertNotEqual(first_id, self._record("Pack")["id"])
+        self._write("Pack/e1.mkv")
+        self._complete_and_prune()
+
+    def test_empty_folder_requeued_between_checks_lifecycle_pruned(self):
+        """PRUNE-07: a transfer queued again between the two idle checks goes
+        through submitted-unobserved, a listed job, the release and scans started
+        after it without its claim being voided on the way."""
+        self._queue_pack()
+        os.makedirs(self._path("Pack/sub"))
+        self._step()
+        self.assertIsNotNone(self._record("Pack"))
+        self._queue("Pack", AUTO)
+        self.assertIsNotNone(self._record("Pack"))
+        requeued_id = self._record("Pack")["id"]
+        infos_before = len(self._infos())
+        job = LftpJobStatus(0, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "Pack", "")
+        try:
+            # Steps 1 and 2: submitted and not yet observed.
+            self.mock_lftp_manager.submitted_unobserved_file_names.return_value = ["Pack"]
+            self.mock_lftp_manager.status.return_value = []
+            for _ in range(2):
+                self._step()
+                self.assertEqual(requeued_id, self._record("Pack")["id"])
+            # Step 3: listed job, a partial temp file on disk.
+            self.mock_lftp_manager.submitted_unobserved_file_names.return_value = []
+            self.mock_lftp_manager.status.return_value = [job]
+            self._write("Pack/e1.mkv.lftp", data=b"x" * 4)
+            self._step()
+            self.assertEqual(requeued_id, self._record("Pack")["id"])
+            # Step 4: still listed; lftp renames the temp file to the final name.
+            os.remove(self._path("Pack/e1.mkv.lftp"))
+            self._write("Pack/e1.mkv")
+            self._step()
+            self.assertEqual(requeued_id, self._record("Pack")["id"])
+            # Step 5: released; this cycle's scans started before the release.
+            self.mock_lftp_manager.status.return_value = []
+            self._step()
+            self.assertEqual(requeued_id, self._record("Pack")["id"])
+            self.assertFalse(self._record("Pack")["complete"])
+            # Step 6: scans started after the release.
+            self._step()
+            self.assertEqual(requeued_id, self._record("Pack")["id"])
+            self.assertTrue(self._record("Pack")["complete"])
+        finally:
+            self.mock_lftp_manager.submitted_unobserved_file_names.return_value = []
+            self.mock_lftp_manager.status.return_value = []
+        self._import("e1.mkv")
+        self._fire("Pack")
+        self._assert_deleted_once("Pack")
+        abandoned = [m for m in self._infos()[infos_before:] if "abandoned" in m and "Pack" in m]
+        self.assertEqual([], abandoned)
