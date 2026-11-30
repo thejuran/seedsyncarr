@@ -82,8 +82,8 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
 Plans:
 **Wave 1**
 
-- [ ] 131-01-PLAN.md — Durable ownership store in the controller state file: record shape with per-file identity and run identifier, validated load and validated writes, caps enforced on load and at runtime with a warning, legacy-upgrade flag
-- [ ] 131-08-PLAN.md — Draft 1.8.2 upgrade notice in the CHANGELOG; README, configuration reference and SECURITY.md wording and residual risks
+- [x] 131-01-PLAN.md — Durable ownership store in the controller state file: record shape with per-file identity and run identifier, validated load and validated writes, caps enforced on load and at runtime with a warning, legacy-upgrade flag
+- [x] 131-08-PLAN.md — Draft 1.8.2 upgrade notice in the CHANGELOG; README, configuration reference and SECURITY.md wording and residual risks
 
 **Wave 2** *(blocked on Wave 1 completion)*
 
@@ -169,7 +169,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 0/TBD | Not started | - |
+| 131. Prune Only Transferred Files | 2/11 | In Progress|  |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
