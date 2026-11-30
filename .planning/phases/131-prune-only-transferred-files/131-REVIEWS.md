@@ -2,7 +2,7 @@
 phase: 131
 reviewers: [codex]
 reviewed_at: 2026-11-29T21:57:37Z
-plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md, 131-12-PLAN.md, 131-13-PLAN.md, 131-14-PLAN.md, 131-15-PLAN.md, 131-16-PLAN.md]
+plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md, 131-12-PLAN.md, 131-13-PLAN.md, 131-14-PLAN.md, 131-15-PLAN.md, 131-16-PLAN.md, 131-17-PLAN.md]
 round: 6
 ---
 
@@ -580,3 +580,39 @@ The focused designs otherwise look sound:
 
 
 Plan-checker round 3 (final iteration): 0 blockers, 4 warnings (131-16 SECURITY.md count criteria unsatisfiable; 131-13 Task 3 oversized; 131-13 daylight-saving fall-back cost undisclosed; 1.8.2 tag gate only in phase-local files), 3 info (owner should confirm the stronger void rule; 131-12 docstring wording; walkthrough auto-extract item should check pruning).
+
+
+## Gap Codex Review — Round 4 (scoped, owner-authorized fix-up, commit f04c3b34)
+
+## Round-3 resolution table
+
+Plan-level conclusions; proposed tests were not executed.
+
+| Concern | Status | Resolution |
+|---|---|---|
+| 131-15: overflow restores warning spam | RESOLVED | Retains suppression at capacity; aggregate warning and repeated-overflow tests bound warning growth. |
+| 131-13: active-scanner RED fails on unsupported argument | RESOLVED | 131-17 adds forwarding scaffolding before RED and requires behavioral failures. |
+| Checker: SECURITY.md count criteria unsatisfiable | RESOLVED | Numbered-case count is restricted to the relevant section. |
+| Checker: 131-13 Task 3 oversized | RESOLVED | Split into 131-17 with separate RED, implementation and assertion-audit tasks; dependencies updated. |
+| Checker: daylight-saving fallback cost undisclosed | RESOLVED | Sealing delay and prune-retry exhaustion are explicitly disclosed. |
+| Checker: tag gate confined to phase-local files | RESOLVED | Mandatory phase-close handoff specifies STATE.md and Phase 134 roadmap updates. |
+| Info: stronger void rule needs owner confirmation | RESOLVED | Owner confirmation and accepted cleanup cost are recorded. |
+| Info: 131-12 docstring suggests removing leftovers | RESOLVED | Revised wording explains permanent claim retirement without removal advice. |
+| Info: auto-extract walkthrough omits pruning | RESOLVED | Walkthrough now requires extraction and pruning after import. |
+| Clock-ordering qualification | RESOLVED | 131-17 explicitly retains the accepted backward-clock remainder and limits the test’s claim. |
+| Carried: deployed segmented-transfer cleanup evidence | PARTIAL | NAS evidence remains pending behind the explicit tag gate. |
+
+## New issues in this diff
+
+None.
+
+## Risk
+
+**MEDIUM** — no new deletion-authority path found; implementation verification and the gated NAS segmented stop/resume check remain outstanding.
+
+
+Plan-checker round 4 (scoped): 0 blockers, 3 warnings (131-16 daylight-saving grep vs prescribed wording; 131-17 _scan staticmethod borrow aliases; 131-17 undisclosed seedbox-removed-before-fresh-remote-scan consequence), 3 info. All three are text fixes, applied by the planner without a further review round per the checker recommendation.
+
+## Gap Final Status
+
+Codex: no new issues in the fix-up diff, risk MEDIUM (pending implementation and the NAS segmented stop/resume tag gate). bm-plan-checker: 0 blockers. Owner decision D-27 recorded in 131-CONTEXT.md.
