@@ -397,7 +397,8 @@ describe("TransferRowComponent Held state (production template)", () => {
         const fixture = render(ViewFile.Status.HELD, {stagedReason: "collision"});
         const badge: HTMLElement = fixture.nativeElement.querySelector(".status-badge");
         expect(badge.textContent!.trim()).toBe("Held");
-        expect(badge.className).toBe("badge bg-warning text-dark");
+        expect(fixture.componentInstance.badgeClass).toBe("badge bg-warning text-dark");
+        expect(badge.className).toBe("status-badge badge bg-warning text-dark");
         expect(badge.querySelector("i")).toBeNull();
     });
 

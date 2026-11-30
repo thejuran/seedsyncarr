@@ -90,7 +90,7 @@ export class TransferRowComponent {
      * queue has not proven the download finished). Shown as "Waiting" with
      * the reason so the user can see why it has not started.
      */
-    get isHeld(): boolean {
+    get isWaiting(): boolean {
         return (this.file.status ?? ViewFile.Status.DEFAULT) === ViewFile.Status.DEFAULT &&
             !!this.file.holdReason;
     }
@@ -99,16 +99,29 @@ export class TransferRowComponent {
         return this.file.holdReason ? Localization.Hold.label(this.file.holdReason) : "";
     }
 
+    /**
+     * A finished or stopped transfer that was not moved into the downloads
+     * folder (collision, source gone, failed move, ...). Shown as "Held" with
+     * the reason visible inline.
+     */
+    get isHeldState(): boolean {
+        return this.file.status === ViewFile.Status.HELD;
+    }
+
+    get stagedReasonLabel(): string {
+        return this.file.stagedReason != null ? Localization.Held.label(this.file.stagedReason) : "";
+    }
+
     get badgeLabel(): string {
         if (this.isSkippedRemote) { return "Skipped (remote)"; }
-        if (this.isHeld) { return "Waiting"; }
+        if (this.isWaiting) { return "Waiting"; }
         const status = this.file.status ?? ViewFile.Status.DEFAULT;
         return TransferRowComponent.BADGE_LABELS[status] ?? "\u2014";
     }
 
     get badgeClass(): string {
         if (this.isSkippedRemote) { return "badge bg-warning text-dark"; }
-        if (this.isHeld) { return "badge bg-secondary"; }
+        if (this.isWaiting) { return "badge bg-secondary"; }
         const status = this.file.status ?? ViewFile.Status.DEFAULT;
         return TransferRowComponent.BADGE_CLASSES[status] ?? "badge bg-dark";
     }

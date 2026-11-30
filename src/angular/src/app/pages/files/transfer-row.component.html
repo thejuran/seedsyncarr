@@ -10,14 +10,22 @@
     <span class="file-path">{{ file.fullPath || '/' }}</span>
     <span class="file-meta-dot">&bull;</span>
     <span>{{ file.remoteSize | fileSize:1 }}</span>
-    @if (isHeld) {
+    @if (isWaiting) {
       <span class="file-meta-dot">&bull;</span>
       <span class="hold-reason">{{ holdReasonLabel }}</span>
+    }
+    @if (isHeldState) {
+      <span class="file-meta-dot">&bull;</span>
+      <span class="held-reason">{{ stagedReasonLabel }}</span>
+      @if (file.stagedSize != null && file.stagedSize > 0) {
+        <span class="file-meta-dot">&bull;</span>
+        <span class="staged-size">Staged {{ file.stagedSize | fileSize:1 }}</span>
+      }
     }
   </div>
 </td>
 <td class="cell-status">
-  <span class="status-badge" [class]="badgeClass" [attr.title]="isHeld ? holdReasonLabel : null">
+  <span class="status-badge" [class]="badgeClass" [attr.title]="isWaiting ? holdReasonLabel : (isHeldState ? stagedReasonLabel : null)">
     @if (isDownloading) {
       <i class="ph ph-arrow-down"></i>
     }
@@ -25,7 +33,7 @@
   </span>
 </td>
 <td class="cell-progress">
-  @if (file.percentDownloaded != null) {
+  @if (file.percentDownloaded != null && !isHeldState) {
     <div class="progress-cell">
       <div class="progress-labels">
         <span>{{ file.localSize | fileSize:1 }}</span>
@@ -54,7 +62,7 @@
 <td class="cell-eta">
   @if (isDownloading && file.eta) {
     {{ file.eta | eta }}
-  } @else if (file.percentDownloaded === 100) {
+  } @else if (file.percentDownloaded === 100 && !isHeldState) {
     <span class="text-muted-soft">Done</span>
   } @else {
     <span class="text-muted-soft">-</span>
