@@ -157,7 +157,7 @@ Plans:
 
 **Goal**: Completion records only files SeedSyncarr itself wrote: lftp transfers into a private staging folder and SeedSyncarr moves finished files into the downloads folder, recording each file's identity at that move, so keeping a claim never authorizes deleting files added later (owner decisions D-29, D-30)
 **Depends on**: Phase 131 (ownership records, folder-claim voiding, completion after lftp release)
-**Requirements**: PRUNE-02 (completes the "never pruned" guarantee left open by Phase 131 under D-30), PRUNE-07 (regression guard), STAGE-01, STAGE-02, STAGE-03, STAGE-04, STAGE-05, STAGE-06 (set at discuss-phase 2026-11-30; decisions D-31..D-53 in 131.1-CONTEXT.md)
+**Requirements**: PRUNE-02 (completes the "never pruned" guarantee left open by Phase 131 under D-30), PRUNE-07 (regression guard), STAGE-01, STAGE-02, STAGE-03, STAGE-04, STAGE-05, STAGE-06 (set at discuss-phase 2026-11-30; decisions D-31..D-54 in 131.1-CONTEXT.md)
 **Success Criteria** (owner-scoped 2026-11-30; refined at /bm:discuss-phase 131.1, criteria 8–9 added):
 
   1. A file placed by hand or by another tool in the downloads folder, at any time (before, during or after a transfer, while SeedSyncarr is stopped, or into a release folder SeedSyncarr has claimed), is never recorded as transferred and never pruned
@@ -170,21 +170,21 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 23 plans (11 waves)
+**Plans:** 24 plans (12 waves)
 
 Plans:
 **Wave 1**
 
 - [ ] 131.1-01-PLAN.md — A move that cannot replace anything and its support check; staging folders trusted only as app-owned 0700 directories reached by descriptor from the downloads folder; a link-refusing reading of a staged release's files in which any unexpected file is a refusal; the staging folder name
-- [ ] 131.1-02-PLAN.md — Ownership records carry the staging phase, the identities captured before the move and a held reason, validated on load and write; records with staged data are never evicted
-- [ ] 131.1-03-PLAN.md — Held state with its reason and staged size in the model and its serialization, plus whether a staged partial was stopped by the user; safe-publication flag on the server status; the two new command action names
-- [ ] 131.1-04-PLAN.md — Each lftp job gets its own target folder (required), with the same escaping as the remote name
-- [ ] 131.1-06-PLAN.md — Web UI: Held status, eligibility flags, every new string (owner's wording verbatim) and the Held row with its reason shown inline; a restart-interrupted partial shows Pending, a user-stopped one Failed
+- [ ] 131.1-02-PLAN.md — Ownership records carry the staging phase, the identities captured before the move and a held reason, validated on load and write; records with staged data are never evicted; the state file can be saved with a required folder sync
+- [ ] 131.1-03-PLAN.md — Held state with its reason and staged size in the model and its serialization, plus whether a staged partial was stopped by the user and whether a staged copy exists at all; safe-publication flag on the server status; the two new command action names
+- [ ] 131.1-04-PLAN.md — Each lftp job gets its own target folder (required), with the same escaping as the remote name; every existing test call moved to the new form
+- [ ] 131.1-06-PLAN.md — Web UI: Held status, eligibility flags (from whether a staged copy exists, not from its measured size), every new string (owner's wording verbatim) and the Held row with its reason shown inline; a restart-interrupted partial shows Pending, a user-stopped one Failed
 
 **Wave 2** *(blocked on Wave 1 completion)*
 
 - [ ] 131.1-05-PLAN.md — Staging folder hidden from the downloads scan; staged sizes reported through their own scanner; running transfers followed inside staging
-- [ ] 131.1-07-PLAN.md — Ownership staging vocabulary: per-transfer staging folder (0700, verified by descriptor) derived from the record id, destination-collision test, publication record transitions with confirm and reopen, held and unverified states, three-valued safe-publication status
+- [ ] 131.1-07-PLAN.md — Ownership staging vocabulary: per-transfer staging folder (0700, verified by descriptor) derived from the record id, destination-collision test, publication record transitions with confirm and reopen, held and unverified states, three-valued safe-publication status, a strict save for publication
 - [ ] 131.1-08-PLAN.md — Model builder takes staged data as its own input: Held rows, progress from staging, never Downloaded from staged bytes; an unverified copy is Held at every size; a staging record never borrows a downloads copy
 - [ ] 131.1-09-PLAN.md — Deleting a staged copy by record id only, under a root reservation; a same-named item in the downloads folder is out of reach
 - [ ] 131.1-10-PLAN.md — Web UI: "Delete staged copy" and "Dismiss notice" in the bulk bar, confirmation dialog, Held sub-filter, collision and paused-transfer toasts
@@ -192,16 +192,16 @@ Plans:
 
 **Wave 3** *(blocked on Wave 2 completion)*
 
-- [ ] 131.1-12-PLAN.md — Publication: verify the staging folders, validate the staged release against the seedbox, save its file identities, move it with one no-replace move, re-read it, mark complete; "published" only after the completing save; every failure keeps the staged data or leaves the copy unowned
-- [ ] 131.1-13-PLAN.md — "Delete staged copy" (only with a fresh idle answer from lftp) and "Dismiss notice" commands with server-side guards; Delete Local and Extract refused for staged-only data and for unverified copies; new transfers refused while safe moves are unavailable
+- [ ] 131.1-12-PLAN.md — Publication: verify the staging folders, validate the staged release against the seedbox, save its file identities durably, move it with one no-replace move, sync both folders, re-read it, mark complete; "published" only after the synced move and the durable completing save; every failure keeps the staged data or leaves the copy unowned
+- [ ] 131.1-13-PLAN.md — "Delete staged copy" (only with a fresh idle answer from lftp) and "Dismiss notice" commands with server-side guards decided from the ownership record; Delete Local and Extract refused for staged-only data and for unverified copies; new transfers refused while safe moves are unavailable
 
 **Wave 4** *(blocked on Wave 3 completion)*
 
-- [ ] 131.1-14-PLAN.md — Crash recovery at startup and during a run (a half-published release is completed only on an exact identity match and a saved record, otherwise left unowned with a notice); records with staged data survive idle checks and the old startup voiding; nothing staged is deleted at startup
+- [ ] 131.1-14-PLAN.md — Crash recovery at startup and during a run for every combination of a lost state file and a lost move (a half-published release is completed only on an exact identity match and a durable save, a release still in staging is moved again, anything else is left unowned with a notice); records with staged data survive idle checks; a just-published record is not retired before a downloads scan lists it; nothing staged is deleted at startup
 
 **Wave 5** *(blocked on Wave 4 completion)*
 
-- [ ] 131.1-15-PLAN.md — Model pipeline feeds staged data by ownership record and publishes; stale snapshots expire; controller runs the support check and recovery before any command and never assumes support; staging advice line in the upgrade log
+- [ ] 131.1-15-PLAN.md — Model pipeline feeds staged data by ownership record and publishes; stale snapshots expire; an import notice never counts a staged item as downloaded; controller runs the support check and recovery before any command and never assumes support; the durable save wired from the application; staging advice line in the upgrade log
 
 **Wave 6** *(blocked on Wave 5 completion)*
 
@@ -209,25 +209,29 @@ Plans:
 
 **Wave 7** *(blocked on Wave 6 completion)*
 
-- [ ] 131.1-17-PLAN.md — Shared test fixtures migrated to staging; remaining downloads-folder-era ownership tests parked under a ledger with one row per test; full suite green again
-- [ ] 131.1-21-PLAN.md — SECURITY.md residual 1 rewritten to what the code does and the owner-accepted remainder (D-53); residual 2 kept separate; README, configuration reference and draft 1.8.2 release notes (finish transfers before upgrading; behaviour changes)
+- [ ] 131.1-17-PLAN.md — Shared test fixtures and every other test module that builds a controller or queues migrated to staging (inventory of every site); nothing parked
+- [ ] 131.1-22-PLAN.md — SECURITY.md residual 1 rewritten to what the code does and the owner-accepted remainder (D-53); the app-user trust boundary as its own note (D-54); residual 2 kept separate; README, configuration reference and draft 1.8.2 release notes (finish transfers before upgrading; behaviour changes)
 
 **Wave 8** *(blocked on Wave 7 completion)*
 
-- [ ] 131.1-18-PLAN.md — Ownership unit tests restated for staging (no skips left; every ledger row of the module closed)
-- [ ] 131.1-19-PLAN.md — Controller-level ownership scenarios restated for staging (no skips left); the owner's named regression tests: hand-placed files before, during, after a transfer and while stopped are never recorded or pruned
+- [ ] 131.1-18-PLAN.md — Remaining downloads-folder-era ownership tests parked under a ledger with a baseline of every test id and one row per parked test; full suite green again
 
 **Wave 9** *(blocked on Wave 8 completion)*
 
-- [ ] 131.1-20-PLAN.md — Auto-delete gate scenarios restated for staging (no skips left); normal, resumed and extracted releases still pruned, with the real model builder
+- [ ] 131.1-19-PLAN.md — Ownership unit tests restated for staging (no skips left; every ledger row of the module closed)
+- [ ] 131.1-20-PLAN.md — Controller-level ownership scenarios restated for staging (no skips left); the owner's named regression tests: hand-placed files before, during, after a transfer and while stopped are never recorded or pruned
 
 **Wave 10** *(blocked on Wave 9 completion)*
 
-- [ ] 131.1-22-PLAN.md — Leftover downloads-folder helper code removed; full suite green on the merged result; skip ledger closed row by row
+- [ ] 131.1-21-PLAN.md — Auto-delete gate scenarios restated for staging (no skips left); normal, resumed and extracted releases still pruned, with the real model builder
 
 **Wave 11** *(blocked on Wave 10 completion)*
 
-- [ ] 131.1-23-PLAN.md — Phase gate: no skipped tests, all suites, lint and coverage, checks that each safety test fails without its fix, real-lftp tests on Linux, validation map and decision coverage (D-31 to D-53)
+- [ ] 131.1-23-PLAN.md — Leftover downloads-folder helper code removed; full suite green on the merged result; skip ledger closed row by row and checked against the baseline of test ids
+
+**Wave 12** *(blocked on Wave 11 completion)*
+
+- [ ] 131.1-24-PLAN.md — Phase gate: no skipped tests, all suites, lint and coverage, checks that each safety test fails without its fix, real-lftp tests on Linux, validation map and decision coverage (D-31 to D-54)
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
