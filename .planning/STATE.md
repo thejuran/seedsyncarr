@@ -2,16 +2,16 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: executing
-stopped_at: Phase 131 context gathered
-last_updated: "2026-11-30T01:05:06.572Z"
-last_activity: 2026-11-30 -- Phase 131 execution started
+status: "Phase 131 executed — verifying (human_needed: PR CI not run; owner ruling on review SA-01)"
+stopped_at: "Phase 131 executed (11/11 plans); verification human_needed"
+last_updated: "2026-11-30T03:51:35Z"
+last_activity: 2026-11-29 -- Phase 131 executed; code review and verification run
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 11
-  completed_plans: 0
-  percent: 0
+  completed_plans: 11
+  percent: 100
 ---
 
 # Project State
@@ -25,14 +25,16 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 131 (prune-only-transferred-files) — EXECUTING
-Plan: 1 of 11
-Status: Executing Phase 131
-Last activity: 2026-11-30 -- Phase 131 execution started
+Phase: 131 (prune-only-transferred-files) — VERIFYING
+Plan: 11 of 11 complete
+Status: Phase 131 executed — verifying (human_needed: Linux PR CI not yet run; owner ruling on code-review SA-01). Not merged or deployed.
+Last activity: 2026-11-29 -- Phase 131 executed on branch gsd/phase-131-prune-only-transferred-files; code review (0 critical, 3 warnings) and verification (14/18, 4 uncertain, 0 failed)
 
 ## Accumulated Context
 
 ### Roadmap Evolution
+
+- 2026-11-29: Phase 131 executed: 11/11 plans in 10 waves, all TDD gates RED→GREEN. Local gates green (2437–2440 pass; test_app_process macOS flake proven pre-existing on base 050af3b1), ruff clean, coverage 91.45%. Code review 131-REVIEW.md: 0 critical, WR-01..03 (liveness, no wrong deletion), SA-01 (empty .lftp leftover keeps a single-file claim → hand-placed copy can be pruned) awaiting owner ruling. Verification human_needed. PRUNE-02/03/04/06 checked; PRUNE-01/07 pending PR CI; PRUNE-05 publish half is Phase 134.
 
 - 2026-11-29: Phase 131 planned: 11 plans in 10 waves (01..11). Research, pattern map, validation strategy written. bm-plan-checker and Codex cross-AI review ran in parallel each round (6 Codex rounds, REVIEWS.md); final checker PASSED, Codex risk LOW. Owner decisions D-17..D-26 locked in 131-CONTEXT.md (strict metadata, retire on local delete, file identity, abandoned-claim void, empty-folder limit, grown releases fail safe, device identity per run, refuse transfer on claim-save failure, extraction-overlap pause with reschedule, symlink/bind-mount mitigations). Nothing implemented.
 
