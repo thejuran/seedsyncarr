@@ -2,10 +2,10 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Phase 131 gap plans 18–19 executed; re-verification human_needed (Linux PR CI at HEAD + two carried owner rulings); D-29 gap carried by Phase 131.1 (1.8.2 blocker); draft PR #159 not yet updated"
-stopped_at: "Phase 131 re-verified human_needed after gap plans 18–19; next: push branch for PR CI, owner rulings on WR-01 routing and wall-clock stamps"
-last_updated: "2026-11-30T18:59:36Z"
-last_activity: 2026-11-30 -- Phase 131 gap plans 18–19 executed and re-verified (human_needed)
+status: "Phase 131 re-verification human_needed (Linux PR CI at HEAD + two carried owner rulings); Phase 131.1 context gathered (1.8.2 blocker), ready to plan; draft PR #159 not yet updated"
+stopped_at: "Phase 131.1 context gathered (D-31..D-48, STAGE-01..06); next: /bm:plan-phase 131.1; Phase 131 still human_needed (PR CI + owner rulings)"
+last_updated: "2026-11-30T19:13:26.671Z"
+last_activity: 2026-11-30 -- Phase 131.1 context gathered (staging-based transfer ownership)
 progress:
   total_phases: 6
   completed_phases: 0
@@ -227,9 +227,9 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 
 ## Session Continuity
 
-Last session: 2026-11-29T21:15:23.420Z
-Stopped at: Phase 131 context gathered
-Next action: `/bm:plan-phase 131` (Codex plan review alongside the plan checker).
+Last session: 2026-11-30T19:13:26.657Z
+Stopped at: Phase 131.1 context gathered (D-31..D-48, STAGE-01..06); Phase 131 still human_needed (PR CI + owner rulings)
+Next action: `/bm:plan-phase 131.1` (Codex plan review alongside the plan checker). Phase 131 still needs Linux PR CI at HEAD and owner rulings on WR-01 routing and wall-clock stamps.
 
 **Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
 
