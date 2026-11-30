@@ -91,7 +91,7 @@ Plans:
 
 **Wave 3** *(blocked on Wave 2 completion)*
 
-- [ ] 131-03-PLAN.md — Prune eligibility check (every on-disk file owned and unchanged; device compared within a run only) and the deduplicated skipped-prune log
+- [x] 131-03-PLAN.md — Prune eligibility check (every on-disk file owned and unchanged; device compared within a run only) and the deduplicated skipped-prune log
 
 **Wave 4** *(blocked on Wave 3 completion)*
 
@@ -169,7 +169,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 3/11 | In Progress|  |
+| 131. Prune Only Transferred Files | 4/11 | In Progress|  |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
