@@ -3,7 +3,7 @@ phase: 131
 reviewers: [codex]
 reviewed_at: 2026-11-29T21:57:37Z
 plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md]
-round: 5
+round: 6
 ---
 
 # Cross-AI Plan Review — Phase 131
@@ -393,3 +393,22 @@ New issues from this diff:
 
 **Risk assessment: MEDIUM.** No new HIGH finding under your criteria. This is plan verification only; implementation and Linux CI evidence remain outstanding.
 
+
+
+---
+
+## Codex Review — Round 6 (final, diff-only)
+
+| Round-5 issue | Resolution |
+|---|---|
+| MEDIUM — Request closes between pending checks | **RESOLVED.** Explicit `extraction_seen` preserves the guard’s observation. The deterministic regression verifies recovery without another webhook; fresh-budget clearing preserves bounded give-up. |
+| LOW — Unpacking swap window omitted | **RESOLVED.** Prescribed wording now includes swaps during unpacking, irreversible outside writes, prerequisites, cleanup limits, and deletion impact. |
+
+**New issues:** None found in this diff.
+
+**Risk: LOW.** Plan verification only; implementation and Linux CI evidence remain outstanding.
+
+
+## Final Status
+
+Codex: no new issues, risk LOW. bm-plan-checker: VERIFICATION PASSED (0 blockers, 0 warnings, 3 info). Owner decisions D-17..D-26 recorded in 131-CONTEXT.md.

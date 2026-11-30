@@ -80,17 +80,46 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
 **Plans**: 11 plans (10 waves)
 
 Plans:
+**Wave 1**
+
 - [ ] 131-01-PLAN.md — Durable ownership store in the controller state file: record shape with per-file identity and run identifier, validated load and validated writes, caps enforced on load and at runtime with a warning, legacy-upgrade flag
-- [ ] 131-02-PLAN.md — TransferOwnership lifecycle: claim only into an empty destination with its claim time, save result reported, verified completion with identity capture, extraction outputs bound to a complete report of owned input files, retirement (failed-scan time never counts), revocation and voiding of abandoned claims
-- [ ] 131-03-PLAN.md — Prune eligibility check (every on-disk file owned and unchanged; device compared within a run only) and the deduplicated skipped-prune log
-- [ ] 131-04-PLAN.md — Claim and save ownership before every transfer start (no save, no transfer; generic error, retryable), abandoned claims voided at startup, re-grab reset, Delete Local retirement, one-time upgrade notice, stale comment fix
-- [ ] 131-05-PLAN.md — Model pipeline marks owned transfers complete and retires, revokes or voids records (local copy gone, sustained absence, abandoned claim), also when the model is unchanged
-- [ ] 131-06-PLAN.md — Extractor reports published files and every input file (companion volumes included) under the ownership record id and a request number; one outcome per request
-- [ ] 131-07-PLAN.md — Switch both auto-delete gates to ownership, the owner's regression list in its own test module, import events older than the current claim rejected; controller suite green at the switch
 - [ ] 131-08-PLAN.md — Draft 1.8.2 upgrade notice in the CHANGELOG; README, configuration reference and SECURITY.md wording and residual risks
-- [ ] 131-09-PLAN.md — Ownership assertions after real transfers (PR CI), audit of the test migration, phase gate and validation sign-off
+
+**Wave 2** *(blocked on Wave 1 completion)*
+
+- [ ] 131-02-PLAN.md — TransferOwnership lifecycle: claim only into an empty destination with its claim time, save result reported, verified completion with identity capture, extraction outputs bound to a complete report of owned input files, retirement (failed-scan time never counts), revocation and voiding of abandoned claims
+
+**Wave 3** *(blocked on Wave 2 completion)*
+
+- [ ] 131-03-PLAN.md — Prune eligibility check (every on-disk file owned and unchanged; device compared within a run only) and the deduplicated skipped-prune log
+
+**Wave 4** *(blocked on Wave 3 completion)*
+
+- [ ] 131-04-PLAN.md — Claim and save ownership before every transfer start (no save, no transfer; generic error, retryable), abandoned claims voided at startup, re-grab reset, Delete Local retirement, one-time upgrade notice, stale comment fix
+
+**Wave 5** *(blocked on Wave 4 completion)*
+
+- [ ] 131-05-PLAN.md — Model pipeline marks owned transfers complete and retires, revokes or voids records (local copy gone, sustained absence, abandoned claim), also when the model is unchanged
+
+**Wave 6** *(blocked on Wave 5 completion)*
+
+- [ ] 131-06-PLAN.md — Extractor reports published files and every input file (companion volumes included) under the ownership record id and a request number; one outcome per request
+
+**Wave 7** *(blocked on Wave 6 completion)*
+
 - [ ] 131-10-PLAN.md — Extraction and pruning made mutually exclusive for every folder an extraction can write to, until its outputs are recorded; EXTRACT passes the ownership record id
+
+**Wave 8** *(blocked on Wave 7 completion)*
+
 - [ ] 131-11-PLAN.md — Existing auto-delete tests given ownership records before the rule changes (test-support helpers with their own tests), so every wave ends green
+
+**Wave 9** *(blocked on Wave 8 completion)*
+
+- [ ] 131-07-PLAN.md — Switch both auto-delete gates to ownership, the owner's regression list in its own test module, import events older than the current claim rejected; controller suite green at the switch
+
+**Wave 10** *(blocked on Wave 9 completion)*
+
+- [ ] 131-09-PLAN.md — Ownership assertions after real transfers (PR CI), audit of the test migration, phase gate and validation sign-off
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
