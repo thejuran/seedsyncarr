@@ -138,6 +138,10 @@ class TestAutoDeleteExecution(BaseAutoDeleteTestCase):
     def test_execute_dry_run_does_not_delete(self):
         """Verify dry-run mode logs but does not delete."""
         self.mock_context.config.autodelete.dry_run = True
+        # Dry-run is judged after the record gate and the content check, so
+        # the item must be in the model like for a real deletion.
+        mock_file = self._make_safe_mock_file()
+        self.controller._Controller__model.get_file = MagicMock(return_value=mock_file)
 
         self.controller._Controller__execute_auto_delete("test_file.mkv")
 

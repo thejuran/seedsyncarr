@@ -1,5 +1,6 @@
+import time
 from queue import Queue, Empty
-from typing import Dict, List, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from common import Context, sanitize_log_value
 
@@ -45,14 +46,17 @@ class WebhookManager:
                 file_name (e.g. "eventType=Download, movieFile.sourcePath"),
                 logged so every imported-mark is traceable to its webhook
         """
-        self.__import_queue.put((source, file_name, provenance))
+        # The arrival time lets the controller reject an event that was
+        # already waiting when the item's current transfer was claimed.
+        self.__import_queue.put((source, file_name, provenance, time.monotonic()))
         # Sanitize newlines and control chars before logging -- file_name is
         # webhook-supplied and could otherwise be used for log injection (CWE-117).
         safe_file_name = sanitize_log_value(file_name)
         self.logger.info("{} webhook import enqueued: '{}' ({})".format(
             source, safe_file_name, sanitize_log_value(provenance)))
 
-    def process(self, name_to_paths: Dict[str, Dict[str, str]]) -> List[Tuple[str, str]]:
+    def process(self, name_to_paths: Dict[str, Dict[str, str]],
+                not_before: Optional[Mapping[str, float]] = None) -> List[Tuple[str, str]]:
         """
         Process queued import events and match against SeedSyncarr model.
         Called from controller thread each cycle.
@@ -73,6 +77,15 @@ class WebhookManager:
                 {case-preserving relative model path -> root-level model file
                 name}. Root entries map {root_name: root_name}; child entries
                 map {"Root/sub/child": root_name}.
+            not_before: Optional {root_name: monotonic time}. An event for a
+                root listed here that was received at or before that time is
+                omitted with one INFO line: it was already waiting when the
+                root's current transfer was claimed, so it belongs to an
+                earlier transfer. This covers only events that predate the
+                claim inside this process; an old webhook that an outside
+                party sends again after the claim is indistinguishable from a
+                new one without authenticated event identifiers. Without the
+                argument every unambiguous match is returned, as before.
 
         Returns:
             List of (root_name, matched_name) tuples for imports that matched
@@ -86,7 +99,7 @@ class WebhookManager:
         # Drain queue
         while not self.__import_queue.empty():
             try:
-                source, file_name, provenance = self.__import_queue.get_nowait()
+                source, file_name, provenance, enqueued_at = self.__import_queue.get_nowait()
             except Empty:
                 # Queue empty (race condition between empty() and get_nowait())
                 break
@@ -106,6 +119,16 @@ class WebhookManager:
                 )
             elif len(candidates) == 1:
                 root_name = next(iter(candidates.values()))
+                if not_before is not None and \
+                        enqueued_at <= not_before.get(root_name, float("-inf")):
+                    self.logger.info(
+                        "{} webhook import '{}' ignored: it was received before the current "
+                        "transfer of '{}' started ({})".format(
+                            source, safe_file_name, sanitize_log_value(root_name),
+                            sanitize_log_value(provenance)
+                        )
+                    )
+                    continue
                 newly_imported.append((root_name, file_name))
                 self.logger.info(
                     "{} import detected: '{}' (matched SeedSyncarr file '{}'; {})".format(

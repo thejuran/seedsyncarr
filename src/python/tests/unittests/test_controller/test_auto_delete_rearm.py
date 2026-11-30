@@ -272,8 +272,11 @@ class TestAutoDeleteTerminalSkipsDoNotRearm(BaseAutoDeleteRearmTestCase):
     def test_no_download_evidence(self):
         self._rearms()["foreign.mkv"] = 3
         self._set_model_file(self._make_file(state=ModelFile.State.EXTRACTING))
-        self._fire("foreign.mkv")  # never added to downloaded_file_names
+        self._fire("foreign.mkv")  # never added to downloaded_file_names, no ownership record
         self._assert_terminal("foreign.mkv")
+        self.assertIn(
+            "Auto-delete skipped for 'foreign.mkv': no SeedSyncarr ownership record; local copy left in place",
+            self._info_messages())
 
     def test_duplicate_basename_is_terminal_and_does_not_rearm(self):
         """Duplicate video basenames (Disc1/movie.mkv + Disc2/movie.mkv) are a
