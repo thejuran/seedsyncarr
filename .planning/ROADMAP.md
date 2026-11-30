@@ -129,7 +129,7 @@ Plans:
 
 **Wave 12** *(gap closure; blocked on Wave 11 completion)*
 
-- [ ] 131-13-PLAN.md — Completion is verified only after lftp has let go of the release; nothing is completed in a cycle without lftp status (review WR-01, first part)
+- [x] 131-13-PLAN.md — Completion is verified only after lftp has let go of the release; nothing is completed in a cycle without lftp status (review WR-01, first part)
 
 **Wave 13** *(gap closure; blocked on Wave 12 completion)*
 
@@ -188,7 +188,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 14/17 | Gap closure executing | - |
+| 131. Prune Only Transferred Files | 15/17 | Gap closure executing | - |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |

@@ -2,16 +2,16 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Executing Phase 131 gap closure (wave 11 of 11–14 done: plans 12, 14, 15); draft PR #159 open; not merged"
-stopped_at: "Phase 131 gap wave 11 merged (12, 14, 15), post-merge gate green; next wave 12 (131-13)"
-last_updated: "2026-11-30T16:08:13Z"
-last_activity: 2026-11-30 -- Phase 131 gap wave 11 executed (plans 12, 14, 15)
+status: "Executing Phase 131 gap closure (waves 11–12 done: plans 12, 14, 15, 13); draft PR #159 open; not merged"
+stopped_at: "Phase 131 gap wave 12 merged (13), post-merge gate green; next wave 13 (131-17)"
+last_updated: "2026-11-30T16:14:56Z"
+last_activity: 2026-11-30 -- Phase 131 gap wave 12 executed (plan 13)
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 17
-  completed_plans: 14
-  percent: 82
+  completed_plans: 15
+  percent: 88
 ---
 
 # Project State
@@ -26,9 +26,9 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 131 (prune-only-transferred-files) — EXECUTING
-Plan: 14 of 17 complete (gap plans 13, 17, 16 remaining)
-Status: Executing Phase 131 gap closure — wave 11 merged (SA-01 leftover/void rule, WR-02 worker closes request, WR-03 auto-extract retry); unit suite 2447 pass, ruff clean. Draft PR #159 open. Not merged or deployed.
-Last activity: 2026-11-30 -- Phase 131 gap wave 11 executed (plans 12, 14, 15)
+Plan: 15 of 17 complete (gap plans 17, 16 remaining)
+Status: Executing Phase 131 gap closure — waves 11–12 merged (SA-01, WR-02, WR-03, WR-01 part 1 in-flight gate); unit suite 2452 pass, ruff clean. Draft PR #159 open. Not merged or deployed.
+Last activity: 2026-11-30 -- Phase 131 gap wave 12 executed (plan 13)
 
 ## Accumulated Context
 
