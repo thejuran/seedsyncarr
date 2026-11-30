@@ -17,6 +17,14 @@ class LocalScanner(IScanner):
         # definition (see ExtractDispatch) and it would otherwise show up in the
         # UI as a root entry, the way .DS_Store and @eaDir already do.
         self.__scanner.add_exclude_prefix(Constants.EXTRACT_STAGING_DIR_NAME)
+        # Never model the transfer staging dir either: transfers are staged
+        # there and published by one move, and staged data must never look
+        # like a local file (not Downloaded, not importable, not prunable).
+        # Staged sizes are reported separately by StagedScanner. The prefix
+        # applies at every depth, so a same-prefixed entry inside a release
+        # folder is hidden from the UI too, while pruning still sees it on
+        # disk and is blocked by it.
+        self.__scanner.add_exclude_prefix(Constants.TRANSFER_STAGING_DIR_NAME)
         if use_temp_file:
             self.__scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
         self.logger = logging.getLogger("LocalScanner")
