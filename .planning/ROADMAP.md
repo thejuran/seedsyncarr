@@ -56,7 +56,7 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
 
 **CI gate (every phase):** full Python suite green AND whole-tree `ruff check src/python/` clean (CI runs ruff as a separate gate from pytest, so build-verify must run it on the whole tree, not just touched files); Python `fail_under` ≥ 88 holds; every targeted regression shown to fail before its fix and pass after.
 
-- [ ] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion
+- [x] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion (completed 2026-11-30)
 - [ ] **Phase 132: Arr-Compatible Webhook Authentication** - Sonarr/Radarr can authenticate import webhooks with credentials they can send, alongside the existing body HMAC, with clear setup and rejection messages
 - [ ] **Phase 133: Startup Failure Visibility** - A web server that cannot start (for example port 8800 in use) says so in the app log and the app shuts down in an orderly way
 - [ ] **Phase 134: Release 1.8.2** - Release gate on the exact image digest, publication with the upgrade notice, and NAS production deploy pinned to that digest
@@ -119,7 +119,7 @@ Plans:
 
 **Wave 10** *(blocked on Wave 9 completion)*
 
-- [ ] 131-09-PLAN.md — Ownership assertions after real transfers (PR CI), audit of the test migration, phase gate and validation sign-off
+- [x] 131-09-PLAN.md — Ownership assertions after real transfers (PR CI), audit of the test migration, phase gate and validation sign-off
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
@@ -169,7 +169,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 10/11 | In Progress|  |
+| 131. Prune Only Transferred Files | 11/11 | Complete   | 2026-11-30 |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
