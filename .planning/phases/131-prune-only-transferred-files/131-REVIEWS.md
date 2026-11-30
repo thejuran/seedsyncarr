@@ -2,8 +2,8 @@
 phase: 131
 reviewers: [codex]
 reviewed_at: 2026-11-29T21:57:37Z
-plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md, 131-12-PLAN.md, 131-13-PLAN.md, 131-14-PLAN.md, 131-15-PLAN.md, 131-16-PLAN.md, 131-17-PLAN.md]
-round: 6
+plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md, 131-12-PLAN.md, 131-13-PLAN.md, 131-14-PLAN.md, 131-15-PLAN.md, 131-16-PLAN.md, 131-17-PLAN.md, 131-18-PLAN.md, 131-19-PLAN.md]
+round: 7
 ---
 
 # Cross-AI Plan Review — Phase 131
@@ -616,3 +616,55 @@ Plan-checker round 4 (scoped): 0 blockers, 3 warnings (131-16 daylight-saving gr
 ## Gap Final Status
 
 Codex: no new issues in the fix-up diff, risk MEDIUM (pending implementation and the NAS segmented stop/resume tag gate). bm-plan-checker: 0 blockers. Owner decision D-27 recorded in 131-CONTEXT.md.
+
+## Gap Codex Review — Round 5 (re-verification gap, plans 131-18/131-19, commit 7cc48f19)
+
+Reviewer: Codex (`codex exec --skip-git-repo-check --sandbox read-only`), run in parallel with bm-plan-checker per CLAUDE.local.md. Scope: owner decision D-28 (folder form of SA-01).
+
+### Summary
+
+**131-18 closes the reproduced empty-folder case, but its walk limits leave a blocking variant of the same deletion risk.** Keeping an incomplete claim when the walk exceeds its limit does not prevent that claim from later authorizing deletion.
+
+131-19 improves the documentation and evidence requirements, but should follow a revision addressing that limit case. This was a read-only, static review; no files were modified or tests run.
+
+### Strengths
+
+- The size-zero change targets the actual scanner behavior: directory sizes sum their children (`src/python/system/scanner.py:118`).
+- The existing abandonment guards remain intact: incomplete record, available status, no in-flight item, successful local scan, and consecutive strikes (`src/python/controller/transfer_ownership.py:1025`, `:1045`, `:1125`).
+- Ordinary zero-byte files remain content. This conservatively prevents fresh claims over existing files merely because their size is zero.
+- Real scanner/model-builder regressions, explicit RED output, and a mutation check provide substantially better evidence than tests using manually assigned model sizes alone.
+- 131-19 correctly separates local test evidence, pending Linux integration evidence, and the NAS walkthrough.
+
+### Concerns
+
+- **HIGH — 131-18: walk-limit exhaustion preserves the original wrong-deletion scenario.**  
+  Concrete scenario: queue `Pack`, abandon it leaving an empty directory chain 33 levels deep, and run repeated idle checks. The proposed depth limit keeps the incomplete claim indefinitely. Later, copy the matching `Pack/e1.mkv` by hand. Completion records its identity, and pruning can delete it because empty directories are not unowned file entries.
+
+  Evidence: `131-18-PLAN.md:229` and `:231` prescribe limits of 1,000 entries/32 levels and return False on exhaustion; `:157` explicitly tests that the claim stays. Completion captures current disk identities (`src/python/controller/transfer_ownership.py:525`), while pruning inventories files and symlinks, not ordinary empty directories (`:840`, `:854`). Its traversal limit is **10,000**, with no corresponding depth-32 restriction (`src/python/controller/auto_delete_manager.py:27`). Therefore the pruning checks do not contain this case. The same issue applies to 1,001 empty sibling directories.
+
+  This contradicts D-28’s “at any depth” requirement. Refusing a **fresh** claim on uncertainty is safe; retaining an incomplete claim that can later seal is not equivalent.
+
+- **MEDIUM — 131-18: the recursive probe’s “never follows a link” claim exceeds the specified algorithm.**  
+  Concrete scenario: the walk identifies a real subdirectory and pushes its pathname; another process replaces it with a symlink before the stack entry is visited. `os.scandir(path)` then follows that link. An empty target can make the probe report empty despite the symlink, allowing a fresh claim or incorrectly voiding a resumed claim.
+
+  Evidence: `131-18-PLAN.md:231` specifies a stack of pathnames and checks `DirEntry` before pushing; `:249` treats occurrences of `follow_symlinks=False` as proof. The existing root check likewise separates `lstat` from traversal (`src/python/controller/transfer_ownership.py:232`). Fresh ownership is granted directly from this probe (`:310`).
+
+  This is a concrete probe-contract violation, not by itself proof of eventual wrong deletion. Add a deterministic replacement test and use directory traversal that refuses symlink substitution, or explicitly qualify the concurrency guarantee.
+
+- **MEDIUM — 131-18: resumed-transfer tests do not exercise the transition through production in-flight states.**  
+  Concrete scenario: a resume is submitted between abandonment observations. The proposed tests independently cover “always submitted,” “always listed,” and a mocked resumed transfer, but can miss a sequencing regression across submission, observation, disappearance, and fresh scans.
+
+  Evidence: `131-18-PLAN.md:191` reuses a harness whose submitted-unobserved list defaults to empty (`src/python/tests/unittests/test_controller/test_prune_ownership.py:112`) and whose real-model fixture always returns empty status (`test_prune_ownership_gates.py:1045`). Production clears submitted-unobserved state on a successful status response (`src/python/controller/lftp_manager.py:200`) and performs completion **before** reconciliation (`src/python/controller/model_pipeline.py:722`, `:732`).
+
+  The existing guard logic looks appropriate; the missing evidence is a test of those transitions together.
+
+### Suggestions
+
+- Distinguish “empty,” “content,” and “inspection incomplete.” A limit-exhausted abandoned claim must not silently retain unrestricted future completion authority.
+- Add end-to-end hand-copy/import/prune regressions for depth 33 and 1,001 empty directories.
+- Add one resume lifecycle test covering submitted-unobserved → listed job → released → scans started after release.
+- In 131-19, describe **two consecutive qualifying checks**, including available status and a successful local scan. Reconcile the limit behavior before documenting it as safe.
+
+### Risk Assessment
+
+**Overall: HIGH.** The ordinary empty-folder fix is well targeted, but bounded traversal currently leaves an explicitly required empty-folder case capable of sealing and deleting hand-placed content.
