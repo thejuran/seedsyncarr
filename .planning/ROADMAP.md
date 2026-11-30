@@ -123,9 +123,9 @@ Plans:
 
 **Wave 11** *(gap closure; blocked on Wave 10 completion)*
 
-- [ ] 131-12-PLAN.md — A leftover lftp temp file never lets a hand-placed single file be pruned: an empty leftover counts as nothing written (claim voided), and a single-file transfer is not verified complete while a leftover is on disk (review SA-01, blocking)
-- [ ] 131-14-PLAN.md — Extract worker closes the request as failed on any error, so one unexpected error cannot pause pruning until restart (review WR-02)
-- [ ] 131-15-PLAN.md — A refused automatic extraction (busy or too many pending) is retried on later cycles with growing spacing and quiet repeats instead of being lost (review WR-03)
+- [x] 131-12-PLAN.md — A leftover lftp temp file never lets a hand-placed single file be pruned: an empty leftover counts as nothing written (claim voided), and a single-file transfer is not verified complete while a leftover is on disk (review SA-01, blocking)
+- [x] 131-14-PLAN.md — Extract worker closes the request as failed on any error, so one unexpected error cannot pause pruning until restart (review WR-02)
+- [x] 131-15-PLAN.md — A refused automatic extraction (busy or too many pending) is retried on later cycles with growing spacing and quiet repeats instead of being lost (review WR-03)
 
 **Wave 12** *(gap closure; blocked on Wave 11 completion)*
 
@@ -188,7 +188,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 11/17 | Gap closure planned | - |
+| 131. Prune Only Transferred Files | 14/17 | Gap closure executing | - |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
