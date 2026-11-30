@@ -56,7 +56,7 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
 
 **CI gate (every phase):** full Python suite green AND whole-tree `ruff check src/python/` clean (CI runs ruff as a separate gate from pytest, so build-verify must run it on the whole tree, not just touched files); Python `fail_under` ≥ 88 holds; every targeted regression shown to fail before its fix and pass after.
 
-- [ ] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion (17/19 plans executed; plans 01–11 executed 2026-11-29; gap-closure plans 12–17 executed 2026-11-30 after the owner rulings on review SA-01 and WR-01..03; re-verification 2026-11-30 gaps_found: folder form of SA-01; gap-closure plans 18–19 planned 2026-11-30 after owner decision D-28, not yet executed; PR CI pending)
+- [ ] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion (17/21 plans executed; plans 01–11 executed 2026-11-29; gap-closure plans 12–17 executed 2026-11-30 after the owner rulings on review SA-01 and WR-01..03; re-verification 2026-11-30 gaps_found: folder form of SA-01; gap-closure plans 18–21 planned 2026-11-30 after owner decisions D-28 and D-29 (plans 20 and 21 added at plan review), not yet executed; PR CI pending)
 - [ ] **Phase 132: Arr-Compatible Webhook Authentication** - Sonarr/Radarr can authenticate import webhooks with credentials they can send, alongside the existing body HMAC, with clear setup and rejection messages
 - [ ] **Phase 133: Startup Failure Visibility** - A web server that cannot start (for example port 8800 in use) says so in the app log and the app shuts down in an orderly way
 - [ ] **Phase 134: Release 1.8.2** - Release gate on the exact image digest, publication with the upgrade notice, and NAS production deploy pinned to that digest
@@ -77,7 +77,7 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
   5. When an imported item is not pruned because it has no transfer record, the app log says so with that reason; a skipped cleanup is never silent
 
 **Scope note:** backlog 999.9 also names a stale comment at `controller.py:31-32` (says a 300 s default safety delay; actual 60 s). Correct it here as a comment-only change; it is not a requirement.
-**Plans**: 19 plans (16 waves; 131-12 to 131-19 are gap closure)
+**Plans**: 21 plans (18 waves; 131-12 to 131-21 are gap closure)
 
 Plans:
 **Wave 1**
@@ -141,11 +141,19 @@ Plans:
 
 **Wave 15** *(gap closure; blocked on Wave 14 completion)*
 
-- [ ] 131-18-PLAN.md — An abandoned folder transfer that left a folder holding no bytes (empty, only empty sub-folders, or only empty lftp temp or status files) loses its claim after two idle checks and at startup, so files copied into it by hand are never pruned (re-verification gap: folder form of SA-01, owner decision D-28, blocking)
+- [ ] 131-18-PLAN.md — An abandoned folder transfer that left a folder holding no bytes (empty, only empty sub-folders, or only empty lftp temp or status files) loses its claim after two idle checks and at startup, also when the folder is too deep or too wide to check to the end, so files copied into it by hand are never pruned; a fresh claim needs a folder checked to the end; the check refuses symbolic links (owner decision D-28, re-verification gap)
 
 **Wave 16** *(gap closure; blocked on Wave 15 completion)*
 
-- [ ] 131-19-PLAN.md — SECURITY.md residual 1 says when the claim on an empty release folder is dropped and what keeps it; verification-map rows, gap-closure gate and one added NAS walkthrough item
+- [ ] 131-20-PLAN.md — Every ownership record stores the periods in which SeedSyncarr was transferring the release, kept across restarts without ever widening (owner decision D-29, the evidence)
+
+**Wave 17** *(gap closure; blocked on Wave 16 completion)*
+
+- [ ] 131-21-PLAN.md — Completion records a file only with evidence SeedSyncarr wrote it, so a kept claim never authorizes deleting a file added later; normal, resumed and restarted transfers and extraction outputs are still pruned (owner decision D-29)
+
+**Wave 18** *(gap closure; blocked on Wave 17 completion)*
+
+- [ ] 131-19-PLAN.md — SECURITY.md says which files completion records, what remains of residual 1 and which releases are not pruned; verification-map rows, gap-closure gate, the folder-stop NAS check recorded as a gate for the 1.8.2 tag
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
@@ -196,7 +204,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 17/17 | Gaps found (re-verification) | - |
+| 131. Prune Only Transferred Files | 17/21 | Gaps found (re-verification) | - |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
