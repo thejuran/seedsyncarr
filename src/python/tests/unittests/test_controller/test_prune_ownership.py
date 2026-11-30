@@ -578,6 +578,8 @@ class TestPruningUpgradeNotice(BaseOwnershipScenarioTestCase):
 
 
 DL = ModelFile.State.DOWNLOADED
+# Default of _cycle's lftp_statuses: status available, no job listed.
+_NO_JOBS = object()
 PACK_FILES = [("e1.mkv", 10, 10), ("sub/e2.mkv", 10, 10)]
 PACK_REMOTE_ONLY = [("e1.mkv", 10, None), ("sub/e2.mkv", 10, None)]
 
@@ -639,7 +641,14 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
             f.local_size = local_size
         return f
 
-    def _cycle(self, files, remote_scan=None, local_scan=None, lftp_statuses=None, changed=True):
+    def _cycle(self, files, remote_scan=None, local_scan=None, lftp_statuses=_NO_JOBS, changed=True):
+        """One build-and-apply pass.
+
+        lftp_statuses omitted means lftp status was available and listed no
+        job; None means lftp status was unavailable in that cycle.
+        """
+        if lftp_statuses is _NO_JOBS:
+            lftp_statuses = []
         if changed:
             model = Model()
             for f in files:
@@ -729,6 +738,86 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
     def test_owned_still_downloading_stays_incomplete(self):
         self._owned_incomplete("Pack", True, ["e1.mkv", "sub/e2.mkv"])
         self._cycle([self._model_dir("Pack", PACK_FILES, state=ModelFile.State.DOWNLOADING)])
+        self.assertFalse(self._record("Pack")["complete"])
+
+    # --- completion waits until lftp has let go of the root ------------------
+
+    def _pack_downloaded_with_e1(self):
+        """Owned incomplete Pack with e1.mkv on disk, shown DOWNLOADED with that child."""
+        self._owned_incomplete("Pack", True, ["e1.mkv"])
+        return [self._model_dir("Pack", [("e1.mkv", 10, 10)])]
+
+    def _cycle_counting_completions(self, files, lftp_statuses):
+        own = self._own()
+        with patch.object(own, "mark_complete", wraps=own.mark_complete) as mark_complete:
+            self._cycle(files, remote_scan=self._scan(), local_scan=self._scan(),
+                        lftp_statuses=lftp_statuses)
+        return mark_complete
+
+    def test_completion_in_flight_job_listed_not_completed(self):
+        """Before the fix the record was marked complete while lftp still listed a job for the root."""
+        files = self._pack_downloaded_with_e1()
+        mark_complete = self._cycle_counting_completions(files, [self._job("Pack")])
+        mark_complete.assert_not_called()
+        self.assertFalse(self._record("Pack")["complete"])
+        self._cycle(files, remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[])
+        self.assertTrue(self._record("Pack")["complete"])
+
+    def test_completion_in_flight_submitted_unobserved_not_completed(self):
+        """Before the fix the record was marked complete while its submission was not yet seen in lftp."""
+        files = self._pack_downloaded_with_e1()
+        self.mock_lftp_manager.submitted_unobserved_file_names.return_value = ["Pack"]
+        mark_complete = self._cycle_counting_completions(files, [])
+        mark_complete.assert_not_called()
+        self.assertFalse(self._record("Pack")["complete"])
+        self.mock_lftp_manager.submitted_unobserved_file_names.return_value = []
+        self._cycle(files, remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[])
+        self.assertTrue(self._record("Pack")["complete"])
+
+    def test_completion_in_flight_status_unavailable_not_completed(self):
+        """Before the fix the record was marked complete in a cycle with no lftp status at all."""
+        files = self._pack_downloaded_with_e1()
+        mark_complete = self._cycle_counting_completions(files, None)
+        mark_complete.assert_not_called()
+        self.assertFalse(self._record("Pack")["complete"])
+        self._cycle(files, remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[])
+        self.assertTrue(self._record("Pack")["complete"])
+
+    def test_completion_in_flight_other_root_job_does_not_block(self):
+        files = self._pack_downloaded_with_e1()
+        mark_complete = self._cycle_counting_completions(files, [self._job("Other")])
+        mark_complete.assert_called_once()
+        self.assertEqual("Pack", mark_complete.call_args.args[0])
+        self.assertTrue(self._record("Pack")["complete"])
+
+    def test_completion_in_flight_requeue_stale_model_not_completed(self):
+        """Before the fix a stale DOWNLOADED model of the deleted copy was verified against
+        the fresh claim right after the re-queue, logging a misleading warning."""
+        self._complete_pack()
+        old_id = self._record("Pack")["id"]
+        stale = self._model_dir("Pack", [("e1.mkv", 10, 10)])
+        self._put_model_file(stale)
+        cb = self._command(Controller.Command.Action.DELETE_LOCAL, "Pack")
+        cb.on_success.assert_called_once()
+        self.assertIsNone(self._record("Pack"))
+        # The file operation manager is mocked: do what the deletion child
+        # does, remove the folder and give the root reservation back.
+        shutil.rmtree(os.path.join(self.tmp, "Pack"))
+        self.mock_file_op_manager.delete_local.call_args.kwargs["reservation"].release()
+        self._remote_root("Pack", is_dir=True)
+        self._queue("Pack", Controller.Command.Origin.USER).on_success.assert_called_once()
+        new_record = self._record("Pack")
+        self.assertIsNotNone(new_record)
+        self.assertNotEqual(old_id, new_record["id"])
+        self.assertFalse(new_record["complete"])
+        self.mock_lftp_manager.submitted_unobserved_file_names.return_value = ["Pack"]
+        self.controller.logger.reset_mock()
+        mark_complete = self._cycle_counting_completions(
+            [self._model_dir("Pack", [("e1.mkv", 10, 10)])], [])
+        mark_complete.assert_not_called()
+        self.assertEqual([], [m for m in self._messages("warning")
+                              if "Could not verify the transferred files" in m])
+        self.assertEqual(new_record["id"], self._record("Pack")["id"])
         self.assertFalse(self._record("Pack")["complete"])
 
     def test_owned_identity_not_refreshed_on_later_cycle(self):
@@ -1096,6 +1185,8 @@ class TestOwnershipExtractionOutputs(BaseOwnershipScenarioTestCase):
         rid = self._owned_pack(complete=False)
         self.assertFalse(self._record("Pack")["complete"])
         expected = {"v.mkv": self._numbers(self._ident("Pack/v.mkv"))}
+        # lftp status available with no job listed.
+        self.mock_lftp_manager.status.return_value = []
         model = Model()
         model.add_file(self._model_dir("Pack", EXTRACT_PACK_FILES))
         self.mock_scan_manager.pop_latest_results.return_value = (self._scan(), self._scan(), None)

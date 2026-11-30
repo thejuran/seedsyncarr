@@ -565,7 +565,10 @@ class ModelPipeline:
                                       candidates: List[Tuple[str, List[str]]],
                                       present: Dict[str, Optional[int]],
                                       lftp_statuses: Optional[List[LftpJobStatus]]) -> None:
-        """Mark verified completions, reconcile records and save. No lock held."""
+        """Verify completions for roots lftp is no longer transferring, reconcile records and save.
+
+        No lock held.
+        """
         if self._ownership is None:
             return
         # This runs with no model lock held: mark_complete stats files on
@@ -576,17 +579,25 @@ class ModelPipeline:
         # keeps the pending entry until its application has returned, and its
         # prune check answers "transfer not verified complete" (retriable)
         # while the entry is there.
-        completed = False
-        for name, rel_paths in candidates:
-            if self._ownership.mark_complete(name, rel_paths):
-                completed = True
-
         if lftp_statuses is None:
             # Status unavailable this cycle: no evidence either way.
             in_flight = None
         else:
             in_flight = {status.name for status in lftp_statuses}
             in_flight.update(self._lftp_manager.submitted_unobserved_file_names())
+
+        completed = False
+        for name, rel_paths in candidates:
+            # Completion is only verified once lftp has let go of the root.
+            # Right after a re-queue the model can still show a stale
+            # DOWNLOADED state until lftp status catches up, and a record
+            # marked complete is never re-verified. With status unavailable
+            # there is no evidence either way, so nothing is completed in this
+            # cycle; the next cycle that brings a scan result tries again.
+            if in_flight is None or name in in_flight:
+                continue
+            if self._ownership.mark_complete(name, rel_paths):
+                completed = True
 
         # reconcile owns the rules; this method only supplies evidence. A
         # successful empty local listing counts as a successful scan for the

@@ -762,6 +762,8 @@ class TestPruneRequiresOwnership(GateScenarioBase):
     def test_completion_race_timer_defers(self):
         """PRUNE-07: a Timer firing between the record being marked complete and the
         kept extraction outputs being applied defers; it never gives the release up."""
+        # lftp status available with no job listed.
+        self.mock_lftp_manager.status.return_value = []
         rid, result = self._pack_with_extraction_output(complete=False)
         view = self._view("Pack", True, ["a.rar", "e1.mkv"], state=EXTRACTED)
         self._shown["Pack"] = view
