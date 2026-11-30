@@ -529,6 +529,27 @@ class TestOwnershipStartupVoiding(BaseOwnershipScenarioTestCase):
         self.assertEqual(record["id"], self._record("a.mkv")["id"])
         self.assertTrue(self._own().is_complete("a.mkv"))
 
+    def test_abandoned_claim_empty_folder_voided_at_startup(self):
+        """A release folder holding only an empty sub-folder and an empty lftp
+        leftover counts as nothing written (owner decision 2026-11-30)."""
+        persist = self._persist_with("Pack", _incomplete_record(True))
+        os.makedirs(os.path.join(self.tmp, "Pack", "sub"))
+        self._write("Pack/e1.mkv.lftp", data=b"")
+        self.controller.logger.reset_mock()
+        self._rebuild_controller(persist)
+        self.assertIsNone(self._record("Pack"))
+        abandoned = [m for m in self._messages("info") if "abandoned" in m]
+        self.assertEqual(1, len(abandoned))
+
+    def test_abandoned_claim_empty_folder_with_ordinary_empty_file_kept_at_startup(self):
+        """A zero-byte file under an ordinary name is still a file (owner ruling 2026-11-30)."""
+        record = _incomplete_record(True)
+        persist = self._persist_with("Pack", record)
+        self._write("Pack/e1.mkv", data=b"")
+        self._rebuild_controller(persist)
+        self.assertIsNotNone(self._record("Pack"))
+        self.assertEqual(record["id"], self._record("Pack")["id"])
+
 
 class TestOwnershipDeleteLocal(BaseOwnershipScenarioTestCase):
 
@@ -1378,6 +1399,59 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         self._cycle(files, local_scan=self._scan(), lftp_statuses=[])
         self.assertIsNone(self._record("a.mkv"))
         self.assertEqual(1, len([m for m in self._messages("info") if "abandoned" in m]))
+
+    # --- abandoned folder claim on a folder that holds no bytes (owner decision 2026-11-30) ---
+
+    def _empty_folder_pack(self):
+        """A folder claim whose transfer left only an empty Pack/ behind.
+
+        The model root has local_size 0, which is what the model builder
+        produces for an empty folder (the real-builder tests in
+        test_prune_ownership_gates.py show that).
+        """
+        self._remote_root("Pack", is_dir=True)
+        self._queue("Pack", Controller.Command.Origin.AUTO)
+        self.assertIsNotNone(self._record("Pack"))
+        os.makedirs(os.path.join(self.tmp, "Pack"))
+        root = self._model_dir("Pack", [("e1.mkv", 10, None)], state=ModelFile.State.DEFAULT)
+        root.local_size = 0
+        return [root]
+
+    def _assert_empty_folder_kept_three_cycles(self, files, **kwargs):
+        record_id = self._record("Pack")["id"]
+        for _ in range(3):
+            self._cycle(files, **kwargs)
+        self.assertIsNotNone(self._record("Pack"))
+        self.assertEqual(record_id, self._record("Pack")["id"])
+
+    def test_abandoned_claim_empty_folder_voided(self):
+        files = self._empty_folder_pack()
+        self.controller.logger.reset_mock()
+        before = self.persist_callback.call_count
+        self._cycle(files, local_scan=self._scan(), lftp_statuses=[])
+        self.assertIsNotNone(self._record("Pack"))
+        self._cycle(files, local_scan=self._scan(), lftp_statuses=[])
+        self.assertIsNone(self._record("Pack"))
+        self.assertEqual(1, len([m for m in self._messages("info") if "abandoned" in m]))
+        self.assertEqual(before + 1, self.persist_callback.call_count)
+
+    def test_abandoned_claim_empty_folder_kept_while_job_listed(self):
+        files = self._empty_folder_pack()
+        self._assert_empty_folder_kept_three_cycles(
+            files, local_scan=self._scan(), lftp_statuses=[self._job("Pack")])
+
+    def test_abandoned_claim_empty_folder_kept_while_submitted_unobserved(self):
+        files = self._empty_folder_pack()
+        self.mock_lftp_manager.submitted_unobserved_file_names.return_value = ["Pack"]
+        self._assert_empty_folder_kept_three_cycles(files, local_scan=self._scan(), lftp_statuses=[])
+
+    def test_abandoned_claim_empty_folder_kept_when_status_unavailable(self):
+        files = self._empty_folder_pack()
+        self._assert_empty_folder_kept_three_cycles(files, local_scan=self._scan(), lftp_statuses=None)
+
+    def test_abandoned_claim_empty_folder_kept_when_local_scan_failed(self):
+        files = self._empty_folder_pack()
+        self._assert_empty_folder_kept_three_cycles(files, local_scan=self._scan(ok=False), lftp_statuses=[])
 
     def test_abandoned_claim_kept_when_local_scan_failed(self):
         files = self._abandoned()
