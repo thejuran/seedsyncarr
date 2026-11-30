@@ -66,6 +66,7 @@ class GateScenarioBase(BaseOwnershipScenarioTestCase):
     _model_dir = staticmethod(_scenarios.TestOwnershipCompletionAndLifecycle._model_dir)
     _model_file = staticmethod(_scenarios.TestOwnershipCompletionAndLifecycle._model_file)
     _cycle = _scenarios.TestOwnershipCompletionAndLifecycle._cycle
+    _settle = _scenarios.TestOwnershipCompletionAndLifecycle._settle
     _job = staticmethod(_scenarios.TestOwnershipCompletionAndLifecycle._job)
     _path = _scenarios.TestOwnershipExtractionOutputs._path
     _ident = _scenarios.TestOwnershipExtractionOutputs._ident
@@ -274,6 +275,48 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._import("a.mkv")
         self._fire("a.mkv")
         self._assert_deleted_once("a.mkv")
+
+    def _fresh_scans(self, seconds):
+        started = _scenarios._t(seconds)
+        return {"remote_scan": self._scan(started=started), "local_scan": self._scan(started=started)}
+
+    def test_owned_pruned_completion_fresh_scan(self):
+        """PRUNE-07: a finished transfer is sealed from scans that started after lftp let go,
+        and is pruned after import."""
+        self._owned_incomplete("Pack", True, ["e1.mkv", "e2.mkv"])
+        self._set_clock(_scenarios._t(0))
+        self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"]))
+        self._set_clock(_scenarios._t(1))
+        self._show(**self._fresh_scans(1))
+        self.assertTrue(self._record("Pack")["complete"])
+        self.assertEqual({"e1.mkv", "e2.mkv"}, set(self._record("Pack")["files"]))
+        self._import("Pack")
+        self._fire("Pack")
+        self._assert_deleted_once("Pack")
+
+    def test_owned_resume_completion_fresh_scan_pruned(self):
+        """PRUNE-07: a stopped transfer really submitted again keeps its record, is sealed
+        after its own release and is pruned after import."""
+        self._owned_incomplete("Pack", True, ["e1.mkv"])
+        record_id = self._own().record_id("Pack")
+        self.persist.stopped_file_names.add("Pack")
+        submissions = self.mock_lftp_manager.queue.call_count
+        self._queue("Pack").on_success.assert_called_once()
+        self.assertEqual(submissions + 1, self.mock_lftp_manager.queue.call_count)
+        self.assertEqual(record_id, self._own().record_id("Pack"))
+        self._set_clock(_scenarios._t(0))
+        self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"], state=ModelFile.State.DOWNLOADING),
+                   lftp_statuses=[self._job("Pack")])
+        self._write("Pack/e2.mkv")
+        self._set_clock(_scenarios._t(1))
+        self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"]))
+        self._set_clock(_scenarios._t(2))
+        self._show(**self._fresh_scans(2))
+        self.assertTrue(self._record("Pack")["complete"])
+        self.assertEqual(record_id, self._own().record_id("Pack"))
+        self._import("Pack")
+        self._fire("Pack")
+        self._assert_deleted_once("Pack")
 
     def test_owned_extracted_pruned(self):
         """PRUNE-07: an owned release SeedSyncarr extracted is still pruned."""

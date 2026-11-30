@@ -31,13 +31,14 @@ import shutil
 import tempfile
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from controller import Controller
 from controller.completion_gate import Verdict
 from controller.controller_persist import ControllerPersist
 from controller.extract import ExtractCompletedResult
+from controller.model_pipeline import ModelPipeline
 from controller.scan import ScannerResult
 from controller.webhook_manager import WebhookManager
 from lftp import LftpError
@@ -62,6 +63,15 @@ LEGACY_JSON = """{
 }"""
 
 GENERIC_SAVE_ERROR = "Could not save the ownership record for '{}'; transfer not started"
+
+# The harness clock starts here. A scan result made without an explicit start
+# time carries this value, so it is never later than a release mark.
+_CLOCK_START = datetime(2026, 1, 1, 12, 0, 0)
+
+
+def _t(seconds):
+    """Harness time T<seconds>: the clock's starting value plus that many seconds."""
+    return _CLOCK_START + timedelta(seconds=seconds)
 
 
 def _incomplete_record(is_dir):
@@ -100,6 +110,13 @@ class BaseOwnershipScenarioTestCase(BaseControllerTestCase):
         )
         self._make_controller_started()
         self.mock_lftp_manager.submitted_unobserved_file_names.return_value = []
+        # Harness clock: replaces the pipeline's wall-clock reading so that
+        # scan start times and release marks are ordered exactly as a test says.
+        self._clock = _CLOCK_START
+        clock_patch = patch.object(ModelPipeline, "_wall_clock_now", create=True,
+                                   new=MagicMock(side_effect=lambda: self._clock))
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
 
     def tearDown(self):
         for timer in list(self.controller._Controller__pending_auto_deletes.values()):
@@ -108,6 +125,18 @@ class BaseOwnershipScenarioTestCase(BaseControllerTestCase):
         super().tearDown()
 
     # --- helpers -------------------------------------------------------------
+
+    def _tick(self, seconds=1):
+        """Move the harness clock forward."""
+        self._clock = self._clock + timedelta(seconds=seconds)
+
+    def _set_clock(self, value):
+        """Set the harness clock to any value, also an earlier one."""
+        self._clock = value
+
+    def _scan_now(self, ok=True, entries=1):
+        """A scan result that started at the harness clock's current value."""
+        return self._scan(ok, entries, started=self._clock)
 
     def _own(self):
         return self.controller._Controller__ownership
@@ -595,9 +624,10 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
     # --- helpers -------------------------------------------------------------
 
     @staticmethod
-    def _scan(ok=True, entries=1):
-        return ScannerResult(timestamp=datetime.now(), files=[MagicMock() for _ in range(entries)],
-                             failed=not ok)
+    def _scan(ok=True, entries=1, started=None):
+        """A scan result; started is its scan start time (default: the harness clock's start)."""
+        return ScannerResult(timestamp=started if started is not None else _CLOCK_START,
+                             files=[MagicMock() for _ in range(entries)], failed=not ok)
 
     @staticmethod
     def _model_dir(name, children, state=DL):
@@ -641,11 +671,13 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
             f.local_size = local_size
         return f
 
-    def _cycle(self, files, remote_scan=None, local_scan=None, lftp_statuses=_NO_JOBS, changed=True):
+    def _cycle(self, files, remote_scan=None, local_scan=None, lftp_statuses=_NO_JOBS, changed=True,
+               active_scan=None):
         """One build-and-apply pass.
 
         lftp_statuses omitted means lftp status was available and listed no
-        job; None means lftp status was unavailable in that cycle.
+        job; None means lftp status was unavailable in that cycle. active_scan
+        is an active-scanner result passed on with the other scan results.
         """
         if lftp_statuses is _NO_JOBS:
             lftp_statuses = []
@@ -659,8 +691,28 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         else:
             self.mock_model_builder.has_changes.return_value = False
             self.mock_model_builder.build_model.reset_mock()
+        kwargs = {}
+        if active_scan is not None:
+            kwargs["latest_active_scan"] = active_scan
         self.controller._build_and_apply_model(
-            remote_scan, latest_local_scan=local_scan, lftp_statuses=lftp_statuses)
+            remote_scan, latest_local_scan=local_scan, lftp_statuses=lftp_statuses, **kwargs)
+
+    def _settle(self, files=None):
+        """Let the pipeline see that lftp has let go, then supply scans that started after that.
+
+        One cycle with no jobs (with files: that model, changed; without:
+        no model change and ok scans stamped at the current clock, which are
+        not later than the release mark that cycle sets), the clock moves one
+        second, then one cycle with no model change, no jobs and ok remote and
+        local scans started at the new clock value. Scenarios call it
+        explicitly, so tests that count idle cycles are not affected.
+        """
+        if files is not None:
+            self._cycle(files)
+        else:
+            self._cycle([], remote_scan=self._scan_now(), local_scan=self._scan_now(), changed=False)
+        self._tick()
+        self._cycle([], remote_scan=self._scan_now(), local_scan=self._scan_now(), changed=False)
 
     @staticmethod
     def _job(name):
@@ -819,6 +871,222 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
                               if "Could not verify the transferred files" in m])
         self.assertEqual(new_record["id"], self._record("Pack")["id"])
         self.assertFalse(self._record("Pack")["complete"])
+
+    # --- completion needs scans that started after lftp's release ------------
+
+    _BOTH = [("e1.mkv", 10, 10), ("e2.mkv", 10, 10)]
+    _E1_ONLY = [("e1.mkv", 10, 10)]
+
+    def _fresh_pack(self):
+        """Owned incomplete Pack; lftp wrote e1.mkv and e2.mkv; mark_complete wrapped by a spy."""
+        self._owned_incomplete("Pack", True, ["e1.mkv", "e2.mkv"])
+        own = self._own()
+        spy = patch.object(own, "mark_complete", wraps=own.mark_complete)
+        mark_complete = spy.start()
+        self.addCleanup(spy.stop)
+        return mark_complete
+
+    def _scans_at(self, started, ok=True):
+        return {"remote_scan": self._scan(ok, started=started), "local_scan": self._scan(ok, started=started)}
+
+    def _assert_held(self, mark_complete, name="Pack"):
+        mark_complete.assert_not_called()
+        self.assertFalse(self._record(name)["complete"])
+
+    def _assert_sealed_with_both(self):
+        record = self._record("Pack")
+        self.assertTrue(record["complete"])
+        self.assertEqual({"e1.mkv", "e2.mkv"}, set(record["files"]))
+
+    def _release_at(self, seconds, mark_complete, files=None):
+        """The release is seen at T<seconds>: a cycle with no jobs and no scan result."""
+        self._set_clock(_t(seconds))
+        self._cycle(files if files is not None else [self._model_dir("Pack", self._BOTH)])
+        self._assert_held(mark_complete)
+
+    def test_completion_fresh_scan_stale_listing_not_sealed(self):
+        """Before the fix the record was sealed with the files of a listing made before lftp
+        finished, and the file missing from it then blocked pruning for good."""
+        mark_complete = self._fresh_pack()
+        self._set_clock(_t(0))
+        self._cycle([self._model_dir("Pack", self._BOTH, state=ModelFile.State.DOWNLOADING)],
+                    lftp_statuses=[self._job("Pack")])
+        self._set_clock(_t(1))
+        self._cycle([self._model_dir("Pack", self._E1_ONLY)], **self._scans_at(_t(0)))
+        self._assert_held(mark_complete)
+        before = self.persist_callback.call_count
+        self._set_clock(_t(2))
+        self._cycle([self._model_dir("Pack", self._BOTH)], **self._scans_at(_t(2)))
+        self._assert_sealed_with_both()
+        self.assertIsNone(self._own().content_reason("Pack"))
+        self.assertEqual(before + 1, self.persist_callback.call_count)
+
+    def test_completion_fresh_scan_queued_and_in_progress_results_not_sealed(self):
+        """Two results collected after the release can both have started before it, because a
+        scanner starts its next scan without waiting for the controller."""
+        mark_complete = self._fresh_pack()
+        stale = [self._model_dir("Pack", self._E1_ONLY)]
+        self._release_at(10, mark_complete, files=stale)
+        self._cycle(stale, **self._scans_at(_t(8)))
+        self._assert_held(mark_complete)
+        self._cycle(stale, **self._scans_at(_t(9)))
+        self._assert_held(mark_complete)
+        self._set_clock(_t(11))
+        self._cycle([self._model_dir("Pack", self._BOTH)], **self._scans_at(_t(11)))
+        self._assert_sealed_with_both()
+
+    def test_completion_fresh_scan_boundary_strictly_later(self):
+        mark_complete = self._fresh_pack()
+        self._release_at(5, mark_complete)
+        self._cycle([], changed=False, **self._scans_at(_t(5)))
+        self._assert_held(mark_complete)
+        self._set_clock(_t(6))
+        self._cycle([], changed=False, **self._scans_at(_t(6)))
+        self._assert_sealed_with_both()
+
+    def test_completion_fresh_scan_remote_only_not_sealed(self):
+        mark_complete = self._fresh_pack()
+        self._release_at(0, mark_complete)
+        for second in (1, 2, 3):
+            self._set_clock(_t(second))
+            self._cycle([], remote_scan=self._scan_now(), changed=False)
+            self._assert_held(mark_complete)
+        self._set_clock(_t(4))
+        self._cycle([], local_scan=self._scan_now(), changed=False)
+        self._assert_sealed_with_both()
+
+    def test_completion_fresh_scan_failed_results_not_sealed(self):
+        mark_complete = self._fresh_pack()
+        self._release_at(0, mark_complete)
+        for second in (1, 2):
+            self._set_clock(_t(second))
+            self._cycle([], changed=False, **self._scans_at(_t(second), ok=False))
+            self._assert_held(mark_complete)
+        self._set_clock(_t(3))
+        self._cycle([], changed=False, **self._scans_at(_t(3)))
+        self._assert_sealed_with_both()
+
+    def test_completion_fresh_scan_seen_in_flight_again_restarts_wait(self):
+        mark_complete = self._fresh_pack()
+        self._release_at(0, mark_complete)
+        self._set_clock(_t(1))
+        self._cycle([self._model_dir("Pack", self._BOTH, state=ModelFile.State.DOWNLOADING)],
+                    lftp_statuses=[self._job("Pack")], **self._scans_at(_t(1)))
+        self._assert_held(mark_complete)
+        self._set_clock(_t(3))
+        self._cycle([self._model_dir("Pack", self._BOTH)], **self._scans_at(_t(2)))
+        self._assert_held(mark_complete)
+        self._set_clock(_t(4))
+        self._cycle([], changed=False, **self._scans_at(_t(4)))
+        self._assert_sealed_with_both()
+
+    def test_completion_fresh_scan_actual_resubmission_restarts_wait(self):
+        """A job that starts and ends between two status polls is never listed; the actual
+        submission to lftp is what restarts the wait."""
+        mark_complete = self._fresh_pack()
+        self._release_at(0, mark_complete)
+        record_id = self._record("Pack")["id"]
+        submissions = self.mock_lftp_manager.queue.call_count
+        self._set_clock(_t(1))
+        self._queue("Pack", Controller.Command.Origin.USER).on_success.assert_called_once()
+        self.assertEqual(submissions + 1, self.mock_lftp_manager.queue.call_count)
+        self.assertEqual(record_id, self._record("Pack")["id"])
+        self._assert_held(mark_complete)
+        self._set_clock(_t(3))
+        self._cycle([self._model_dir("Pack", self._BOTH)], **self._scans_at(_t(2)))
+        self._assert_held(mark_complete)
+        self._set_clock(_t(4))
+        self._cycle([], changed=False, **self._scans_at(_t(4)))
+        self._assert_sealed_with_both()
+
+    def test_completion_fresh_scan_noop_queue_keeps_evidence(self):
+        mark_complete = self._fresh_pack()
+        self._release_at(0, mark_complete)
+        self.persist.downloaded_file_names.add("Pack")
+        submissions = self.mock_lftp_manager.queue.call_count
+        self._set_clock(_t(1))
+        callback = self._queue("Pack", Controller.Command.Origin.AUTO)
+        callback.on_success.assert_called_once()
+        callback.on_failure.assert_not_called()
+        self.assertEqual(submissions, self.mock_lftp_manager.queue.call_count)
+        self._assert_held(mark_complete)
+        self._cycle([], changed=False, **self._scans_at(_t(1)))
+        self._assert_sealed_with_both()
+
+    def test_completion_fresh_scan_status_unavailable_then_back(self):
+        mark_complete = self._fresh_pack()
+        self._release_at(0, mark_complete)
+        self._set_clock(_t(1))
+        self._cycle([], changed=False, lftp_statuses=None, **self._scans_at(_t(1)))
+        self._assert_held(mark_complete)
+        own = self._own()
+        with patch.object(own, "owned_roots", wraps=own.owned_roots) as owned_roots:
+            self._cycle([], changed=False)
+        self.mock_model_builder.build_model.assert_not_called()
+        owned_roots.assert_not_called()
+        self._assert_held(mark_complete)
+        self._set_clock(_t(2))
+        self._cycle([], changed=False, local_scan=self._scan_now())
+        self._assert_sealed_with_both()
+
+    @staticmethod
+    def _active_scan_of_pack(started):
+        entry = MagicMock()
+        entry.name = "Pack"
+        return ScannerResult(timestamp=started, files=[entry], failed=False)
+
+    def test_completion_fresh_scan_active_scan_older_than_release_not_sealed(self):
+        """An active-scan result overwrites the local listing of the root it lists, so one that
+        started before the release cannot show that the local listing is current."""
+        mark_complete = self._fresh_pack()
+        self._release_at(5, mark_complete)
+        self._set_clock(_t(6))
+        self._cycle([], changed=False, lftp_statuses=None, **self._scans_at(_t(6)))
+        self._assert_held(mark_complete)
+        self._cycle([self._model_dir("Pack", self._BOTH)], active_scan=self._active_scan_of_pack(_t(4)))
+        self._assert_held(mark_complete)
+        self._set_clock(_t(7))
+        self._cycle([], changed=False, local_scan=self._scan_now())
+        self._assert_sealed_with_both()
+
+    def test_completion_fresh_scan_active_scan_after_release_seals(self):
+        mark_complete = self._fresh_pack()
+        self._release_at(5, mark_complete)
+        self._set_clock(_t(6))
+        self._cycle([], changed=False, lftp_statuses=None, **self._scans_at(_t(6)))
+        self._assert_held(mark_complete)
+        self._cycle([self._model_dir("Pack", self._BOTH)], active_scan=self._active_scan_of_pack(_t(6)))
+        self._assert_sealed_with_both()
+
+    def test_completion_fresh_scan_clock_stepped_backward_delays(self):
+        """A backward clock step the pipeline has seen delays sealing instead of letting an
+        older scan look newer. Not covered (accepted remainder): a scan stamped before the
+        step whose result is received after the mark was set."""
+        mark_complete = self._fresh_pack()
+        self._set_clock(_t(10))
+        self._cycle([self._model_dir("Pack", self._BOTH, state=ModelFile.State.DOWNLOADING)],
+                    lftp_statuses=[self._job("Pack")], **self._scans_at(_t(10)))
+        self._assert_held(mark_complete)
+        self._release_at(3, mark_complete)
+        self._set_clock(_t(4))
+        self._cycle([], changed=False, **self._scans_at(_t(4)))
+        self._assert_held(mark_complete)
+        self._set_clock(_t(11))
+        self._cycle([], changed=False, **self._scans_at(_t(11)))
+        self._assert_sealed_with_both()
+
+    def test_completion_fresh_scan_single_file_root(self):
+        self._owned_incomplete("a.mkv", False, ["a.mkv"])
+        own = self._own()
+        with patch.object(own, "mark_complete", wraps=own.mark_complete) as mark_complete:
+            self._set_clock(_t(0))
+            self._cycle([self._model_file("a.mkv")], **self._scans_at(_t(0)))
+            self._assert_held(mark_complete, "a.mkv")
+            self._set_clock(_t(1))
+            self._cycle([], changed=False, **self._scans_at(_t(1)))
+        record = self._record("a.mkv")
+        self.assertTrue(record["complete"])
+        self.assertEqual({"a.mkv"}, set(record["files"]))
 
     def test_owned_identity_not_refreshed_on_later_cycle(self):
         self._complete_pack()
@@ -1099,6 +1367,7 @@ class TestOwnershipExtractionOutputs(BaseOwnershipScenarioTestCase):
     _scan = staticmethod(TestOwnershipCompletionAndLifecycle._scan)
     _model_dir = staticmethod(TestOwnershipCompletionAndLifecycle._model_dir)
     _cycle = TestOwnershipCompletionAndLifecycle._cycle
+    _settle = TestOwnershipCompletionAndLifecycle._settle
     _owned_incomplete = TestOwnershipCompletionAndLifecycle._owned_incomplete
 
     # --- helpers -------------------------------------------------------------

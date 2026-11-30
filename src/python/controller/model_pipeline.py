@@ -427,9 +427,14 @@ class ModelPipeline:
     def build_and_apply_model(self,
                               latest_remote_scan: Optional[ScannerResult],
                               latest_local_scan: Optional[ScannerResult] = None,
-                              lftp_statuses: Optional[List[LftpJobStatus]] = None) -> None:
+                              lftp_statuses: Optional[List[LftpJobStatus]] = None,
+                              latest_active_scan: Optional[ScannerResult] = None) -> None:
         """Build a new model and apply changes if the model builder has updates,
         then report ownership observations.
+
+        latest_active_scan is accepted for the active scanner's result and not
+        read yet; the completion check uses it to learn which roots' local
+        listings it has overwritten.
 
         Steps: note scan health -> if the builder has changes: build model ->
         apply import_status from persist -> acquire model_lock -> diff ->

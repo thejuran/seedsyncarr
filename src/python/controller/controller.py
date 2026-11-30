@@ -725,9 +725,11 @@ class Controller:
     def _build_and_apply_model(self,
                                latest_remote_scan: Optional[ScannerResult],
                                latest_local_scan: Optional[ScannerResult] = None,
-                               lftp_statuses: Optional[List[LftpJobStatus]] = None) -> None:
+                               lftp_statuses: Optional[List[LftpJobStatus]] = None,
+                               latest_active_scan: Optional[ScannerResult] = None) -> None:
         """Forwarding wrapper — logic lives in ModelPipeline.build_and_apply_model (D-06/109-03)."""
-        return self.__model_pipeline.build_and_apply_model(latest_remote_scan, latest_local_scan, lftp_statuses)
+        return self.__model_pipeline.build_and_apply_model(
+            latest_remote_scan, latest_local_scan, lftp_statuses, latest_active_scan)
 
     @staticmethod
     def _should_update_capacity(old: Optional[int], new: Optional[int]) -> bool:
