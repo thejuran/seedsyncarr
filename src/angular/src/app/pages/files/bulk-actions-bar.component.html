@@ -28,11 +28,21 @@
               (click)="onExtractClick()">
         <i class="ph ph-file-zip" aria-hidden="true"></i><span>Extract</span>
       </button>
+      <button type="button" class="action-btn action-neutral"
+              [disabled]="actionCounts.noticeDismissible === 0 || operationInProgress"
+              (click)="onDismissNoticeClick()">
+        <i class="ph ph-bell-slash" aria-hidden="true"></i><span>Dismiss notice</span>
+      </button>
       <div class="btn-divider" aria-hidden="true"></div>
       <button type="button" class="action-btn action-danger"
               [disabled]="actionCounts.locallyDeletable === 0 || operationInProgress"
               (click)="onDeleteLocalClick()">
         <i class="ph ph-trash" aria-hidden="true"></i><span>Delete Local</span>
+      </button>
+      <button type="button" class="action-btn action-danger"
+              [disabled]="actionCounts.stagedDeletable === 0 || operationInProgress"
+              (click)="onDeleteStagedClick()">
+        <i class="ph ph-trash-simple" aria-hidden="true"></i><span>Delete staged copy</span>
       </button>
       <button type="button" class="action-btn action-danger"
               [disabled]="actionCounts.remotelyDeletable === 0 || operationInProgress"
