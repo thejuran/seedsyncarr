@@ -237,6 +237,15 @@ class ModelPipeline:
                         recorded += count
             if recorded > 0:
                 self._ownership.persist_now()
+            # The outputs have now been handed to the ownership record
+            # (recorded, kept for the completion pass, or refused); only from
+            # here on may the auto-delete Timer look at the folder again.
+            # Outputs kept for the completion pass are not on the record yet;
+            # TransferOwnership's content check answers "transfer not
+            # verified complete" (retriable) for as long as it holds kept
+            # outputs for the record, so closing the request here does not
+            # expose them.
+            self._file_op_manager.mark_extraction_results_applied(extracted_results)
             self._model_builder.set_extracted_files(self._persist.extracted_file_names)
 
     # =========================================================================

@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 import collections
 import threading
 import time
-from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
 from threading import Lock
 from queue import Queue
 from enum import Enum
@@ -36,6 +36,15 @@ from .webhook_manager import _format_capped
 # EXTRACTING, was skipped, and nothing ever re-armed it -- a 77 GB local copy
 # was stranded for good.
 _AUTO_DELETE_MAX_REARMS = 24
+
+# Bound on the roots kept for rescheduling after their re-arm budget ran out
+# while an extraction that can write into their folder held them back; beyond
+# it a root is given up as before.
+_AUTO_DELETE_MAX_EXTRACTION_WAITERS = 1000
+
+# The text the extraction guard of the auto-delete Timer reports; nothing
+# compares against it.
+_AUTO_DELETE_REASON_EXTRACTION = "extraction submitted or in progress"
 
 # One-time notice on the first start after upgrading a state file that
 # predates ownership records (D-08/D-09). The same text is in the CHANGELOG.
@@ -302,6 +311,21 @@ class Controller:
         # Consecutive deferrals per root (see __defer_auto_delete); guarded by
         # __auto_delete_lock like the Timer dict it shadows.
         self.__auto_delete_rearms: Dict[str, int] = {}
+        # Roots whose re-arm budget ran out while an extraction that can
+        # write into their folder was open (or held them back earlier in that
+        # budget), each with its auto-delete epoch at that moment; re-armed
+        # by __resume_extraction_blocked_auto_deletes once no open extraction
+        # marks them. Guarded by __auto_delete_lock; in memory only (no
+        # extraction survives a restart, and after a restart the next import
+        # arms the root as it always has).
+        self.__auto_delete_extraction_waiters: Dict[str, int] = {}
+        # Roots that an open extraction held back at a deferral of the
+        # current re-arm budget (seen by the Timer's guards or in the request
+        # table when the deferral was recorded). Guarded by
+        # __auto_delete_lock; always a subset of the keys of
+        # __auto_delete_rearms and emptied for a root wherever its counter
+        # is, so it is bounded by that table and never outlives the budget.
+        self.__auto_delete_extraction_seen: Set[str] = set()
         # Per-root auto-delete epoch, guarded by __auto_delete_lock. Every
         # Timer is stamped with the epoch current when it was armed; a USER
         # requeue or a lifecycle reset bumps it (see _cancel_auto_delete), so
@@ -445,8 +469,17 @@ class Controller:
             raise ControllerError("Cannot process, controller is not started")
         self.__propagate_exceptions()
         self.__file_op_manager.cleanup_completed_processes()
+        # Finished deletions have just released their reservations;
+        # extractions that were held back because they can write into other
+        # release folders are sent now if nothing is reserved.
+        self.__file_op_manager.submit_parked_extractions(self.__root_reservations.any_held)
         self.__process_commands()
         self.__update_model()
+        # The model update is where finished extraction requests are closed
+        # (results applied in the pipeline, closed numbers read in
+        # _update_active_file_tracking), so this is the first point at which
+        # a parked root can be free.
+        self.__resume_extraction_blocked_auto_deletes()
         # Periodically log memory statistics
         self.__memory_monitor.log_stats_if_due()
         # Process webhook imports
@@ -474,6 +507,8 @@ class Controller:
                     self.logger.debug("Canceled pending auto-delete for '{}'".format(sanitize_log_value(file_name)))
                 self.__pending_auto_deletes.clear()
                 self.__auto_delete_rearms.clear()
+                self.__auto_delete_extraction_seen.clear()
+                self.__auto_delete_extraction_waiters.clear()
 
             # Each cleanup runs independently: a failure in one (e.g. lftp's
             # graceful exit failing on an unsynchronized command stream) must
@@ -1242,6 +1277,9 @@ class Controller:
             if timer is not None:
                 timer.cancel()
             self.__auto_delete_rearms.pop(root_name, None)
+            self.__auto_delete_extraction_seen.discard(root_name)
+            # The lifecycle a parked attempt belonged to is over.
+            self.__auto_delete_extraction_waiters.pop(root_name, None)
         if timer is not None:
             self.logger.info(
                 "Cancelled pending auto-delete of '{}': {}".format(
@@ -1295,6 +1333,9 @@ class Controller:
         """
         with self.__auto_delete_lock:
             self.__auto_delete_rearms.pop(file_name, None)
+            self.__auto_delete_extraction_seen.discard(file_name)
+            # A fresh arm from a new import supersedes a parked attempt.
+            self.__auto_delete_extraction_waiters.pop(file_name, None)
             delay = self.__arm_auto_delete_timer(file_name)
             self.logger.info(
                 "Scheduled auto-delete of '{}' in {} seconds".format(sanitize_log_value(file_name), delay)
@@ -1318,24 +1359,57 @@ class Controller:
         timer.start()
         return delay
 
-    def __defer_auto_delete(self, file_name: str, reason: str, epoch: Optional[int] = None):
+    def __defer_auto_delete(self, file_name: str, reason: str, epoch: Optional[int] = None,
+                            extraction_seen: bool = False):
         """Re-arm the auto-delete Timer after a retriable skip.
 
-        Bounded by _AUTO_DELETE_MAX_REARMS consecutive deferrals per root; on
-        exhaustion logs one WARNING and drops the root (a later webhook import
-        arms it afresh). Called OUTSIDE __model_lock, same pattern as the
-        webhook path. Runs under __auto_delete_lock so it is ordered against
-        exit(): once the shutdown event is set no new Timer is ever armed
-        (BUG-03 criterion #1 holds for re-armed timers too).
+        Bounded by _AUTO_DELETE_MAX_REARMS consecutive deferrals per root. On
+        exhaustion the root is dropped with one WARNING (a later webhook
+        import arms it afresh), unless an extraction that can write into its
+        folder is open at that moment (its own or another root's), whatever
+        reason the last deferral gave, or such an extraction held the root
+        back at an earlier deferral of this budget. Then it is parked in
+        __auto_delete_extraction_waiters and rescheduled once no open
+        extraction marks it, because an extraction or a backlog of them can
+        legitimately outlast the budget and the arm-on-commit loop never arms
+        an already imported root again.
+
+        extraction_seen is the Timer guards' own reading that an open
+        extraction held this firing back; it is passed because the request
+        can close between that reading and the re-read below.
+
+        Called OUTSIDE __model_lock, same pattern as the webhook path. Runs
+        under __auto_delete_lock so it is ordered against exit(): once the
+        shutdown event is set no new Timer is ever armed (BUG-03 criterion #1
+        holds for re-armed timers too).
         """
+        # The manager's request table says whether an extraction that can
+        # write into this root's folder is open; it takes only its own leaf
+        # lock. `is True` so a bare mock never counts as an open extraction.
+        extraction_open = self.__file_op_manager.is_extraction_pending(file_name) is True
         with self.__auto_delete_lock:
             if self.__shutdown_event.is_set():
                 return
             if self.__auto_delete_stale(file_name, epoch):
                 return  # lifecycle cancelled while this Timer ran: never re-arm
+            if extraction_open or extraction_seen is True:
+                self.__auto_delete_extraction_seen.add(file_name)
             attempt = self.__auto_delete_rearms.get(file_name, 0) + 1
             if attempt > _AUTO_DELETE_MAX_REARMS:
                 self.__auto_delete_rearms.pop(file_name, None)
+                seen = file_name in self.__auto_delete_extraction_seen
+                self.__auto_delete_extraction_seen.discard(file_name)
+                blocked = extraction_open or seen
+                waiters = self.__auto_delete_extraction_waiters
+                if blocked and (file_name in waiters or len(waiters) < _AUTO_DELETE_MAX_EXTRACTION_WAITERS):
+                    waiters[file_name] = self.__auto_delete_epochs[file_name]
+                    self.logger.info(
+                        "Auto-delete of '{}' paused after {} deferrals: {}; "
+                        "it will be rescheduled when the extraction ends".format(
+                            sanitize_log_value(file_name), _AUTO_DELETE_MAX_REARMS, reason
+                        )
+                    )
+                    return
                 self.logger.warning(
                     "Auto-delete given up for '{}' after {} deferrals; last reason: {}. "
                     "Local copy left in place".format(
@@ -1368,6 +1442,61 @@ class Controller:
         """
         with self.__auto_delete_lock:
             self.__auto_delete_rearms.pop(file_name, None)
+            self.__auto_delete_extraction_seen.discard(file_name)
+
+    def __resume_extraction_blocked_auto_deletes(self) -> None:
+        """Re-arm parked roots that no open extraction marks any more.
+
+        Controller thread, called with no lock held. This arms an ordinary
+        Timer and decides nothing about deletion. When it fires after the
+        safety delay, __execute_auto_delete runs every gate again from the
+        top: feature enabled, dry-run, epoch, reservation, the item still in
+        the model, deletion evidence, the state guard, the submitted-unobserved
+        guard, the extraction guard, and the pack and import-coverage guard. A
+        root that became ineligible while it was parked is skipped or deferred
+        there exactly as if a new import had armed it. No import webhook is
+        needed and none is simulated: the import this root already has is
+        still on record, which is checked here before re-arming.
+
+        Lock order is kept: __model_lock and __auto_delete_lock are taken one
+        after the other, never nested here, and no reservation is taken.
+        """
+        with self.__auto_delete_lock:
+            if self.__shutdown_event.is_set() or not self.__auto_delete_extraction_waiters:
+                return
+            parked = list(self.__auto_delete_extraction_waiters.items())
+        for name, epoch in parked:
+            if self.__file_op_manager.is_extraction_pending(name) is not False:
+                continue  # still blocked: stays parked
+            with self.__model_lock:
+                still_imported = name in self.__persist.imported_file_names
+            with self.__auto_delete_lock:
+                if self.__shutdown_event.is_set():
+                    return
+                if self.__auto_delete_extraction_waiters.get(name) != epoch:
+                    continue  # removed or replaced meanwhile
+                del self.__auto_delete_extraction_waiters[name]
+                if epoch != self.__auto_delete_epochs[name]:
+                    why = "its auto-delete lifecycle was cancelled"
+                elif not still_imported:
+                    why = "it is no longer recorded as imported"
+                elif name in self.__pending_auto_deletes:
+                    why = "a newer auto-delete is already scheduled"
+                else:
+                    why = None
+                if why is None:
+                    self.__auto_delete_rearms.pop(name, None)
+                    self.__auto_delete_extraction_seen.discard(name)
+                    delay = self.__arm_auto_delete_timer(name)
+            if why is not None:
+                self.logger.debug("Parked auto-delete of '{}' dropped: {}".format(
+                    sanitize_log_value(name), why
+                ))
+            else:
+                self.logger.info(
+                    "Auto-delete of '{}' rescheduled in {} seconds: "
+                    "the extraction that held it back has ended".format(sanitize_log_value(name), delay)
+                )
 
     def __execute_auto_delete(self, file_name: str, epoch: Optional[int] = None):
         """Execute auto-delete of local file (called by Timer after delay).
@@ -1381,7 +1510,7 @@ class Controller:
         the `file` reference is safe to use after releasing the lock.
 
         Skip semantics: a skip for a retriable reason (root or a child still
-        mid-lifecycle, pack not fully imported yet) re-arms the Timer through
+        mid-lifecycle, pack not fully imported yet, extraction pending) re-arms the Timer through
         __defer_auto_delete, bounded by _AUTO_DELETE_MAX_REARMS. Terminal skips
         (feature disabled, dry-run, file gone from the model, no download
         evidence, BFS node limit, duplicate video basenames) never re-arm and
@@ -1446,6 +1575,9 @@ class Controller:
             # Set to a human-readable reason when the delete must be retried later;
             # the re-arm itself happens after __model_lock is released.
             defer_reason = None
+            # True when an open extraction held this firing back, as the
+            # guards saw it (passed on to __defer_auto_delete, D-25).
+            extraction_seen = False
             with self.__model_lock:
                 try:
                     file = self.__model.get_file(file_name)
@@ -1479,6 +1611,10 @@ class Controller:
                 # the root was EXTRACTING; the one-shot skip stranded the copy).
                 if file.state not in deletable_states:
                     defer_reason = "file is in state {}".format(str(file.state))
+                    # The root's own extraction is running and its request is
+                    # open: this deferral was held back by an extraction.
+                    extraction_seen = file.state == ModelFile.State.EXTRACTING and \
+                        self.__file_op_manager.is_extraction_pending(file_name) is True
 
                 # Submitted-but-unobserved guard (DEL-01): lftp accepted a
                 # QUEUE for this root but no successful status has observed
@@ -1491,6 +1627,25 @@ class Controller:
                 # a submitted directory root defers without walking children.
                 elif file_name in self.__lftp_manager.submitted_unobserved_file_names():
                     defer_reason = "transfer submitted, awaiting lftp status"
+
+                # Extraction guard: the model shows EXTRACTING only after a
+                # status from the extract process has been built into it, and
+                # stops showing it before the outputs are on record. The
+                # manager's request table is the synchronous evidence, filled
+                # inside a root reservation when an EXTRACT is accepted and
+                # cleared only when the request's outcome has been applied, so
+                # pruning is kept away from every folder an open extraction is
+                # set up to write to, and this method never judges a folder
+                # whose extraction outputs are still on their way to the
+                # ownership record. The mark is true for every item while an
+                # extraction that can publish outside its own folder is open.
+                # What a symbolic link swapped in during an extraction, or
+                # mounts invisible on the configured paths, can still do is the
+                # accepted remainder T-131-84 (D-26). Retriable through
+                # __defer_auto_delete like the guard above it.
+                elif self.__file_op_manager.is_extraction_pending(file_name):
+                    defer_reason = _AUTO_DELETE_REASON_EXTRACTION
+                    extraction_seen = True
 
                 # Pack guard + coverage-basename collection: delegated to AutoDeleteManager.
                 # run_bfs_and_coverage performs BFS over descendants in a single pass:
@@ -1543,11 +1698,12 @@ class Controller:
                         self.__persist.imported_children.pop(file_name, None)
                         # Success: forget any deferrals from earlier firings.
                         self.__auto_delete_rearms.pop(file_name, None)
+                        self.__auto_delete_extraction_seen.discard(file_name)
 
             if defer_reason is not None:
                 # Retriable skip: re-arm OUTSIDE __model_lock (Timer operations only,
                 # same pattern as the webhook path) so a later firing can retry.
-                self.__defer_auto_delete(file_name, defer_reason, epoch)
+                self.__defer_auto_delete(file_name, defer_reason, epoch, extraction_seen=extraction_seen)
                 return
 
             # delete_local is safe outside lock -- it spawns a subprocess; holding
