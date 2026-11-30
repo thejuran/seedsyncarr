@@ -35,6 +35,37 @@ describe("Testing model file initialization", () => {
         expect(baseModelFile.children instanceof Immutable.Set).toBe(true);
     });
 
+    it("should read the staged fields of a held file", () => {
+        baseJson.state = "held";
+        baseJson.staged_reason = "collision";
+        baseJson.staged_size = 1400;
+        baseModelFile = ModelFile.fromJson(baseJson as unknown as ModelFileJson);
+        expect(baseModelFile.state).toBe(ModelFile.State.HELD);
+        expect(baseModelFile.staged_reason).toBe("collision");
+        expect(baseModelFile.staged_size).toBe(1400);
+    });
+
+    it("should default the staged reason and size to null", () => {
+        expect(baseModelFile.staged_reason).toBeNull();
+        expect(baseModelFile.staged_size).toBeNull();
+    });
+
+    it("should keep staged_stopped as a boolean and default it to null", () => {
+        expect(baseModelFile.staged_stopped).toBeNull();
+        baseJson.staged_stopped = true;
+        expect(ModelFile.fromJson(baseJson as unknown as ModelFileJson).staged_stopped).toBe(true);
+        baseJson.staged_stopped = false;
+        expect(ModelFile.fromJson(baseJson as unknown as ModelFileJson).staged_stopped).toBe(false);
+    });
+
+    it("should read has_staged_copy as a boolean, false when missing", () => {
+        expect(baseModelFile.has_staged_copy).toBe(false);
+        baseJson.has_staged_copy = true;
+        expect(ModelFile.fromJson(baseJson as unknown as ModelFileJson).has_staged_copy).toBe(true);
+        baseJson.has_staged_copy = false;
+        expect(ModelFile.fromJson(baseJson as unknown as ModelFileJson).has_staged_copy).toBe(false);
+    });
+
     it("should correctly initialize all states", () => {
         baseJson.state = "default";
         baseModelFile = ModelFile.fromJson(baseJson as unknown as ModelFileJson);

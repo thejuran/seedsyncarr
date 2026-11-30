@@ -1088,6 +1088,153 @@ describe("Testing view file service", () => {
         sub.unsubscribe();
     }));
 
+    describe("Held state and staged copies", () => {
+        // Feeds one model file through the service and returns its view file
+        function viewOf(props: Partial<ModelFile>): ViewFile {
+            let latest: Immutable.List<ViewFile> | null = null;
+            const sub = viewService.files.subscribe(list => latest = list);
+            let model = Immutable.Map<string, ModelFile>();
+            model = model.set("x", new ModelFile({name: "x", ...props}));
+            mockModelService._files.next(model);
+            tick();
+            sub.unsubscribe();
+            const list = latest as Immutable.List<ViewFile> | null;
+            expect(list).not.toBeNull();
+            expect(list!.size).toBe(1);
+            return list!.get(0)!;
+        }
+
+        it("maps HELD to HELD even with positive local and remote sizes", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.HELD, local_size: 40, remote_size: 100,
+                staged_reason: "collision"});
+            expect(f.status).toBe(ViewFile.Status.HELD);
+            expect(f.stagedReason).toBe("collision");
+        }));
+
+        it("keeps an unverified notice over a full-size copy Held", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.HELD, local_size: 100, remote_size: 100,
+                staged_reason: "unverified", staged_size: null, has_staged_copy: false});
+            expect(f.status).toBe(ViewFile.Status.HELD);
+            expect(f.isNoticeDismissible).toBe(true);
+            expect(f.isLocallyDeletable).toBe(false);
+            expect(f.isExtractable).toBe(false);
+            expect(f.isQueueable).toBe(false);
+        }));
+
+        it("shows a restart-interrupted staged partial as Pending", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.DEFAULT, local_size: 40, remote_size: 100,
+                staged_stopped: false});
+            expect(f.status).toBe(ViewFile.Status.DEFAULT);
+        }));
+
+        it("shows a user-stopped staged partial as Failed", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.DEFAULT, local_size: 40, remote_size: 100,
+                staged_stopped: true});
+            expect(f.status).toBe(ViewFile.Status.STOPPED);
+        }));
+
+        it("keeps today's rule when there is no staging record", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.DEFAULT, local_size: 40, remote_size: 100,
+                staged_stopped: null});
+            expect(f.status).toBe(ViewFile.Status.STOPPED);
+        }));
+
+        it("keeps today's rule for an empty local copy", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.DEFAULT, local_size: 0, remote_size: 100,
+                staged_stopped: true});
+            expect(f.status).toBe(ViewFile.Status.DEFAULT);
+        }));
+
+        it("Held collision with a staged copy offers only Delete staged copy", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.HELD, local_size: 10, remote_size: 100,
+                staged_reason: "collision", has_staged_copy: true, staged_size: 10});
+            expect(f.isStagedDeletable).toBe(true);
+            expect(f.isNoticeDismissible).toBe(false);
+            expect(f.isLocallyDeletable).toBe(false);
+            expect(f.isExtractable).toBe(false);
+            expect(f.isQueueable).toBe(false);
+            expect(f.isRemotelyDeletable).toBe(false);
+        }));
+
+        it("pre-start collision has nothing to delete", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.HELD, remote_size: 100,
+                staged_reason: "collision", has_staged_copy: false, staged_size: null});
+            expect(f.isStagedDeletable).toBe(false);
+        }));
+
+        it("retained staging with an unmeasured size is still deletable", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.HELD, local_size: 10, remote_size: 100,
+                staged_reason: "source_gone", has_staged_copy: true, staged_size: null});
+            expect(f.isStagedDeletable).toBe(true);
+            expect(f.isLocallyDeletable).toBe(false);
+            expect(f.isExtractable).toBe(false);
+        }));
+
+        it("unverified notice without a staged copy is dismissible only", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.HELD, staged_reason: "unverified",
+                has_staged_copy: false});
+            expect(f.isNoticeDismissible).toBe(true);
+            expect(f.isStagedDeletable).toBe(false);
+        }));
+
+        it("unverified notice never offers Delete staged copy", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.HELD, staged_reason: "unverified",
+                has_staged_copy: true});
+            expect(f.isStagedDeletable).toBe(false);
+        }));
+
+        it("Failed with a staged copy offers Delete staged copy, not Delete Local", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.DEFAULT, local_size: 4, remote_size: 100,
+                staged_stopped: true, has_staged_copy: true, staged_size: 4});
+            expect(f.status).toBe(ViewFile.Status.STOPPED);
+            expect(f.isStagedDeletable).toBe(true);
+            expect(f.isLocallyDeletable).toBe(false);
+            expect(f.isExtractable).toBe(false);
+            expect(f.isQueueable).toBe(true);
+        }));
+
+        it("Pending with a staged copy offers Delete staged copy, not Delete Local", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.DEFAULT, local_size: 4, remote_size: 100,
+                staged_stopped: false, has_staged_copy: true, staged_size: 4});
+            expect(f.status).toBe(ViewFile.Status.DEFAULT);
+            expect(f.isStagedDeletable).toBe(true);
+            expect(f.isLocallyDeletable).toBe(false);
+            expect(f.isQueueable).toBe(true);
+        }));
+
+        it("Pending with a staged copy and no local size is staged-deletable", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.DEFAULT, local_size: null as unknown as number,
+                remote_size: 100, has_staged_copy: true, staged_size: null});
+            expect(f.status).toBe(ViewFile.Status.DEFAULT);
+            expect(f.isStagedDeletable).toBe(true);
+            expect(f.isLocallyDeletable).toBe(false);
+        }));
+
+        it("Failed without a staged copy keeps Delete Local", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.DEFAULT, local_size: 40, remote_size: 100,
+                has_staged_copy: false});
+            expect(f.status).toBe(ViewFile.Status.STOPPED);
+            expect(f.isLocallyDeletable).toBe(true);
+            expect(f.isStagedDeletable).toBe(false);
+        }));
+
+        it("the server flag decides, not the staged size", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.DEFAULT, local_size: 40, remote_size: 100,
+                has_staged_copy: false, staged_size: 4});
+            expect(f.isStagedDeletable).toBe(false);
+        }));
+
+        it("Downloaded without a staged copy is deletable and extractable as today", fakeAsync(() => {
+            const f = viewOf({state: ModelFile.State.DOWNLOADED, local_size: 100, remote_size: 100,
+                has_staged_copy: false});
+            expect(f.status).toBe(ViewFile.Status.DOWNLOADED);
+            expect(f.isLocallyDeletable).toBe(true);
+            expect(f.isExtractable).toBe(true);
+            expect(f.isStagedDeletable).toBe(false);
+            expect(f.isNoticeDismissible).toBe(false);
+        }));
+    });
+
     describe("FIX-01 DELETED isQueueable regression", () => {
         it("DELETED + remote_size=null must be queueable (RED target)", fakeAsync(() => {
             let count = -1;
