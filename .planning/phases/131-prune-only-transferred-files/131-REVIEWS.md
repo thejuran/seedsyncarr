@@ -3,7 +3,7 @@ phase: 131
 reviewers: [codex]
 reviewed_at: 2026-11-29T21:57:37Z
 plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md]
-round: 3
+round: 4
 ---
 
 # Cross-AI Plan Review — Phase 131
@@ -345,3 +345,29 @@ I found no new unowned-file deletion path beyond the explicitly accepted residua
 - HIGH: global cross-root extraction exclusion can exhaust unrelated releases' re-arm budgets with no recovery (10, 07)
 - MEDIUM: window between ownership_mark_complete and pending-output application (02, 05, 10)
 - MEDIUM: test-migration classification must be by gate exercised, not by expected outcome (11, 09)
+
+
+---
+
+## Codex Review — Round 4 (scoped, after owner-authorized revision 4)
+
+**Focused revision still needed.** This assesses the plans, not an implemented fix.
+
+| Round-3 concern | Status | Assessment |
+|---|---|---|
+| Extraction exclusion strands pruning | **PARTIAL** | Disjoint destinations and recovery for unrelated releases are addressed, but the earlier state guard bypasses recovery for an actively extracting release. |
+| Completion published before pending outputs applied | **RESOLVED** | Keeping the pending entry through application, reading it before the record, and adding deterministic controller-level interleaving tests closes the identified window. |
+| Test migration classified by expected outcome | **RESOLVED** | Plans 07/09/11 consistently classify by the exercised gate and require evidence that the intended safeguard ran. |
+
+**HIGH — Remaining recovery gap: EXTRACTING state masks extraction exclusion.**  
+[Plan 10:363](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-10-PLAN.md:363) puts the extraction guard after the existing state guard. An imported release shown as `EXTRACTING` therefore defers with `"file is in state …"`. After 25 fires, it follows the ordinary give-up branch because [parking requires the exact extraction reason](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-10-PLAN.md:368). Completion never reschedules it.
+
+This is a remaining ordinary-use non-pruning case, not a new deletion vulnerability. Preserve the state safeguard, but recognize an open blocking extraction when deciding whether exhausted work must be parked. Add a regression with the model actually showing `EXTRACTING` throughout exhaustion, then completion and pruning without another webhook. The current recovery tests keep the blocked release `DOWNLOADED`, so they miss this.
+
+**LOW — New verification sequencing error.**  
+[Plan 10 Task 2’s command](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-10-PLAN.md:331) excludes only `TestExtractionExclusion`. It also needs to exclude `TestExtractionBlockedResume`, whose controller implementation arrives in Task 3. Otherwise the required intermediate green gate cannot pass.
+
+**T-131-84:** Accepting this is reasonable as an explicit owner-approved residual involving externally placed symlinks, but inexpensive defense is available. The existing [publication code](/Users/julianamacbook/seedsyncarr/src/python/controller/extract/dispatch.py:303) already avoids following destination-entry symlinks during merges; the remaining concern includes symlinked output-directory or staging-directory ancestors. Before extraction and publication, reject paths whose resolved destinations escape the configured extraction tree, including staging paths. This reduces exposure without scanning the entire tree, although it does not eliminate concurrent symlink replacement races. Documentation should qualify claims that SeedSyncarr’s own writes are *always* excluded.
+
+**Risk assessment: HIGH**, limited to the remaining systematic non-pruning case above. The completion-race and test-migration revisions are satisfactory; implementation and Linux CI evidence remain outstanding.
+
