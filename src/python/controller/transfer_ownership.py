@@ -83,6 +83,20 @@ _CAUSE_LEFTOVER = "leftover lftp file next to the finished file"
 # Consecutive qualifying checks before an abandoned claim is voided.
 _ABANDONED_STRIKES = 2
 
+# The walk that decides whether a release folder holds no bytes runs on the
+# controller thread at each idle check of such a claim, so it is bounded
+# (entries read below the release folder, and depth with the release folder
+# at 0); when the budget runs out with only empty folders and empty leftovers
+# seen, the answer is "exhausted", which a caller reads in its own safe
+# direction.
+_EMPTY_PROBE_MAX_ENTRIES = 1000
+_EMPTY_PROBE_MAX_DEPTH = 32
+
+# Answers of the folder walk.
+_PROBE_EMPTY = "empty"
+_PROBE_CONTENT = "content"
+_PROBE_EXHAUSTED = "exhausted"
+
 
 def _is_int(value) -> bool:
     """True for an int that is not a bool."""
@@ -211,17 +225,124 @@ class TransferOwnership:
         st = os.lstat(path)
         return stat.S_ISREG(st.st_mode) and st.st_size == 0
 
-    def _destination_is_empty(self, name: str, is_dir: bool) -> bool:
+    @staticmethod
+    def _is_leftover_name(name: str) -> bool:
+        """
+        True for the names lftp gives the temp file and the segment-status
+        file of a file it is writing inside a release folder.
+
+        A file named exactly like a suffix is an ordinary file.
+        """
+        for suffix in (Constants.LFTP_TEMP_FILE_SUFFIX, _PGET_STATUS_SUFFIX):
+            if name.endswith(suffix) and len(name) > len(suffix):
+                return True
+        return False
+
+    def _close_after_error(self, fd: int) -> None:
+        """Close fd while an error is already propagating; a close failure must not hide it."""
+        try:
+            os.close(fd)
+        except OSError as e:
+            self.logger.debug("Closing a folder descriptor after an error failed: {}".format(type(e).__name__))
+
+    def _probe_folder(self, path: str) -> str:
+        """
+        Whether the real directory at path holds no bytes: _PROBE_EMPTY,
+        _PROBE_CONTENT or _PROBE_EXHAUSTED.
+
+        Empty only when nothing under the folder holds anything SeedSyncarr or
+        anyone else wrote: empty sub-folders at any depth count as nothing,
+        and so does an empty file under an lftp temp or status name (the rule
+        already used for single files). Content is a file with any bytes, an
+        empty file under an ordinary name (a zero-byte file is still a file
+        and its name does not say who created it; owner ruling of
+        2026-11-30), a symbolic link and a special file. Exhausted means the
+        folder was too large or too deep to finish and only empty things were
+        seen up to there.
+
+        The walk never follows a link and never builds a path below the
+        release folder: every folder is opened without following links,
+        relative to its parent's descriptor, and listed through its own
+        descriptor, so a sub-folder swapped for a link while the walk runs
+        fails to open. Each folder's whole listing is judged before the walk
+        goes deeper, so content in a folder's own listing is always seen.
+        At most one descriptor per level is open, and every descriptor is
+        closed on every path. No error is caught here: any OSError reaches
+        the caller, which treats the folder as not empty.
+        """
+        max_entries = _EMPTY_PROBE_MAX_ENTRIES
+        max_depth = _EMPTY_PROBE_MAX_DEPTH
+        entries_read = 0
+        limit_hit: Optional[str] = None
+        # Returned by walk() when the entry budget is spent: no further entry is read.
+        stop = object()
+
+        def walk(fd: int, depth: int):
+            """_PROBE_CONTENT, stop, or None when the folder behind fd held nothing."""
+            nonlocal entries_read, limit_hit
+            sub_names: List[str] = []
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    entries_read += 1
+                    if entries_read > max_entries:
+                        limit_hit = limit_hit or "entry"
+                        return stop
+                    if entry.is_symlink():
+                        return _PROBE_CONTENT
+                    if entry.is_dir(follow_symlinks=False):
+                        if depth + 1 > max_depth:
+                            limit_hit = limit_hit or "depth"
+                        else:
+                            sub_names.append(entry.name)
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    if not (stat.S_ISREG(st.st_mode) and st.st_size == 0
+                            and self._is_leftover_name(entry.name)):
+                        return _PROBE_CONTENT
+            for sub_name in sub_names:
+                sub_fd = os.open(sub_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    result = walk(sub_fd, depth + 1)
+                except BaseException:
+                    self._close_after_error(sub_fd)
+                    raise
+                os.close(sub_fd)
+                if result is not None:
+                    return result
+            return None
+
+        root_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            outcome = walk(root_fd, 0)
+        except BaseException:
+            self._close_after_error(root_fd)
+            raise
+        os.close(root_fd)
+
+        if outcome == _PROBE_CONTENT:
+            return _PROBE_CONTENT
+        if limit_hit is not None:
+            self.logger.debug("Check of the local folder '{}' stopped at the {} limit".format(
+                sanitize_log_value(os.path.basename(path)), limit_hit))
+            return _PROBE_EXHAUSTED
+        return _PROBE_EMPTY
+
+    def _destination_is_empty(self, name: str, is_dir: bool, exhausted_is_empty: bool = False) -> bool:
         """
         True only when the destination provably holds nothing.
 
-        Directory root: absent, or a real directory with no entries (a symlink
-        or a non-directory is content). File root: none of the final name and
-        the lftp leftover names holds anything; an empty regular leftover file
-        counts as nothing written (owner ruling 2026-11-29), while a leftover
-        with any bytes, a symlink or a special file is content (a pre-upgrade
-        single-file partial with bytes still is). Any error means "cannot
-        prove empty", so False.
+        Directory root: absent, or a real directory that holds no bytes: only
+        empty sub-folders, at any depth, and empty lftp leftover files (owner
+        decision of 2026-11-30); a symlink or a non-directory at the root is
+        content. A folder too large or too deep to check to the end counts as
+        empty only for a caller that is about to give up a claim
+        (exhausted_is_empty=True), never for one about to make a claim,
+        because giving up a claim only removes delete permission. File root:
+        none of the final name and the lftp leftover names holds anything; an
+        empty regular leftover file counts as nothing written (owner ruling
+        2026-11-29), while a leftover with any bytes, a symlink or a special
+        file is content (a pre-upgrade single-file partial with bytes still
+        is). Any error means "cannot prove empty", so False.
         """
         path = self._root_path(name)
         if path is None:
@@ -234,8 +355,12 @@ class TransferOwnership:
                     return True
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                     return False
-                with os.scandir(path) as entries:
-                    return next(entries, None) is None
+                answer = self._probe_folder(path)
+                if answer == _PROBE_EMPTY:
+                    return True
+                if answer == _PROBE_EXHAUSTED:
+                    return exhausted_is_empty
+                return False
             if self._lexists(path):
                 return False
             for leftover in self._file_leftover_paths(path):
@@ -307,6 +432,11 @@ class TransferOwnership:
         if not self._safe_name(name):
             self.logger.debug("Ownership claim refused for an unsafe root name")
             return ClaimResult.UNOWNED
+        # The same probe decides voiding, so a transfer queued again after its
+        # claim was voided over an empty folder makes a fresh claim; a folder
+        # that could not be checked to the end never gets one. Pruning later
+        # still requires every file in the folder to be in the record, so an
+        # empty leftover that is still there blocks it.
         if self._destination_is_empty(name, is_dir):
             if self._persist_callback is None:
                 # A record that can never reach the state file must not exist
@@ -992,7 +1122,8 @@ class TransferOwnership:
                   now: float,
                   absence_threshold: float) -> List[Tuple[str, str]]:
         """
-        Revoke and retire records whose files are gone or were never written.
+        Revoke and retire records whose files are gone or were never written;
+        a folder that holds no bytes counts as never written.
 
         Step 1b also gives up an incomplete single-file claim whose final file
         sits next to an lftp leftover on two consecutive checks while lftp has
@@ -1034,16 +1165,19 @@ class TransferOwnership:
             # only removes delete permission; a later queue into the empty
             # destination makes a fresh claim (D-16).
             # The local scanner reports a leftover temp file under the final
-            # name with the temp file's size, so an empty leftover shows as a
-            # local copy of size 0 (the scanner takes the size from the
-            # segment-status file when one exists, so 0 can also mean "status
-            # file says nothing done"). This allowance is for single-file
-            # records only, judged by the record's own flag, never the
-            # model's. The disk probe below
-            # remains the authority: a leftover with bytes keeps the claim so
-            # that a resume stays owned.
-            if idle and (local_size is None or (local_size == 0 and not record["is_dir"])):
-                if self._destination_is_empty(name, record["is_dir"]):
+            # name with the temp file's size, and a folder with the sum of
+            # what is inside it, so an empty leftover, an empty folder, and a
+            # folder holding only empty sub-folders or empty leftovers all
+            # show as a local copy of size 0; size 0 can also mean "status
+            # file says nothing done" or a folder holding 0-byte files. The
+            # model's size only decides whether the disk is looked at, and the
+            # disk probe below remains the authority: anything with bytes
+            # keeps the claim so that a resume stays owned. A folder too large
+            # or too deep to check to the end, in which only empty things were
+            # seen, is given up as well, because a claim kept on such a folder
+            # could later be completed over files someone copied in.
+            if idle and (local_size is None or local_size == 0):
+                if self._destination_is_empty(name, record["is_dir"], exhausted_is_empty=True):
                     count = previous_strikes.get(record_id, 0) + 1
                     if count >= _ABANDONED_STRIKES:
                         if self.retire(name, _CAUSE_ABANDONED):
@@ -1140,9 +1274,12 @@ class TransferOwnership:
         so at startup no transfer is in flight; an incomplete record with
         nothing on disk is therefore a claim whose transfer never wrote
         anything, including a claim whose withdrawal could not be saved before
-        a crash. An empty leftover temp file counts as nothing written. The
-        Controller calls this once, before any command. A missing downloads
-        folder is not evidence of anything, so nothing is voided then.
+        a crash. An empty leftover temp file counts as nothing written. A
+        release folder holding only empty sub-folders and empty leftover files
+        counts as nothing written, and so does one too large or too deep to
+        check to the end in which only such things were seen. The Controller
+        calls this once, before any command. A missing downloads folder is not
+        evidence of anything, so nothing is voided then.
 
         :return: The names voided
         """
@@ -1153,7 +1290,7 @@ class TransferOwnership:
             if complete:
                 continue
             record = self._persist.ownership_get(name)
-            if record is None or not self._destination_is_empty(name, record["is_dir"]):
+            if record is None or not self._destination_is_empty(name, record["is_dir"], exhausted_is_empty=True):
                 continue
             if self.retire(name, _CAUSE_ABANDONED_STARTUP):
                 voided.append(name)
