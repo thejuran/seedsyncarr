@@ -78,6 +78,7 @@ _CAUSE_LOCAL_GONE = "local copy no longer present"
 _CAUSE_ABSENT = "gone from seedbox and local folder"
 _CAUSE_ABANDONED = "transfer abandoned before writing anything"
 _CAUSE_ABANDONED_STARTUP = "transfer abandoned before writing anything (found at startup)"
+_CAUSE_LEFTOVER = "leftover lftp file next to the finished file"
 
 # Consecutive qualifying checks before an abandoned claim is voided.
 _ABANDONED_STRIKES = 2
@@ -178,14 +179,49 @@ class TransferOwnership:
             return False
         return True
 
+    @staticmethod
+    def _file_leftover_paths(path: str) -> Tuple[str, ...]:
+        """
+        The files lftp can leave next to a single-file destination when a transfer stops.
+
+        In order: the temp file; the segment-status file of a transfer into
+        the temp file, which is the name lftp builds (destination plus the
+        status suffix, and the destination is the temp name) and the one
+        SeedSyncarr's transfers produce; and the status file of a transfer
+        without a temp file, kept as a second probe.
+
+        Probing a name has two effects. It can only make a destination look
+        less empty, which is safe for files. And a stale file under any of
+        these names next to a finished single file keeps the item from being
+        verified complete; once lftp has no job for the item the claim is then
+        voided, so SeedSyncarr will not prune that file and it stays for the
+        owner to deal with. The log names the leftover.
+        """
+        temp = path + Constants.LFTP_TEMP_FILE_SUFFIX
+        return temp, temp + _PGET_STATUS_SUFFIX, path + _PGET_STATUS_SUFFIX
+
+    @staticmethod
+    def _is_empty_regular_file(path: str) -> bool:
+        """
+        True only for a regular file of size 0 at path.
+
+        A symlink, directory or special file is False. OSError is not caught:
+        the caller treats it as "not empty".
+        """
+        st = os.lstat(path)
+        return stat.S_ISREG(st.st_mode) and st.st_size == 0
+
     def _destination_is_empty(self, name: str, is_dir: bool) -> bool:
         """
         True only when the destination provably holds nothing.
 
         Directory root: absent, or a real directory with no entries (a symlink
-        or a non-directory is content). File root: none of the name, the lftp
-        temp name and the pget status name exists (a pre-upgrade single-file
-        partial is content). Any error means "cannot prove empty", so False.
+        or a non-directory is content). File root: none of the final name and
+        the lftp leftover names holds anything; an empty regular leftover file
+        counts as nothing written (owner ruling 2026-11-29), while a leftover
+        with any bytes, a symlink or a special file is content (a pre-upgrade
+        single-file partial with bytes still is). Any error means "cannot
+        prove empty", so False.
         """
         path = self._root_path(name)
         if path is None:
@@ -200,8 +236,10 @@ class TransferOwnership:
                     return False
                 with os.scandir(path) as entries:
                     return next(entries, None) is None
-            for candidate in (path, path + Constants.LFTP_TEMP_FILE_SUFFIX, path + _PGET_STATUS_SUFFIX):
-                if self._lexists(candidate):
+            if self._lexists(path):
+                return False
+            for leftover in self._file_leftover_paths(path):
+                if self._lexists(leftover) and not self._is_empty_regular_file(leftover):
                     return False
             return True
         except (OSError, ValueError) as e:
@@ -443,7 +481,10 @@ class TransferOwnership:
         Identity is captured once, at verified completion, and never
         refreshed (D-19). A complete record is never extended: files a
         follow-up transfer adds stay unrecorded and later block pruning of
-        the folder (D-22). Never creates a record (D-06).
+        the folder (D-22). Never creates a record (D-06). A single-file
+        record is not marked complete while any lftp leftover of the file is
+        next to it, because lftp renames its temp file to the final name when
+        a transfer succeeds.
         """
         record = self._persist.ownership_get(name)
         if record is None or record["complete"]:
@@ -459,6 +500,28 @@ class TransferOwnership:
             return False
         if not record["is_dir"] and any(rel != name for rel in rel_paths):
             return False
+        # lftp renames its temp file to the final name when a transfer
+        # succeeds, so a leftover next to a final file means the final file
+        # was not produced by that rename. The size of the leftover does not
+        # matter here. Refusing only withholds completion; whether the claim
+        # is given up is reconcile's decision, which has the lftp evidence.
+        if not record["is_dir"]:
+            try:
+                found = next((p for p in self._file_leftover_paths(root_path) if self._lexists(p)), None)
+            except (OSError, ValueError) as e:
+                self.logger.debug("Leftover check of '{}' failed: {}".format(
+                    sanitize_log_value(name), type(e).__name__))
+                self._log_changed(
+                    name, "complete",
+                    "Transfer of '{}' not verified complete: could not check for leftover lftp files; it is "
+                    "not eligible for pruning yet".format(sanitize_log_value(name)))
+                return False
+            if found is not None:
+                self._log_changed(
+                    name, "complete",
+                    "Transfer of '{}' not verified complete: leftover lftp file '{}' is next to it".format(
+                        sanitize_log_value(name), sanitize_log_value(os.path.basename(found))))
+                return False
         files = {}
         for rel in rel_paths:
             path = os.path.join(root_path, *rel.split("/")) if record["is_dir"] else root_path
@@ -901,6 +964,25 @@ class TransferOwnership:
         local_path = self._local_path()
         return local_path is not None and os.path.isdir(local_path)
 
+    def _leftover_beside_final(self, name: str) -> Optional[str]:
+        """
+        The first lftp leftover path found next to name's final file, or None.
+
+        None as well when the final name is absent and when anything cannot
+        be probed (a probe error is never evidence; logged at DEBUG).
+        """
+        path = self._root_path(name)
+        if path is None:
+            return None
+        try:
+            if not self._lexists(path):
+                return None
+            return next((p for p in self._file_leftover_paths(path) if self._lexists(p)), None)
+        except (OSError, ValueError) as e:
+            self.logger.debug("Leftover check of '{}' failed: {}".format(
+                sanitize_log_value(name), type(e).__name__))
+            return None
+
     def reconcile(self,
                   present: Mapping[str, Optional[int]],
                   remote_scan_ok: bool,
@@ -911,6 +993,10 @@ class TransferOwnership:
                   absence_threshold: float) -> List[Tuple[str, str]]:
         """
         Revoke and retire records whose files are gone or were never written.
+
+        Step 1b also gives up an incomplete single-file claim whose final file
+        sits next to an lftp leftover on two consecutive checks while lftp has
+        no job for it.
 
         :param present: every root name in the model to its local_size, None
                         when it has no local copy
@@ -936,6 +1022,10 @@ class TransferOwnership:
             in_present = name in present
             local_size = present.get(name) if in_present else None
 
+            record = self._persist.ownership_get(name) if not complete else None
+            idle = (record is not None and in_flight is not None and name not in in_flight
+                    and local_folder_ok)
+
             # 1. Abandoned claim (D-20). This is what stops a copy placed by
             # hand after a stop at zero bytes, a failed lftp job or a queue
             # lost in a restart from being marked complete later. Two
@@ -943,14 +1033,47 @@ class TransferOwnership:
             # misses a just-submitted job cannot void a live claim. Voiding
             # only removes delete permission; a later queue into the empty
             # destination makes a fresh claim (D-16).
-            if not complete and in_flight is not None and name not in in_flight \
-                    and local_folder_ok and local_size is None:
-                record = self._persist.ownership_get(name)
-                if record is not None and self._destination_is_empty(name, record["is_dir"]):
+            # The local scanner reports a leftover temp file under the final
+            # name with the temp file's size, so an empty leftover shows as a
+            # local copy of size 0 (the scanner takes the size from the
+            # segment-status file when one exists, so 0 can also mean "status
+            # file says nothing done"). This allowance is for single-file
+            # records only, judged by the record's own flag, never the
+            # model's. The disk probe below
+            # remains the authority: a leftover with bytes keeps the claim so
+            # that a resume stays owned.
+            if idle and (local_size is None or (local_size == 0 and not record["is_dir"])):
+                if self._destination_is_empty(name, record["is_dir"]):
                     count = previous_strikes.get(record_id, 0) + 1
                     if count >= _ABANDONED_STRIKES:
                         if self.retire(name, _CAUSE_ABANDONED):
                             retired.append((name, _CAUSE_ABANDONED))
+                        continue
+                    strikes[record_id] = count
+
+            # 1b. Leftover next to the final file (owner decision 2026-11-30).
+            # lftp removes its status file and renames its temp file to the
+            # final name inside the job, so a leftover next to a final file
+            # while lftp has no job for the item means the final file did not
+            # come from that rename. SeedSyncarr cannot tell its own file from
+            # a hand-placed one then, and gives up the claim. Two consecutive
+            # checks with lftp status are required so that neither lftp's own
+            # finish nor a resume can be caught in between. A stale leftover
+            # next to a genuine download costs the pruning of that one file
+            # (accepted). Step 1 needs the final name absent, so the two steps
+            # never both count a strike in one check.
+            if idle and not record["is_dir"]:
+                leftover = self._leftover_beside_final(name)
+                if leftover is not None:
+                    count = previous_strikes.get(record_id, 0) + 1
+                    if count >= _ABANDONED_STRIKES:
+                        self.logger.warning(
+                            "'{}' has a leftover lftp file '{}' next to it and lftp is not transferring it. "
+                            "SeedSyncarr no longer treats this file as its own transfer and will not prune it; "
+                            "it is left for you to clean up.".format(
+                                sanitize_log_value(name), sanitize_log_value(os.path.basename(leftover))))
+                        if self.retire(name, _CAUSE_LEFTOVER):
+                            retired.append((name, _CAUSE_LEFTOVER))
                         continue
                     strikes[record_id] = count
 
@@ -1017,9 +1140,9 @@ class TransferOwnership:
         so at startup no transfer is in flight; an incomplete record with
         nothing on disk is therefore a claim whose transfer never wrote
         anything, including a claim whose withdrawal could not be saved before
-        a crash. The Controller calls this once, before any command. A missing
-        downloads folder is not evidence of anything, so nothing is voided
-        then.
+        a crash. An empty leftover temp file counts as nothing written. The
+        Controller calls this once, before any command. A missing downloads
+        folder is not evidence of anything, so nothing is voided then.
 
         :return: The names voided
         """
