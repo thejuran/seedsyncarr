@@ -592,31 +592,35 @@ describe("BulkActionsBarComponent", () => {
             fixture.detectChanges();
         }
 
-        it("renders exactly 5 action buttons in order Queue, Stop, Extract, Delete Local, Delete Remote", () => {
+        it("renders exactly 7 action buttons in order Queue, Stop, Extract, Dismiss notice, " +
+           "Delete Local, Delete staged copy, Delete Remote", () => {
             setInputsForDOM(testFiles, new Set(["file1", "file2"]));
             const buttons = fixture.nativeElement.querySelectorAll("button.action-btn");
-            expect(buttons.length).toBe(5);
+            expect(buttons.length).toBe(7);
 
-            const expectedLabels = ["Queue", "Stop", "Extract", "Delete Local", "Delete Remote"];
-            buttons.forEach((btn: HTMLButtonElement, idx: number) => {
-                const text = btn.textContent!.replace(/\s+/g, " ").trim();
-                expect(text).toContain(expectedLabels[idx]);
-            });
+            const expectedLabels = [
+                "Queue", "Stop", "Extract", "Dismiss notice", "Delete Local", "Delete staged copy", "Delete Remote"
+            ];
+            const labels = Array.from(buttons as NodeListOf<HTMLButtonElement>)
+                .map(btn => btn.textContent!.replace(/\s+/g, " ").trim());
+            expect(labels).toEqual(expectedLabels);
         });
 
-        it("renders the vertical divider between Extract and Delete Local", () => {
+        it("renders the vertical divider between Dismiss notice and Delete Local", () => {
             setInputsForDOM(testFiles, new Set(["file1", "file2"]));
             const actionsChildren = fixture.nativeElement.querySelectorAll(".actions > *");
-            // Find Extract button index among children (skipping progress-indicator which is @if-hidden)
-            let extractIdx = -1;
+            // Find the Dismiss notice button index among children (progress-indicator is @if-hidden)
+            let dismissIdx = -1;
             actionsChildren.forEach((el: Element, idx: number) => {
-                if (el.tagName === "BUTTON" && el.textContent!.replace(/\s+/g, " ").trim().includes("Extract")) {
-                    extractIdx = idx;
+                if (el.tagName === "BUTTON" && el.textContent!.replace(/\s+/g, " ").trim() === "Dismiss notice") {
+                    dismissIdx = idx;
                 }
             });
-            expect(extractIdx).toBeGreaterThan(-1);
-            const dividerEl = actionsChildren[extractIdx + 1];
+            expect(dismissIdx).toBeGreaterThan(-1);
+            const dividerEl = actionsChildren[dismissIdx + 1];
             expect(dividerEl.classList.contains("btn-divider")).toBe(true);
+            const afterDivider = actionsChildren[dismissIdx + 2];
+            expect(afterDivider.textContent!.replace(/\s+/g, " ").trim()).toBe("Delete Local");
         });
 
         it("renders selection label as 'N selected' with no 'file/files' suffix", () => {
@@ -637,6 +641,147 @@ describe("BulkActionsBarComponent", () => {
             buttons.forEach((btn: HTMLButtonElement) => {
                 expect(/\(\d+\)/.test(btn.textContent!)).toBe(false);
             });
+        });
+    });
+
+    // =========================================================================
+    // Delete staged copy / Dismiss notice
+    // =========================================================================
+
+    describe("Delete staged copy and Dismiss notice", () => {
+        const stagedFiles = List([
+            new ViewFile({
+                name: "held-staged",
+                status: ViewFile.Status.HELD,
+                hasStagedCopy: true,
+                isStagedDeletable: true,
+                isNoticeDismissible: false,
+                isLocallyDeletable: false
+            }),
+            new ViewFile({
+                name: "held-notice",
+                status: ViewFile.Status.HELD,
+                hasStagedCopy: false,
+                isStagedDeletable: false,
+                isNoticeDismissible: true,
+                isLocallyDeletable: false
+            }),
+            new ViewFile({
+                name: "downloaded",
+                status: ViewFile.Status.DOWNLOADED,
+                hasStagedCopy: false,
+                isStagedDeletable: false,
+                isNoticeDismissible: false,
+                isLocallyDeletable: true
+            }),
+            new ViewFile({
+                name: "failed-staged-1",
+                status: ViewFile.Status.STOPPED,
+                hasStagedCopy: true,
+                isStagedDeletable: true,
+                isNoticeDismissible: false,
+                isLocallyDeletable: false
+            }),
+            new ViewFile({
+                name: "failed-staged-2",
+                status: ViewFile.Status.STOPPED,
+                hasStagedCopy: true,
+                isStagedDeletable: true,
+                isNoticeDismissible: false,
+                isLocallyDeletable: false
+            })
+        ]);
+
+        function setInputsForDOM(visibleFiles: List<ViewFile>, selectedFiles: Set<string>, busy = false): void {
+            fixture.componentRef.setInput("visibleFiles", visibleFiles);
+            fixture.componentRef.setInput("selectedFiles", selectedFiles);
+            fixture.componentRef.setInput("operationInProgress", busy);
+            component.ngOnChanges({
+                visibleFiles: new SimpleChange(component.visibleFiles, visibleFiles, false),
+                selectedFiles: new SimpleChange(component.selectedFiles, selectedFiles, false)
+            });
+            fixture.detectChanges();
+        }
+
+        function button(label: string): HTMLButtonElement {
+            const buttons = Array.from(
+                fixture.nativeElement.querySelectorAll("button.action-btn") as NodeListOf<HTMLButtonElement>
+            );
+            const found = buttons.find(b => b.textContent!.replace(/\s+/g, " ").trim() === label);
+            expect(found).withContext(label).toBeDefined();
+            return found!;
+        }
+
+        it("styles Dismiss notice as neutral with the bell-slash icon", () => {
+            setInputsForDOM(stagedFiles, new Set(["held-notice"]));
+            const btn = button("Dismiss notice");
+            expect(btn.className).toBe("action-btn action-neutral");
+            const icon = btn.querySelector("i.ph.ph-bell-slash");
+            expect(icon).not.toBeNull();
+            expect(icon!.getAttribute("aria-hidden")).toBe("true");
+        });
+
+        it("styles Delete staged copy as danger with the trash-simple icon", () => {
+            setInputsForDOM(stagedFiles, new Set(["held-staged"]));
+            const btn = button("Delete staged copy");
+            expect(btn.className).toBe("action-btn action-danger");
+            const icon = btn.querySelector("i.ph.ph-trash-simple");
+            expect(icon).not.toBeNull();
+            expect(icon!.getAttribute("aria-hidden")).toBe("true");
+        });
+
+        it("renders both buttons disabled when their counts are 0", () => {
+            setInputsForDOM(stagedFiles, new Set(["downloaded"]));
+            expect(button("Dismiss notice").disabled).toBe(true);
+            expect(button("Delete staged copy").disabled).toBe(true);
+        });
+
+        it("enables each button when its count is positive and disables it again while busy", () => {
+            setInputsForDOM(stagedFiles, new Set(["held-staged", "held-notice"]));
+            expect(button("Dismiss notice").disabled).toBe(false);
+            expect(button("Delete staged copy").disabled).toBe(false);
+
+            setInputsForDOM(stagedFiles, new Set(["held-staged", "held-notice"]), true);
+            expect(button("Dismiss notice").disabled).toBe(true);
+            expect(button("Delete staged copy").disabled).toBe(true);
+        });
+
+        it("counts staged-deletable, notice-dismissible and locally deletable rows separately", () => {
+            setInputsAndDetectChanges(stagedFiles, new Set(["held-staged", "held-notice", "downloaded"]));
+            const counts: BulkActionCounts = component.actionCounts;
+            expect(counts.stagedDeletable).toBe(1);
+            expect(counts.noticeDismissible).toBe(1);
+            expect(counts.locallyDeletable).toBe(1);
+        });
+
+        it("leaves Delete Local disabled and enables Delete staged copy for staged-only Failed rows", () => {
+            setInputsForDOM(stagedFiles, new Set(["failed-staged-1", "failed-staged-2"]));
+            expect(button("Delete Local").disabled).toBe(true);
+            expect(button("Delete staged copy").disabled).toBe(false);
+        });
+
+        it("emits deleteStagedAction with only the staged-deletable names", () => {
+            spyOn(component.deleteStagedAction, "emit");
+            setInputsForDOM(stagedFiles, new Set(["held-staged", "held-notice", "downloaded", "failed-staged-1"]));
+            button("Delete staged copy").click();
+            expect(component.deleteStagedAction.emit).toHaveBeenCalledWith(["held-staged", "failed-staged-1"]);
+        });
+
+        it("emits dismissNoticeAction with only the dismissible names", () => {
+            spyOn(component.dismissNoticeAction, "emit");
+            setInputsForDOM(stagedFiles, new Set(["held-staged", "held-notice", "downloaded"]));
+            button("Dismiss notice").click();
+            expect(component.dismissNoticeAction.emit).toHaveBeenCalledWith(["held-notice"]);
+        });
+
+        it("does not emit when nothing is eligible", () => {
+            spyOn(component.deleteStagedAction, "emit");
+            spyOn(component.dismissNoticeAction, "emit");
+            setInputsAndDetectChanges(stagedFiles, new Set(["downloaded"]));
+            component.onDeleteStagedClick();
+            component.onDismissNoticeClick();
+            expect(component.deleteStagedAction.emit).not.toHaveBeenCalled();
+            expect(component.dismissNoticeAction.emit).not.toHaveBeenCalled();
         });
     });
 
