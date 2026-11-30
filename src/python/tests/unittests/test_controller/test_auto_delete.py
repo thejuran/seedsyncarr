@@ -1106,6 +1106,9 @@ class TestAutoDeleteDownloadedGate(BaseAutoDeleteTestCase):
         self.controller._Controller__execute_auto_delete("iplayer")
 
         self.mock_file_op_manager.delete_local.assert_not_called()
+        self.assertIn(
+            "Auto-delete skipped for 'iplayer': no SeedSyncarr ownership record; local copy left in place",
+            self._logged("info"))
 
     def test_execute_proceeds_when_downloaded(self):
         mock_file = self._make_safe_mock_file()
