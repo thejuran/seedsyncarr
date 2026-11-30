@@ -239,7 +239,7 @@ class TestExtractProcess(unittest.TestCase):
 
         self.extract_counter = multiprocessing.Value('i', 0)
 
-        def _extract(file: ModelFile):
+        def _extract(file: ModelFile, ownership_id=None, seq=0):
             print(file.name)
             if self.extract_counter.value == 0:
                 self.assertEqual("a", file.name)

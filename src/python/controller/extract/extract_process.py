@@ -15,28 +15,56 @@ class ExtractStatusResult:
         self.statuses = statuses
 
 class ExtractCompletedResult:
-    def __init__(self, timestamp: datetime, name: str, is_dir: bool):
+    """
+    A completed extraction. Plain data, pickled across the multiprocessing
+    queue: outputs and sources are lists of {"path", "size", "mtime_ns",
+    "ino", "dev"} dicts (a source may carry the path alone), ownership_id is
+    the record generation the request was submitted under and seq its
+    request number.
+    """
+    def __init__(self, timestamp: datetime, name: str, is_dir: bool,
+                 outputs: Optional[List[dict]] = None,
+                 sources: Optional[List[dict]] = None,
+                 ownership_id: Optional[str] = None,
+                 seq: int = 0,
+                 sources_complete: bool = False):
         self.timestamp = timestamp
         self.name = name
         self.is_dir = is_dir
+        self.outputs = list(outputs) if outputs else []
+        self.sources = list(sources) if sources else []
+        self.ownership_id = ownership_id
+        self.seq = seq
+        self.sources_complete = sources_complete is True
 
 class ExtractProcess(AppProcess):
     __DEFAULT_SLEEP_INTERVAL_IN_SECS = 0.5
 
     class __ExtractListener(ExtractListener):
-        def __init__(self, logger: logging.Logger, completed_queue: multiprocessing.Queue):
+        def __init__(self, logger: logging.Logger, completed_queue: multiprocessing.Queue,
+                     closed_queue: multiprocessing.Queue):
             self.logger = logger
             self.completed_queue = completed_queue
+            self.closed_queue = closed_queue
 
-        def extract_completed(self, name: str, is_dir: bool):
+        def extract_completed(self, name: str, is_dir: bool, outputs=None, sources=None,
+                              ownership_id=None, seq=0, sources_complete=False):
             self.logger.info("Extraction completed for {}".format(name))
             completed_result = ExtractCompletedResult(timestamp=datetime.datetime.now(),
                                                       name=name,
-                                                      is_dir=is_dir)
+                                                      is_dir=is_dir,
+                                                      outputs=outputs,
+                                                      sources=sources,
+                                                      ownership_id=ownership_id,
+                                                      seq=seq,
+                                                      sources_complete=sources_complete)
             self.completed_queue.put(completed_result)
 
         def extract_failed(self, name: str, is_dir: bool):
             self.logger.error("Extraction failed for {}".format(name))
+
+        def extract_request_closed(self, seq: int) -> None:
+            self.closed_queue.put(seq)
 
     def __init__(self, out_dir_path: str, local_path: str):
         super().__init__(name=self.__class__.__name__)
@@ -45,6 +73,12 @@ class ExtractProcess(AppProcess):
         self.__command_queue = multiprocessing.Queue()
         self.__status_result_queue = multiprocessing.Queue()
         self.__completed_result_queue = multiprocessing.Queue()
+        # Request numbers that ended without a completion result. A queue of
+        # its own, not a field of the status result: pop_latest_statuses keeps
+        # only the newest status and drops the ones before it, so an outcome
+        # carried in a status could be lost; and the completed queue is
+        # consumed by code that marks every item on it as extracted.
+        self.__closed_result_queue = multiprocessing.Queue()
         self.__dispatch = None
 
     @overrides(AppProcess)
@@ -56,7 +90,8 @@ class ExtractProcess(AppProcess):
         # Add extract listener
         listener = ExtractProcess.__ExtractListener(
             logger=self.logger,
-            completed_queue=self.__completed_result_queue
+            completed_queue=self.__completed_result_queue,
+            closed_queue=self.__closed_result_queue
         )
         self.__dispatch.add_listener(listener)
 
@@ -72,9 +107,11 @@ class ExtractProcess(AppProcess):
         # Forward all the extract commands
         try:
             while True:
-                file = self.__command_queue.get(block=False)
+                seq, file, ownership_id = self.__command_queue.get(block=False)
                 try:
-                    self.__dispatch.extract(file)
+                    # The dispatcher itself reports a rejected or duplicate
+                    # request as closed
+                    self.__dispatch.extract(file, ownership_id=ownership_id, seq=seq)
                 except ExtractDispatchError as e:
                     self.logger.warning(str(e))
         except queue.Empty:
@@ -88,11 +125,11 @@ class ExtractProcess(AppProcess):
 
         time.sleep(ExtractProcess.__DEFAULT_SLEEP_INTERVAL_IN_SECS)
 
-    def extract(self, file: ModelFile):
+    def extract(self, file: ModelFile, ownership_id: Optional[str] = None, seq: int = 0):
         """
         Process-safe method to queue an extraction
         """
-        self.__command_queue.put(file)
+        self.__command_queue.put((seq, file, ownership_id))
 
     def pop_latest_statuses(self) -> Optional[ExtractStatusResult]:
         """
@@ -122,3 +159,17 @@ class ExtractProcess(AppProcess):
         except queue.Empty:
             pass
         return completed
+
+    def pop_closed(self) -> List[int]:
+        """
+        Process-safe method to retrieve the request numbers that ended without
+        a completion result (rejected, ignored as a duplicate, or failed).
+        Returns an empty list if none ended since the last call.
+        """
+        closed = []
+        try:
+            while True:
+                closed.append(self.__closed_result_queue.get(block=False))
+        except queue.Empty:
+            pass
+        return closed

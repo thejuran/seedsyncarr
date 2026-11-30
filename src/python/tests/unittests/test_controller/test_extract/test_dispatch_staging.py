@@ -30,7 +30,8 @@ class RecordingExtractListener(ExtractListener):
         return {path: os.path.exists(path) for path in self.watched_paths}
 
     @overrides(ExtractListener)
-    def extract_completed(self, name: str, is_dir: bool):
+    def extract_completed(self, name: str, is_dir: bool, outputs=None, sources=None,
+                          ownership_id=None, seq=0, sources_complete=False):
         self.completed.append((name, is_dir, self._snapshot()))
         self.event.set()
 

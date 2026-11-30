@@ -212,8 +212,31 @@ class ModelPipeline:
         if extract_statuses is not None:
             self._model_builder.set_extract_statuses(extract_statuses.statuses)
         if extracted_results:
+            recorded = 0
             for result in extracted_results:
                 self._persist.extracted_file_names.add(result.name)
+                if self._ownership is not None:
+                    # add_extracted applies every rule itself (matching record
+                    # id, a complete report of owned and unchanged input
+                    # files, everything else in the folder owned, paths
+                    # strictly inside the item's folder, malformed input
+                    # ignored) and keeps a result that arrives before
+                    # completion is verified until mark_complete applies it
+                    # later in this same cycle or a later one, so this stage
+                    # only forwards; it never creates a record (D-06).
+                    # Outputs applied at completion are saved by the
+                    # completion pass's own persist_now().
+                    count = self._ownership.add_extracted(
+                        result.name,
+                        getattr(result, "outputs", None),
+                        sources=getattr(result, "sources", None),
+                        record_id=getattr(result, "ownership_id", None),
+                        sources_complete=getattr(result, "sources_complete", False) is True,
+                    )
+                    if isinstance(count, int):
+                        recorded += count
+            if recorded > 0:
+                self._ownership.persist_now()
             self._model_builder.set_extracted_files(self._persist.extracted_file_names)
 
     # =========================================================================
