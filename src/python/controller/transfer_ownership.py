@@ -40,7 +40,24 @@ import uuid
 from typing import Dict, List, Mapping, Optional, Set, Tuple
 
 from common import sanitize_log_value, Constants
+from .auto_delete_manager import _AUTO_DELETE_BFS_NODE_LIMIT  # noqa: F401
 from .controller_persist import ControllerPersist
+
+
+# Reasons a prune is skipped. The text is fixed and holds no external value;
+# the two prefixed reasons are followed by a sanitized list of paths.
+REASON_NO_RECORD = "no SeedSyncarr ownership record"
+REASON_INCOMPLETE = "transfer not verified complete"
+REASON_LOCAL_MISSING = "local copy not found on disk"
+REASON_UNREADABLE = "local folder could not be read"
+REASON_TOO_MANY = "too many files to verify ownership"
+REASON_REPLACED = "local copy is no longer the transferred item"
+REASON_UNOWNED_PREFIX = "unowned content in the folder: "
+REASON_CHANGED_PREFIX = "content changed since transfer: "
+
+# Reasons that can clear by themselves (completion not verified yet, folder
+# briefly unreadable); a caller retries these instead of treating them as final.
+TRANSIENT_REASONS = frozenset({REASON_INCOMPLETE, REASON_UNREADABLE})
 
 
 # Suffix of the pget status file lftp writes next to a single-file partial.
@@ -668,6 +685,40 @@ class TransferOwnership:
         with self._lock:
             entry = self._pending_extractions.get(name)
             return entry[0] if entry is not None else None
+
+    # Prune eligibility
+
+    def record_reason(self, name: str) -> Optional[str]:
+        """
+        None when name has an ownership record, else REASON_NO_RECORD.
+
+        No disk access; safe to call under the Controller model lock.
+        """
+        raise NotImplementedError
+
+    def _scan_disk(self, name: str, is_dir: bool) -> Tuple[str, Dict[str, Optional[dict]]]:
+        """
+        Every file found on disk under name, with its identity.
+
+        :return: (status, entries); status is one of "ok", "missing",
+                 "unreadable", "too_many", "replaced". With "ok", entries
+                 maps each rel path ("/" separators; the root name for a file
+                 record) to its identity, or to None for an entry that is not
+                 a regular file (symlink, symlinked directory, special file).
+        """
+        raise NotImplementedError
+
+    def content_reason(self, name: str) -> Optional[str]:
+        """
+        None when every file on disk under name is owned and unchanged, else the reason it is not.
+
+        Reads the disk. Never mutates the record, never deletes, never raises.
+        """
+        raise NotImplementedError
+
+    def log_skip(self, name: str, reason: str) -> None:
+        """Log a skipped prune: INFO on a first or changed reason, DEBUG on a repeat."""
+        raise NotImplementedError
 
     # Retirement
 
