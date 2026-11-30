@@ -478,3 +478,62 @@ The scanner-name uncertainty is resolved locally: `system/scanner.py:142–145` 
 - LOW: RED wrapper exit wording, 131-14 subtest timeout budget, commit order is not RED proof.
 
 Plan-checker round 1: 0 blockers, 3 warnings (131-12 directory reconcile change; 131-12 probe overclaim; 131-15 controller WARNING per retry), 1 info (131-12 _log_changed subTest dedup).
+
+
+## Gap Codex Review — Round 2 (after revision 1, commit 33ab1853)
+
+## Round-1 resolution table
+
+These statuses assess the revised plans against production code. Proposed RED/GREEN tests have not been executed.
+
+| Round-1 concern | Status | Reason |
+|---|---|---|
+| **HIGH — 131-13:** completion from stale scans after lftp finishes | **PARTIAL** | Freshness gating is added, but two collected results do not necessarily prove either scan started after lftp released the root. |
+| **MEDIUM — 131-15:** indefinite retry logging | **PARTIAL** | `quiet` addresses controller logging and backoff limits frequency; the real manager still emits a WARNING on every 503 retry, which the mocked-manager tests omit. |
+| **MEDIUM — 131-12/16:** segmented stop/resume evidence and sidecar uncertainty | **PARTIAL** | The expected filename and stale-sidecar cost are explicit; real segmented cleanup is correctly identified as pending NAS verification. |
+| **MEDIUM — 131-14:** manager test misses the global pruning stall | **RESOLVED** | The revised test uses a single-file archive and asserts another root is blocked before failure and unblocked afterward. |
+| **LOW — verification instructions:** incorrect RED expectations, wrapper exits, timeout budget, commit-order proof | **RESOLVED** | The revisions distinguish already-green guards, correct exit wording, separate exception tests, and require actual failing output. |
+
+The scanner-name issue is resolved: `.lftp` stripping and status-derived sizes are now represented in the planned scanner-backed tests.
+
+## New Concerns
+
+- **HIGH — 131-13: The two-result freshness proof is invalid for independently running scanners.**  
+  [131-13-PLAN.md:252](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-13-PLAN.md:252) assumes the second scan began after the first result was delivered. The producer does not wait for delivery: it enqueues a result and starts its next scan independently ([scanner_process.py:103](/Users/julianamacbook/seedsyncarr/src/python/controller/scan/scanner_process.py:103)). Meanwhile, the controller collects scans before polling lftp ([model_pipeline.py:118](/Users/julianamacbook/seedsyncarr/src/python/controller/model_pipeline.py:118)).
+
+  A concrete remaining sequence:
+  1. The controller collects scans, then blocks polling lftp.
+  2. Local scan A finishes and queues its stale listing; scan B starts and reads `Pack` before its final child arrives.
+  3. lftp finishes; the controller records the release mark.
+  4. The next cycle collects A while B is still scanning other directories.
+  5. A later cycle collects B. Both count as “fresh,” although both captured `Pack` before completion.
+
+  With the remote counter satisfied, the record can still seal with only `e1`, permanently excluding transferred `e2`. **Use evidence of scan start after the release boundary**, rather than receipt count alone. `ScannerResult.timestamp` already records scan start ([scanner_process.py:86](/Users/julianamacbook/seedsyncarr/src/python/controller/scan/scanner_process.py:86)); use a consistent clock or explicit generation protocol. Add the queued-result/in-progress-result sequence as a regression.
+
+- **MEDIUM — 131-13: “QUEUE succeeded” is not equivalent to “transfer submitted”; the new resume test can exercise a no-op.**  
+  [131-13-PLAN.md:260](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-13-PLAN.md:260) resets freshness after every successful QUEUE. However, AUTO commands return success without submitting when stopped/downloaded guards, reservations, or the completion gate prevent submission ([command_processor.py:155](/Users/julianamacbook/seedsyncarr/src/python/controller/command_processor.py:155), [command_processor.py:174](/Users/julianamacbook/seedsyncarr/src/python/controller/command_processor.py:174), [command_processor.py:194](/Users/julianamacbook/seedsyncarr/src/python/controller/command_processor.py:194)).
+
+  The prescribed AUTO resume test starts from a DOWNLOADED model and sends `_queue("Pack", AUTO)` ([131-13-PLAN.md:248](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-13-PLAN.md:248)). That model normally populates downloaded tracking, so the command can be skipped while the test still passes. Repeated successful no-ops also unnecessarily restart the completion wait.
+
+  Notify on **actual submission**, and assert that the resume regression calls `lftp_manager.queue`, preserves the ownership ID, and eventually prunes. Add a successful-no-op case that preserves freshness progress.
+
+- **MEDIUM — 131-15: The new “all components” logging test cannot establish its claimed result.**  
+  [131-15-PLAN.md:151](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-15-PLAN.md:151) simulates 503 by returning `False` from a mocked manager and expects no further INFO/WARNING growth. The real manager emits a WARNING before returning `False` ([file_operation_manager.py:313](/Users/julianamacbook/seedsyncarr/src/python/controller/file_operation_manager.py:313)).
+
+  Backoff makes this rate-limited, but it remains indefinite and scales with the number of waiting releases. The plan explicitly accepts that remainder; the test and threat-register claim should reflect it. Exercise a real full request table and either deduplicate its warning or assert the intended bounded frequency separately from controller/AutoQueue silence. The `quiet` flag itself preserves callbacks and does not weaken extraction/pruning exclusion.
+
+- **LOW — 131-13: The status-recovery test expects completion on a path production skips.**  
+  [131-13-PLAN.md:146](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-13-PLAN.md:146) expects completion when status becomes available with no new scan. With an unchanged model, production returns before ownership processing ([model_pipeline.py:474](/Users/julianamacbook/seedsyncarr/src/python/controller/model_pipeline.py:474)). The helper defaults to `changed=True`, potentially hiding this discrepancy.
+
+  Set `changed=False` explicitly. Either expect completion on the next scan-bearing cycle or deliberately support status-only completion. This is additional delay, not indefinite starvation while successful scans continue.
+
+## Risk Assessment
+
+**MEDIUM overall — revise before execution.**
+
+I found no concrete new authorization path for deleting unowned content. The principal unresolved risk is PRUNE-07: the revised freshness mechanism can still permanently seal an incomplete file list. WR-02’s revised test is materially stronger, and WR-03 retains the existing exclusion mechanisms, but its logging evidence remains incomplete. Segmented lftp stop/resume cleanup is still a pending release check.
+
+
+Plan-checker round 2: 0 blockers, 3 warnings (131-13 negative completion assertions can pass vacuously under fresh-scan gate; 131-12/16 leftover-removal guidance can hand a hand-placed copy to pruning; 131-13 later sealing widens SA-02 window, undisclosed), 3 info.
+
+Orchestrator ruling on checker W2: adopt the stronger rule (void a single-file claim when an lftp leftover and the final name coexist with no job, confirmed on fresh scans), consistent with the owner SA-01 ruling that a hand-placed single file is never pruned; cost is that a stale sidecar after a genuine success leaves that file unpruned (fail-safe, same class as accepted SA-02).
