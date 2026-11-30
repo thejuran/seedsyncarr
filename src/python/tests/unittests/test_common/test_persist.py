@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from common import overrides, Persist, AppError, Localization, ServiceExit
+from common import overrides, Persist, PersistError, AppError, Localization, ServiceExit
 
 
 # Captured before any test patches os.fsync, so the side-effect helpers below
@@ -240,6 +240,44 @@ class TestPersistAtomicWrite(unittest.TestCase):
         self.assertEqual(0o600, os.stat(self.path).st_mode & 0o777)
         for line in cm.output:
             self.assertNotIn(self.NEW_CONTENT, line, "file content must never appear in logs")
+
+    def test_strict_dir_fsync_failure_raises(self):
+        self._seed(self.path, self.ORIGINAL)
+        persist = self._new_persist()
+        with patch("os.fsync", side_effect=_fail_on_directory):
+            with self.assertLogs("seedsyncarr.Persist", level="WARNING") as cm:
+                with self.assertRaises(PersistError):
+                    persist.to_file(self.path, strict_dir_fsync=True)
+        self.assertEqual(1, len(cm.records))
+        with open(self.path, "rb") as f:
+            self.assertEqual(self.NEW_CONTENT.encode("utf-8"), f.read())
+        self.assertEqual(["persist"], sorted(os.listdir(self.temp_dir)))
+
+    def test_strict_dir_fsync_success_returns_normally(self):
+        self._seed(self.path, self.ORIGINAL)
+        persist = self._new_persist()
+        persist.to_file(self.path, strict_dir_fsync=True)
+        with open(self.path, "r") as f:
+            self.assertEqual(self.NEW_CONTENT, f.read())
+        self.assertEqual(["persist"], sorted(os.listdir(self.temp_dir)))
+
+    def test_strict_dir_fsync_default_is_still_best_effort(self):
+        self._seed(self.path, self.ORIGINAL)
+        persist = self._new_persist()
+        with patch("os.fsync", side_effect=_fail_on_directory):
+            with self.assertLogs("seedsyncarr.Persist", level="WARNING"):
+                persist.to_file(self.path, strict_dir_fsync=False)
+        with open(self.path, "rb") as f:
+            self.assertEqual(self.NEW_CONTENT.encode("utf-8"), f.read())
+
+    def test_strict_dir_fsync_file_failure_unchanged(self):
+        self._seed(self.path, self.ORIGINAL)
+        persist = self._new_persist()
+        with patch("os.fsync", side_effect=_fail_on_regular_file):
+            with self.assertRaises(OSError) as ctx:
+                persist.to_file(self.path, strict_dir_fsync=True)
+        self.assertNotIsInstance(ctx.exception, PersistError)
+        self._assert_original_and_clean(self.path)
 
     def test_temp_file_created_in_same_directory_as_target(self):
         self._seed(self.path, self.ORIGINAL)
