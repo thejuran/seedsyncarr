@@ -1,6 +1,6 @@
 import os
 import threading
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from common import Context, MultiprocessingLogger, AppOneShotProcess, sanitize_log_value
 from model import ModelFile
@@ -119,6 +119,15 @@ class FileOperationManager:
         self.__extract_open: Dict[int, Tuple[str, bool]] = {}
         # requests accepted but held back until no other root is reserved
         self.__extract_parked: List[Tuple[int, ModelFile, Optional[str]]] = []
+        # Items whose "extractions are already pending" refusal was already
+        # written at WARNING; guarded by __extract_lock. An automatic
+        # extraction that stays refused is retried, and without this every
+        # retry would write the same warning.
+        self.__extract_refusal_logged: Set[str] = set()
+        # True while refusals of items beyond the remembered set are being
+        # logged at DEBUG; one aggregate WARNING was written when it became
+        # True. Guarded by __extract_lock.
+        self.__extract_refusal_overflow = False
         self.__extract_scope, scope_unknown = FileOperationManager._extraction_scope(context.config)
         if scope_unknown:
             self.logger.warning(
@@ -254,6 +263,8 @@ class FileOperationManager:
         with self.__extract_lock:
             self.__extract_open.clear()
             self.__extract_parked.clear()
+            self.__extract_refusal_logged.clear()
+            self.__extract_refusal_overflow = False
         self.__started = False
         self.logger.debug("File operation manager stopped")
 
@@ -297,9 +308,30 @@ class FileOperationManager:
             request is then removed from the table.
         """
         # Step 1: register the request
+        refusal = None
         with self.__extract_lock:
             full = len(self.__extract_open) >= _MAX_OPEN_EXTRACTIONS
-            if not full:
+            if full:
+                # Memory stays bounded by not remembering more than the cap;
+                # the price is that items beyond the cap get one shared
+                # warning instead of one each, and AutoQueue still writes its
+                # own "was refused ... will be retried" line for every item.
+                # The set is never emptied here: that would let every waiting
+                # item warn again on each retry.
+                if file.name in self.__extract_refusal_logged:
+                    refusal = "repeat"
+                elif len(self.__extract_refusal_logged) < _MAX_OPEN_EXTRACTIONS:
+                    self.__extract_refusal_logged.add(file.name)
+                    refusal = "first"
+                elif not self.__extract_refusal_overflow:
+                    self.__extract_refusal_overflow = True
+                    refusal = "aggregate"
+                else:
+                    refusal = "repeat"
+            else:
+                self.__extract_refusal_logged.discard(file.name)
+                if len(self.__extract_refusal_logged) < _MAX_OPEN_EXTRACTIONS:
+                    self.__extract_refusal_overflow = False
                 self.__extract_seq += 1
                 seq = self.__extract_seq
                 if self.__extract_scope == _SCOPE_SAME:
@@ -310,11 +342,19 @@ class FileOperationManager:
                     outside = True
                 self.__extract_open[seq] = (file.name, outside)
         if full:
-            self.logger.warning(
-                "Extraction of '{}' refused: {} extractions are already pending".format(
-                    sanitize_log_value(file.name), _MAX_OPEN_EXTRACTIONS
-                )
+            line = "Extraction of '{}' refused: {} extractions are already pending".format(
+                sanitize_log_value(file.name), _MAX_OPEN_EXTRACTIONS
             )
+            if refusal == "first":
+                self.logger.warning(line)
+            else:
+                self.logger.debug(line)
+            if refusal == "aggregate":
+                self.logger.warning(
+                    "Extractions refused for further items: {} extractions are already pending. "
+                    "Refusals of items not named in an earlier warning are logged at debug level "
+                    "until some of the named ones have been accepted.".format(_MAX_OPEN_EXTRACTIONS)
+                )
             return False
 
         # Step 2: hold back an extraction that can reach other release
