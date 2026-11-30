@@ -31,14 +31,16 @@ import shutil
 import tempfile
 import time
 import uuid
-from unittest.mock import MagicMock
+from datetime import datetime
+from unittest.mock import MagicMock, patch
 
 from controller import Controller
 from controller.completion_gate import Verdict
 from controller.controller_persist import ControllerPersist
+from controller.scan import ScannerResult
 from controller.webhook_manager import WebhookManager
 from lftp import LftpError
-from model import ModelFile
+from model import Model, ModelFile
 from tests.unittests.test_controller.base import BaseControllerTestCase
 
 
@@ -572,3 +574,404 @@ class TestPruningUpgradeNotice(BaseOwnershipScenarioTestCase):
         failures = [m for m in self._messages("warning") if m.startswith("Saving the pruning-upgrade marker failed")]
         self.assertEqual(1, len(failures))
         self.assertNotIn("disk full", failures[0])
+
+
+DL = ModelFile.State.DOWNLOADED
+PACK_FILES = [("e1.mkv", 10, 10), ("sub/e2.mkv", 10, 10)]
+PACK_REMOTE_ONLY = [("e1.mkv", 10, None), ("sub/e2.mkv", 10, None)]
+
+
+class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
+    """The model pipeline completes, revokes, retires and voids records (PRUNE-01, D-03..D-22).
+
+    Each _cycle() is one build-and-apply pass with the given model content,
+    scan results and lftp statuses, driven through the controller's
+    forwarding wrapper with the model builder mocked.
+    """
+
+    # --- helpers -------------------------------------------------------------
+
+    @staticmethod
+    def _scan(ok=True, entries=1):
+        return ScannerResult(timestamp=datetime.now(), files=[MagicMock() for _ in range(entries)],
+                             failed=not ok)
+
+    @staticmethod
+    def _model_dir(name, children, state=DL):
+        root = ModelFile(name, True)
+        root.state = state
+        dirs = {}
+        remote_total = local_total = None
+        for rel, remote_size, local_size in children:
+            parts = rel.split("/")
+            parent = root
+            for depth in range(1, len(parts)):
+                key = "/".join(parts[:depth])
+                if key not in dirs:
+                    sub = ModelFile(parts[depth - 1], True)
+                    sub.state = state
+                    parent.add_child(sub)
+                    dirs[key] = sub
+                parent = dirs[key]
+            leaf = ModelFile(parts[-1], False)
+            leaf.state = state
+            if remote_size is not None:
+                leaf.remote_size = remote_size
+                remote_total = (remote_total or 0) + remote_size
+            if local_size is not None:
+                leaf.local_size = local_size
+                local_total = (local_total or 0) + local_size
+            parent.add_child(leaf)
+        if remote_total is not None:
+            root.remote_size = remote_total
+        if local_total is not None:
+            root.local_size = local_total
+        return root
+
+    @staticmethod
+    def _model_file(name, state=DL, remote_size=10, local_size=10):
+        f = ModelFile(name, False)
+        f.state = state
+        if remote_size is not None:
+            f.remote_size = remote_size
+        if local_size is not None:
+            f.local_size = local_size
+        return f
+
+    def _cycle(self, files, remote_scan=None, local_scan=None, lftp_statuses=None, changed=True):
+        if changed:
+            model = Model()
+            for f in files:
+                model.add_file(f)
+            self.mock_model_builder.has_changes.return_value = True
+            self.mock_model_builder.build_model.reset_mock()
+            self.mock_model_builder.build_model.return_value = model
+        else:
+            self.mock_model_builder.has_changes.return_value = False
+            self.mock_model_builder.build_model.reset_mock()
+        self.controller._build_and_apply_model(
+            remote_scan, latest_local_scan=local_scan, lftp_statuses=lftp_statuses)
+
+    @staticmethod
+    def _job(name):
+        job = MagicMock()
+        job.name = name
+        return job
+
+    def _owned_incomplete(self, name, is_dir, rel_files):
+        self._remote_root(name, is_dir=is_dir)
+        self._queue(name, Controller.Command.Origin.AUTO)
+        self.assertIsNotNone(self._record(name))
+        self.assertFalse(self._record(name)["complete"])
+        for rel in rel_files:
+            self._write(rel if not is_dir else name + "/" + rel)
+
+    def _identity(self, rel):
+        st = os.lstat(os.path.join(self.tmp, *rel.split("/")))
+        return st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev
+
+    @staticmethod
+    def _stored(identity):
+        return identity["size"], identity["mtime_ns"], identity["ino"], identity["dev"]
+
+    def _complete_pack(self):
+        self._owned_incomplete("Pack", True, ["e1.mkv", "sub/e2.mkv"])
+        self._cycle([self._model_dir("Pack", PACK_FILES)])
+        self.assertTrue(self._record("Pack")["complete"])
+
+    def _partial_pack(self):
+        """Incomplete owned Pack with a partial on disk (the abandoned-claim rule cannot apply)."""
+        self._owned_incomplete("Pack", True, ["e1.mkv"])
+
+    def _absent_since(self, name):
+        return self._record(name)["absent_since"]
+
+    def _backdate(self, name, hours=25):
+        self.assertTrue(self.persist.ownership_set_absent_since(name, time.time() - hours * 3600))
+
+    # --- completion ----------------------------------------------------------
+
+    def test_owned_dir_downloaded_marked_complete_with_identities(self):
+        self._owned_incomplete("Pack", True, ["e1.mkv", "sub/e2.mkv"])
+        self.controller.logger.reset_mock()
+        before = self.persist_callback.call_count
+        self._cycle([self._model_dir("Pack", PACK_FILES)])
+        record = self._record("Pack")
+        self.assertTrue(record["complete"])
+        self.assertEqual({"e1.mkv", "sub/e2.mkv"}, set(record["files"]))
+        for rel in ("e1.mkv", "sub/e2.mkv"):
+            self.assertEqual(self._identity("Pack/" + rel), self._stored(record["files"][rel]))
+        self.assertEqual(1, len([m for m in self._messages("info") if "verified complete" in m]))
+        self.assertEqual(before + 1, self.persist_callback.call_count)
+
+    def test_owned_dir_extracted_marked_complete(self):
+        self._owned_incomplete("Pack", True, ["e1.mkv", "sub/e2.mkv"])
+        self._cycle([self._model_dir("Pack", PACK_FILES, state=ModelFile.State.EXTRACTED)])
+        self.assertTrue(self._record("Pack")["complete"])
+
+    def test_owned_extra_file_local_only_not_recorded(self):
+        self._owned_incomplete("Pack", True, ["e1.mkv", "sub/e2.mkv", "e1.en.srt"])
+        self._cycle([self._model_dir("Pack", PACK_FILES + [("e1.en.srt", None, 5)])])
+        record = self._record("Pack")
+        self.assertTrue(record["complete"])
+        self.assertNotIn("e1.en.srt", record["files"])
+        self.assertEqual({"e1.mkv", "sub/e2.mkv"}, set(record["files"]))
+
+    def test_owned_file_root_marked_complete(self):
+        self._owned_incomplete("a.mkv", False, ["a.mkv"])
+        self._cycle([self._model_file("a.mkv")])
+        record = self._record("a.mkv")
+        self.assertTrue(record["complete"])
+        self.assertEqual({"a.mkv"}, set(record["files"]))
+        self.assertEqual(self._identity("a.mkv"), self._stored(record["files"]["a.mkv"]))
+
+    def test_owned_still_downloading_stays_incomplete(self):
+        self._owned_incomplete("Pack", True, ["e1.mkv", "sub/e2.mkv"])
+        self._cycle([self._model_dir("Pack", PACK_FILES, state=ModelFile.State.DOWNLOADING)])
+        self.assertFalse(self._record("Pack")["complete"])
+
+    def test_owned_identity_not_refreshed_on_later_cycle(self):
+        self._complete_pack()
+        stored = self._stored(self._record("Pack")["files"]["e1.mkv"])
+        self._write("Pack/e1.mkv", data=b"y" * 25)
+        self.assertNotEqual(stored, self._identity("Pack/e1.mkv"))
+        self._cycle([self._model_dir("Pack", [("e1.mkv", 25, 25), ("sub/e2.mkv", 10, 10)])])
+        self.assertEqual(stored, self._stored(self._record("Pack")["files"]["e1.mkv"]))
+
+    def test_grown_release_after_complete_not_extended(self):
+        self._complete_pack()
+        files_before = dict(self._record("Pack")["files"])
+        self._write("Pack/e3.mkv")
+        self._cycle([self._model_dir("Pack", PACK_FILES + [("e3.mkv", 10, 10)])])
+        record = self._record("Pack")
+        self.assertEqual(set(files_before), set(record["files"]))
+        self.assertNotIn("e3.mkv", record["files"])
+
+    def test_never_creates_record_for_hand_placed_downloaded(self):
+        self._write("Hand/e1.mkv")
+        self._cycle([self._model_dir("Hand", [("e1.mkv", 10, 10)])])
+        self.assertIn("Hand", self.persist.downloaded_file_names)
+        self.assertIsNone(self._record("Hand"))
+        self.assertFalse(self._own().has_record("Hand"))
+
+    def test_owned_node_limit_left_unverified_one_warning(self):
+        self._owned_incomplete("Pack", True, ["e1.mkv", "e2.mkv", "e3.mkv"])
+        files = [("e1.mkv", 10, 10), ("e2.mkv", 10, 10), ("e3.mkv", 10, 10)]
+        self.controller.logger.reset_mock()
+        with patch("controller.model_pipeline._AUTO_DELETE_BFS_NODE_LIMIT", 2, create=True):
+            self._cycle([self._model_dir("Pack", files)])
+            self._cycle([self._model_dir("Pack", files, state=ModelFile.State.EXTRACTED)])
+        self.assertFalse(self._record("Pack")["complete"])
+        warnings = [m for m in self._child_messages("warning") + self._messages("warning") if "Pack" in m]
+        self.assertEqual(1, len(warnings))
+
+    # --- local copy gone (D-18) and empty / failed / missing local scans ------
+
+    def test_local_gone_revokes_complete_record(self):
+        self._complete_pack()
+        self.controller.logger.reset_mock()
+        self._cycle([self._model_dir("Pack", PACK_REMOTE_ONLY)], local_scan=self._scan(ok=True, entries=1))
+        self.assertIsNone(self._record("Pack"))
+        self.assertEqual(1, len([m for m in self._messages("info") if "local copy no longer present" in m]))
+
+    def test_local_gone_same_name_later_does_not_inherit(self):
+        self._complete_pack()
+        self._cycle([self._model_dir("Pack", PACK_REMOTE_ONLY)], local_scan=self._scan(ok=True, entries=1))
+        self.assertIsNone(self._record("Pack"))
+        shutil.rmtree(os.path.join(self.tmp, "Pack"))
+        self._write("Pack/e1.mkv")
+        self._write("Pack/sub/e2.mkv")
+        self._cycle([self._model_dir("Pack", PACK_FILES)], local_scan=self._scan(ok=True, entries=1))
+        self.assertIsNone(self._record("Pack"))
+
+    def test_local_gone_through_process_call(self):
+        self._complete_pack()
+        model = Model()
+        model.add_file(self._model_dir("Pack", PACK_REMOTE_ONLY))
+        self.mock_model_builder.has_changes.return_value = True
+        self.mock_model_builder.build_model.return_value = model
+        self.mock_scan_manager.pop_latest_results.return_value = (self._scan(), self._scan(), None)
+        self.controller.process()
+        self.assertIsNone(self._record("Pack"))
+
+    def test_failed_scan_empty_local_listing_keeps_complete_record(self):
+        self._complete_pack()
+        self._cycle([self._model_dir("Pack", PACK_REMOTE_ONLY)], local_scan=self._scan(ok=True, entries=0))
+        self.assertTrue(self._record("Pack")["complete"])
+
+    def test_failed_scan_local_scan_failed_keeps_complete_record(self):
+        self._complete_pack()
+        self._cycle([self._model_dir("Pack", PACK_REMOTE_ONLY)], local_scan=self._scan(ok=False))
+        self.assertTrue(self._record("Pack")["complete"])
+
+    def test_failed_scan_no_local_scan_seen_keeps_complete_record(self):
+        self._complete_pack()
+        self._cycle([self._model_dir("Pack", PACK_REMOTE_ONLY)], local_scan=None)
+        self.assertTrue(self._record("Pack")["complete"])
+
+    # --- absence on both sides (D-14) ----------------------------------------
+
+    def test_failed_scan_remote_failed_absent_not_counted(self):
+        self._partial_pack()
+        self._cycle([], remote_scan=self._scan(ok=False), local_scan=self._scan())
+        self.assertIsNotNone(self._record("Pack"))
+        self.assertIsNone(self._absent_since("Pack"))
+
+    def test_retire_absence_count_starts_on_ok_scans(self):
+        self._partial_pack()
+        self._cycle([], remote_scan=self._scan(), local_scan=self._scan())
+        self.assertIsNotNone(self._record("Pack"))
+        self.assertIsNotNone(self._absent_since("Pack"))
+
+    def test_retire_after_threshold_of_ok_absence(self):
+        self._partial_pack()
+        self._cycle([], remote_scan=self._scan(), local_scan=self._scan())
+        self.assertIsNotNone(self._absent_since("Pack"))
+        self._backdate("Pack")
+        self.controller.logger.reset_mock()
+        self._cycle([], remote_scan=self._scan(), local_scan=self._scan())
+        self.assertIsNone(self._record("Pack"))
+        self.assertEqual(1, len([m for m in self._messages("info") if "gone from seedbox and local folder" in m]))
+
+    def _restarted_with_old_absence(self):
+        self._partial_pack()
+        self._rebuild_controller(ControllerPersist.from_str(self.persist.to_str()))
+        self.assertIsNotNone(self._record("Pack"))
+        self._backdate("Pack")
+
+    def test_failed_scan_25_hours_no_local_scan_in_run_keeps_record(self):
+        self._restarted_with_old_absence()
+        self._cycle([], remote_scan=self._scan(), local_scan=None)
+        self.assertIsNotNone(self._record("Pack"))
+
+    def test_failed_scan_25_hours_from_before_restart_not_honoured(self):
+        self._restarted_with_old_absence()
+        self._cycle([], remote_scan=self._scan(), local_scan=self._scan())
+        self.assertIsNotNone(self._record("Pack"))
+        self.assertIsNotNone(self._absent_since("Pack"))
+        self.assertLess(abs(time.time() - self._absent_since("Pack")), 5)
+
+    def test_failed_scan_interval_never_counts(self):
+        self._partial_pack()
+        self._cycle([], remote_scan=self._scan(), local_scan=self._scan())
+        self._backdate("Pack")
+        self._cycle([], remote_scan=self._scan(ok=False), local_scan=self._scan())
+        self.assertIsNotNone(self._record("Pack"))
+        self.assertIsNone(self._absent_since("Pack"))
+        self._cycle([], remote_scan=self._scan(), local_scan=self._scan())
+        self.assertIsNotNone(self._record("Pack"))
+        self.assertIsNotNone(self._absent_since("Pack"))
+        self.assertLess(abs(time.time() - self._absent_since("Pack")), 5)
+
+    def test_failed_scan_local_failed_after_backdating_keeps_record(self):
+        self._partial_pack()
+        self._cycle([], remote_scan=self._scan(), local_scan=self._scan())
+        self._backdate("Pack")
+        self._cycle([], remote_scan=self._scan(), local_scan=self._scan(ok=False))
+        self.assertIsNotNone(self._record("Pack"))
+        self.assertIsNone(self._absent_since("Pack"))
+
+    def test_retire_not_on_one_cycle_out_of_model(self):
+        self._partial_pack()
+        self._cycle([], remote_scan=self._scan(), local_scan=self._scan())
+        self.assertIsNotNone(self._absent_since("Pack"))
+        partial = self._model_dir("Pack", [("e1.mkv", 10, 10), ("sub/e2.mkv", 10, None)],
+                                  state=ModelFile.State.DOWNLOADING)
+        self._cycle([partial], remote_scan=self._scan(), local_scan=self._scan())
+        self.assertIsNotNone(self._record("Pack"))
+        self.assertIsNone(self._absent_since("Pack"))
+
+    # --- unchanged model -----------------------------------------------------
+
+    def test_unchanged_model_local_gone_revoked_on_later_scan(self):
+        self._complete_pack()
+        self._cycle([self._model_dir("Pack", PACK_REMOTE_ONLY)], local_scan=None)
+        self.assertTrue(self._record("Pack")["complete"])
+        self._cycle([], local_scan=self._scan(), changed=False)
+        self.mock_model_builder.build_model.assert_not_called()
+        self.assertIsNone(self._record("Pack"))
+
+    def test_unchanged_model_completion_retried(self):
+        self._owned_incomplete("Pack", True, ["e1.mkv"])
+        self._cycle([self._model_dir("Pack", PACK_FILES)])
+        self.assertFalse(self._record("Pack")["complete"])
+        self._write("Pack/sub/e2.mkv")
+        self._cycle([], local_scan=self._scan(), changed=False)
+        self.mock_model_builder.build_model.assert_not_called()
+        self.assertTrue(self._record("Pack")["complete"])
+
+    def test_unchanged_model_no_scan_result_costs_nothing(self):
+        self._complete_pack()
+        own = self._own()
+        with patch.object(own, "owned_roots", wraps=own.owned_roots) as owned_roots:
+            self._cycle([], changed=False)
+        self.mock_model_builder.build_model.assert_not_called()
+        owned_roots.assert_not_called()
+
+    # --- abandoned claim (D-20) ----------------------------------------------
+
+    def _abandoned(self):
+        self._remote_root("a.mkv")
+        self._queue("a.mkv", Controller.Command.Origin.AUTO)
+        self.assertIsNotNone(self._record("a.mkv"))
+        self.assertEqual([], [n for n in os.listdir(self.tmp) if n.startswith("a.mkv")])
+        return [self._model_file("a.mkv", state=ModelFile.State.DEFAULT, local_size=None)]
+
+    def _assert_abandoned_voided(self, local_scan):
+        files = self._abandoned()
+        self.controller.logger.reset_mock()
+        before = self.persist_callback.call_count
+        self._cycle(files, local_scan=local_scan, lftp_statuses=[])
+        self.assertIsNotNone(self._record("a.mkv"))
+        self._cycle(files, local_scan=local_scan, lftp_statuses=[])
+        self.assertIsNone(self._record("a.mkv"))
+        self.assertEqual(1, len([m for m in self._messages("info") if "abandoned" in m]))
+        self.assertEqual(before + 1, self.persist_callback.call_count)
+
+    def test_abandoned_claim_voided_after_two_checks(self):
+        self._assert_abandoned_voided(self._scan())
+
+    def test_abandoned_claim_voided_on_empty_local_listing(self):
+        self._assert_abandoned_voided(self._scan(ok=True, entries=0))
+
+    def test_abandoned_claim_hand_placed_after_void_never_completed(self):
+        self._assert_abandoned_voided(self._scan())
+        self._write("a.mkv")
+        self._cycle([self._model_file("a.mkv")], local_scan=self._scan(), lftp_statuses=[])
+        self.assertIsNone(self._record("a.mkv"))
+        self.assertFalse(self._own().has_record("a.mkv"))
+
+    def test_abandoned_claim_voided_at_restart_hand_placed_model_pass(self):
+        self._abandoned()
+        self._rebuild_controller(ControllerPersist.from_str(self.persist.to_str()))
+        self.assertIsNone(self._record("a.mkv"))
+        self._write("a.mkv")
+        self._cycle([self._model_file("a.mkv")], local_scan=self._scan(), lftp_statuses=[])
+        self.assertIsNone(self._record("a.mkv"))
+
+    def _assert_kept_three_cycles(self, files, **kwargs):
+        for _ in range(3):
+            self._cycle(files, **kwargs)
+        self.assertIsNotNone(self._record("a.mkv"))
+
+    def test_abandoned_claim_kept_when_status_unavailable(self):
+        files = self._abandoned()
+        self._assert_kept_three_cycles(files, local_scan=self._scan(), lftp_statuses=None)
+
+    def test_abandoned_claim_kept_while_job_listed(self):
+        files = self._abandoned()
+        self._assert_kept_three_cycles(files, local_scan=self._scan(), lftp_statuses=[self._job("a.mkv")])
+
+    def test_abandoned_claim_kept_while_submitted_unobserved(self):
+        files = self._abandoned()
+        self.mock_lftp_manager.submitted_unobserved_file_names.return_value = ["a.mkv"]
+        self._assert_kept_three_cycles(files, local_scan=self._scan(), lftp_statuses=[])
+
+    def test_abandoned_claim_kept_with_lftp_temp_file(self):
+        files = self._abandoned()
+        self._write("a.mkv.lftp")
+        self._assert_kept_three_cycles(files, local_scan=self._scan(), lftp_statuses=[])
+
+    def test_abandoned_claim_kept_when_local_scan_failed(self):
+        files = self._abandoned()
+        self._assert_kept_three_cycles(files, local_scan=self._scan(ok=False), lftp_statuses=[])
