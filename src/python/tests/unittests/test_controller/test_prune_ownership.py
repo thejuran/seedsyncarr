@@ -578,6 +578,8 @@ class TestPruningUpgradeNotice(BaseOwnershipScenarioTestCase):
 
 
 DL = ModelFile.State.DOWNLOADED
+# Default of _cycle's lftp_statuses: status available, no job listed.
+_NO_JOBS = object()
 PACK_FILES = [("e1.mkv", 10, 10), ("sub/e2.mkv", 10, 10)]
 PACK_REMOTE_ONLY = [("e1.mkv", 10, None), ("sub/e2.mkv", 10, None)]
 
@@ -639,7 +641,14 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
             f.local_size = local_size
         return f
 
-    def _cycle(self, files, remote_scan=None, local_scan=None, lftp_statuses=None, changed=True):
+    def _cycle(self, files, remote_scan=None, local_scan=None, lftp_statuses=_NO_JOBS, changed=True):
+        """One build-and-apply pass.
+
+        lftp_statuses omitted means lftp status was available and listed no
+        job; None means lftp status was unavailable in that cycle.
+        """
+        if lftp_statuses is _NO_JOBS:
+            lftp_statuses = []
         if changed:
             model = Model()
             for f in files:
@@ -1176,6 +1185,8 @@ class TestOwnershipExtractionOutputs(BaseOwnershipScenarioTestCase):
         rid = self._owned_pack(complete=False)
         self.assertFalse(self._record("Pack")["complete"])
         expected = {"v.mkv": self._numbers(self._ident("Pack/v.mkv"))}
+        # lftp status available with no job listed.
+        self.mock_lftp_manager.status.return_value = []
         model = Model()
         model.add_file(self._model_dir("Pack", EXTRACT_PACK_FILES))
         self.mock_scan_manager.pop_latest_results.return_value = (self._scan(), self._scan(), None)
