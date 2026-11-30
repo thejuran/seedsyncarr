@@ -9,6 +9,7 @@ from controller.command_processor import CommandProcessor
 from controller.completion_gate import Verdict
 from controller.controller import Controller
 from controller.root_reservation import RootReservations
+from controller.transfer_ownership import ClaimResult
 from controller.delete.delete_process import DeleteRemoteProcess
 from controller.extract import ExtractStatus
 
@@ -597,6 +598,7 @@ class TestFileOperationManager(unittest.TestCase):
             logger=logging.getLogger("test_launch_window"),
             root_reservations=reservations,
             completion_gate=MagicMock(**{"verdict.return_value": Verdict.proven()}),
+            ownership=MagicMock(**{"claim.return_value": ClaimResult.UNOWNED}),
         )
         mock_file = self._named_file()
         mock_file.remote_size = 1234
