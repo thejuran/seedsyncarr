@@ -7,6 +7,9 @@ from controller import LftpManager
 from lftp import LftpError, LftpJobStatus, LftpJobStatusParserError
 
 
+_STAGING = "/local/path/.seedsyncarr-transferring/0123456789abcdef0123456789abcdef"
+
+
 class TestLftpManager(unittest.TestCase):
     """Unit tests for LftpManager."""
 
@@ -96,15 +99,27 @@ class TestLftpManager(unittest.TestCase):
         self.assertNotEqual(mock_lftp.rate_limit, 0)
 
     @patch('controller.lftp_manager.Lftp')
-    def test_queue_delegates_to_lftp(self, mock_lftp_class):
-        """Test that queue() delegates to Lftp.queue()."""
+    def test_queue_passes_local_dir(self, mock_lftp_class):
+        """queue() hands the per-job target folder through to Lftp.queue()."""
         mock_lftp = MagicMock()
         mock_lftp_class.return_value = mock_lftp
 
         manager = LftpManager(self.mock_context)
-        manager.queue("test_file", is_dir=True)
+        manager.queue("a", True, "/x/y")
 
-        mock_lftp.queue.assert_called_once_with("test_file", True)
+        mock_lftp.queue.assert_called_once_with("a", True, "/x/y")
+
+    @patch('controller.lftp_manager.Lftp')
+    def test_queue_without_local_dir_uses_configured_local_path(self, mock_lftp_class):
+        """Without a target folder, queue() falls back to the configured
+        downloads folder (temporary, until every caller passes a target)."""
+        mock_lftp = MagicMock()
+        mock_lftp_class.return_value = mock_lftp
+
+        manager = LftpManager(self.mock_context)
+        manager.queue("a", True)
+
+        mock_lftp.queue.assert_called_once_with("a", True, "/local/path")
 
     @patch('controller.lftp_manager.Lftp')
     def test_queue_propagates_lftp_error(self, mock_lftp_class):
@@ -116,7 +131,7 @@ class TestLftpManager(unittest.TestCase):
         manager = LftpManager(self.mock_context)
 
         with self.assertRaises(LftpError):
-            manager.queue("test_file", is_dir=False)
+            manager.queue("test_file", is_dir=False, local_dir=_STAGING)
 
     @patch('controller.lftp_manager.Lftp')
     def test_queue_syncs_rate_limit_from_config(self, mock_lftp_class):
@@ -129,7 +144,7 @@ class TestLftpManager(unittest.TestCase):
         # Simulate runtime config change via REST API
         self.mock_context.config.lftp.rate_limit = 100
 
-        manager.queue("test_file", is_dir=False)
+        manager.queue("test_file", is_dir=False, local_dir=_STAGING)
 
         # rate_limit should have been applied to the lftp instance
         self.assertEqual(mock_lftp.rate_limit, 100)
@@ -237,10 +252,10 @@ class TestLftpManager(unittest.TestCase):
         mock_lftp_class.return_value = mock_lftp
 
         manager = LftpManager(self.mock_context)
-        manager.queue("a.rar", False)
+        manager.queue("a.rar", False, _STAGING)
         self.assertEqual(["a.rar"], manager.submitted_unobserved_file_names())
 
-        manager.queue("b.rar", False)
+        manager.queue("b.rar", False, _STAGING)
         self.assertEqual(["a.rar", "b.rar"], sorted(manager.submitted_unobserved_file_names()))
 
     @patch('controller.lftp_manager.Lftp')
@@ -253,7 +268,7 @@ class TestLftpManager(unittest.TestCase):
 
         manager = LftpManager(self.mock_context)
         with self.assertRaises(LftpError):
-            manager.queue("a.rar", False)
+            manager.queue("a.rar", False, _STAGING)
         self.assertEqual([], manager.submitted_unobserved_file_names())
 
     @patch('controller.lftp_manager.Lftp')
@@ -265,7 +280,7 @@ class TestLftpManager(unittest.TestCase):
         mock_lftp_class.return_value = mock_lftp
 
         manager = LftpManager(self.mock_context)
-        manager.queue("a.rar", False)
+        manager.queue("a.rar", False, _STAGING)
         manager.status()
         self.assertEqual([], manager.submitted_unobserved_file_names())
 
@@ -278,7 +293,7 @@ class TestLftpManager(unittest.TestCase):
         mock_lftp_class.return_value = mock_lftp
 
         manager = LftpManager(self.mock_context)
-        manager.queue("a.rar", False)
+        manager.queue("a.rar", False, _STAGING)
         self.assertEqual([], manager.status())
         self.assertEqual([], manager.submitted_unobserved_file_names())
 
@@ -290,7 +305,7 @@ class TestLftpManager(unittest.TestCase):
         mock_lftp_class.return_value = mock_lftp
 
         manager = LftpManager(self.mock_context)
-        manager.queue("a.rar", False)
+        manager.queue("a.rar", False, _STAGING)
 
         mock_lftp.status.return_value = None
         self.assertIsNone(manager.status())
@@ -311,7 +326,7 @@ class TestLftpManager(unittest.TestCase):
         mock_lftp_class.return_value = mock_lftp
 
         manager = LftpManager(self.mock_context)
-        manager.queue("a.rar", False)
+        manager.queue("a.rar", False, _STAGING)
         names = manager.submitted_unobserved_file_names()
         names.append("x.rar")
         names.remove("a.rar")
@@ -326,7 +341,7 @@ class TestLftpManager(unittest.TestCase):
         mock_lftp_class.return_value = mock_lftp
 
         manager = LftpManager(self.mock_context)
-        manager.queue("a", False)
+        manager.queue("a", False, _STAGING)
         self.assertEqual(["a"], manager.submitted_unobserved_file_names())
 
         lock = getattr(manager, "_LftpManager__submitted_lock", None)
@@ -348,14 +363,14 @@ class TestLftpManager(unittest.TestCase):
 
         seen_during_queue = []
         mock_lftp.queue.side_effect = \
-            lambda name, is_dir: seen_during_queue.append(manager.submitted_unobserved_file_names())
-        manager.queue("a", False)
+            lambda name, is_dir, local_dir: seen_during_queue.append(manager.submitted_unobserved_file_names())
+        manager.queue("a", False, _STAGING)
         self.assertEqual([["a"]], seen_during_queue)
         self.assertEqual(["a"], manager.submitted_unobserved_file_names())
 
         mock_lftp.queue.side_effect = LftpError("rejected")
         with self.assertRaises(LftpError):
-            manager.queue("b", False)
+            manager.queue("b", False, _STAGING)
         self.assertEqual(["a"], manager.submitted_unobserved_file_names())
 
     @patch('controller.lftp_manager.Lftp')
@@ -369,8 +384,8 @@ class TestLftpManager(unittest.TestCase):
         mock_lftp_class.return_value = mock_lftp
 
         manager = LftpManager(self.mock_context)
-        manager.queue("a.rar", False)
-        manager.queue("b.rar", False)
+        manager.queue("a.rar", False, _STAGING)
+        manager.queue("b.rar", False, _STAGING)
         manager.status()
         self.assertEqual(["a.rar", "b.rar"], sorted(manager.submitted_unobserved_file_names()))
 
@@ -388,7 +403,7 @@ class TestLftpManager(unittest.TestCase):
         mock_lftp_class.return_value = mock_lftp
 
         manager = LftpManager(self.mock_context)
-        manager.queue("a.rar", False)
+        manager.queue("a.rar", False, _STAGING)
         manager.kill("a.rar")
         self.assertEqual([], manager.submitted_unobserved_file_names())
 
@@ -401,7 +416,7 @@ class TestLftpManager(unittest.TestCase):
         mock_lftp_class.return_value = mock_lftp
 
         manager = LftpManager(self.mock_context)
-        manager.queue("a.rar", False)
+        manager.queue("a.rar", False, _STAGING)
 
         mock_lftp.kill.side_effect = LftpError("down")
         with self.assertRaises(LftpError):

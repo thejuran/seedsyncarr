@@ -135,7 +135,7 @@ class LftpManager:
             self.__lftp.rate_limit = current if current is not None else 0
             self.__applied_rate_limit = current
 
-    def queue(self, file_name: str, is_dir: bool) -> None:
+    def queue(self, file_name: str, is_dir: bool, local_dir: Optional[str] = None) -> None:
         """
         Queue a file or directory for download.
 
@@ -146,6 +146,8 @@ class LftpManager:
         Args:
             file_name: Name of the file/directory to queue
             is_dir: True if the target is a directory
+            local_dir: Local folder this job writes into. When omitted the
+                configured downloads folder is used.
 
         Raises:
             LftpError: If LFTP fails to queue the file
@@ -156,8 +158,11 @@ class LftpManager:
         # (DEL-01). A rejected QUEUE was never submitted: drop it again.
         with self.__submitted_lock:
             self.__submitted_unobserved.add(file_name)
+        # A call without a target folder writes into the configured downloads
+        # folder. This fallback exists only while callers still omit a target.
+        target_dir = local_dir if local_dir is not None else self.__context.config.lftp.local_path
         try:
-            self.__lftp.queue(file_name, is_dir)
+            self.__lftp.queue(file_name, is_dir, target_dir)
         except LftpError:
             with self.__submitted_lock:
                 self.__submitted_unobserved.discard(file_name)
