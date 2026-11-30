@@ -1,9 +1,9 @@
 ---
 status: partial
 phase: 131-prune-only-transferred-files
-source: [131-VERIFICATION.md, 131-REVIEW.md]
+source: [131-VERIFICATION.md, 131-REVIEW.md, 131-18-REVIEW.md]
 started: 2026-11-30T03:51:35Z
-updated: 2026-11-30T03:51:35Z
+updated: 2026-11-30T18:59:48Z
 ---
 
 ## Current Test
@@ -12,8 +12,8 @@ updated: 2026-11-30T03:51:35Z
 
 ## Tests
 
-### 1. Linux PR CI green for the phase branch
-expected: PR CI passes on gsd/phase-131-prune-only-transferred-files, and its log shows `test_command_queue_file` and `test_command_queue_directory` (tests/integration/test_controller/test_controller.py) PASSED, not skipped, plus all 10 tests in tests/unittests/test_controller/test_extract/test_extract_process.py and the other macOS-excluded modules passing. On green, tick PRUNE-01 and PRUNE-07 in REQUIREMENTS.md and the integration row in 131-VALIDATION.md.
+### 1. Linux PR CI green for the phase branch (re-run needed at current HEAD)
+expected: Push the branch so draft PR #159 runs at the current HEAD (its head is still 57dcbf75, behind plans 131-13, 131-17 and 131-18; the new folder walk has only run on macOS). PR CI passes on gsd/phase-131-prune-only-transferred-files, and its log shows `test_command_queue_file` and `test_command_queue_directory` (tests/integration/test_controller/test_controller.py) PASSED, not skipped, plus all 10 tests in tests/unittests/test_controller/test_extract/test_extract_process.py and the other macOS-excluded modules passing. On green, tick PRUNE-01 and PRUNE-07 in REQUIREMENTS.md and the integration row in 131-VALIDATION.md.
 result: [pending]
 
 ### 2. Owner ruling on code-review SA-01 (empty lftp temp file keeps a single-file claim)
@@ -24,12 +24,20 @@ result: issue — owner ruled FIX NOW (2026-11-29). Blocking gap on success crit
 expected: Owner decides fix-now (gap plan) vs backlog for: WR-01 completion recorded while lftp still writing after a re-queue (release becomes unprunable); WR-02 unexpected extract-worker error leaves a request open and pauses pruning until restart; WR-03 refused auto-extract (409/503) never retried; SA-02 record never completes if Sonarr moves files before fully downloaded; SA-03 claim made while share unmounted. None deletes anything wrongly.
 result: issue — owner ruled: fix WR-01, WR-02, WR-03 in the same gap-closure plan as SA-01; accept SA-02 and SA-03 as documented residual risks in SECURITY.md (2026-11-29).
 
+### 4. Owner routing for review warning WR-01 (scan interval vs prune delay), carried from re-verification
+expected: Owner decides fix now, document, or backlog. With default settings nothing changes; a long seedbox scan interval together with a short pruning delay makes pruning give up on most releases, with only a per-release log warning. Nothing is deleted wrongly. Recommended minimum before the tag: one sentence in docs/CONFIGURATION.md under delay_seconds and interval_ms_remote_scan.
+result: [pending]
+
+### 5. Owner ruling on the wall-clock scan-stamp set-aside, carried from re-verification
+expected: Owner keeps wall-clock scan stamps (daylight-saving delay already listed in SECURITY.md residual 6) or asks for a monotonic clock. "Keep as accepted" needs no work.
+result: [pending]
+
 ## Summary
 
-total: 3
+total: 5
 passed: 0
 issues: 2
-pending: 1
+pending: 3
 skipped: 0
 blocked: 0
 
@@ -61,3 +69,9 @@ blocked: 0
   severity: minor
   source: 131-REVIEW.md SA-02, SA-03 — owner accepted as risks
   fix: "Add both to SECURITY.md 'Residual risks of Post-Import Pruning'."
+
+## Resolution notes (2026-11-30)
+
+- SA-01 single-file form: closed by plan 131-12. Folder form (re-verification): closed by plan 131-18 (owner decision D-28), re-verified 2026-11-30.
+- WR-01..03 (first review): addressed by plans 131-13, 131-17, 131-14, 131-15; SA-02/SA-03 documented by plan 131-16.
+- Completion-authority gap (owner decision D-29): open by owner decision D-30, carried by Phase 131.1 (blocks the 1.8.2 tag). Not a Phase 131 gap.

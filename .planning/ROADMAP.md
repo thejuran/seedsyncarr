@@ -1,6 +1,6 @@
 # Roadmap: SeedSyncarr
 
-Updated 2026-11-30. Milestone v1.8.2 Pruning and Webhook Trust is active (Phases 131–134, started 2026-11-29; Phase 131 on branch gsd/phase-131-prune-only-transferred-files: plans 01–17 executed, re-verification found one gap, gap-closure plans 18 and 19 planned and not yet executed, plans 20 and 21 superseded and not executed; Phases 132–134 not started). Milestone v1.8.1 Configuration and Shutdown Correctness shipped 2026-11-29 (Phases 127–130; 1.8.1 published and running on NAS production by digest). Existing implementation must be checked before planning any carried-forward fix.
+Updated 2026-11-30. Milestone v1.8.2 Pruning and Webhook Trust is active (Phases 131–134, started 2026-11-29; Phase 131 on branch gsd/phase-131-prune-only-transferred-files: plans 01–17 executed, gap-closure plans 18 and 19 executed, plans 20 and 21 superseded and not executed, re-verification human_needed (Linux PR CI and two owner rulings); Phases 132–134 not started). Milestone v1.8.1 Configuration and Shutdown Correctness shipped 2026-11-29 (Phases 127–130; 1.8.1 published and running on NAS production by digest). Existing implementation must be checked before planning any carried-forward fix.
 
 ## Milestones
 
@@ -56,7 +56,7 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
 
 **CI gate (every phase):** full Python suite green AND whole-tree `ruff check src/python/` clean (CI runs ruff as a separate gate from pytest, so build-verify must run it on the whole tree, not just touched files); Python `fail_under` ≥ 88 holds; every targeted regression shown to fail before its fix and pass after.
 
-- [x] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion (17/21 plans executed; plans 01–11 executed 2026-11-29; gap-closure plans 12–17 executed 2026-11-30 after the owner rulings on review SA-01 and WR-01..03; re-verification 2026-11-30 gaps_found: folder form of SA-01; gap-closure plans 18 and 19 planned 2026-11-30 after owner decision D-28, not yet executed; plans 20 and 21 SUPERSEDED by owner decision D-30 and not executed, so the guarantee of owner decision D-29 stays open in this phase and is carried by a separate staging-based ownership phase that blocks the 1.8.2 tag; PR CI pending) (completed 2026-11-30)
+- [ ] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion (19/21 plans executed, 2 superseded; plans 01–11 executed 2026-11-29; gap-closure plans 12–17 executed 2026-11-30; gap-closure plans 18 and 19 executed 2026-11-30 (folder form of SA-01 closed, owner decision D-28); plans 20 and 21 SUPERSEDED by owner decision D-30 and not executed, so the guarantee of owner decision D-29 stays open and is carried by Phase 131.1, which blocks the 1.8.2 tag; re-verification 2026-11-30 human_needed: Linux PR CI at HEAD and two carried owner rulings pending)
 - [ ] **Phase 131.1: Staging-based transfer ownership** (INSERTED) - Completion records only files SeedSyncarr wrote: transfers land in a private staging folder and SeedSyncarr publishes them into the downloads folder, recording identity at the move (owner decisions D-29, D-30); blocks the 1.8.2 tag
 - [ ] **Phase 132: Arr-Compatible Webhook Authentication** - Sonarr/Radarr can authenticate import webhooks with credentials they can send, alongside the existing body HMAC, with clear setup and rejection messages
 - [ ] **Phase 133: Startup Failure Visibility** - A web server that cannot start (for example port 8800 in use) says so in the app log and the app shuts down in an orderly way
@@ -78,7 +78,7 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
   5. When an imported item is not pruned because it has no transfer record, the app log says so with that reason; a skipped cleanup is never silent
 
 **Scope note:** backlog 999.9 also names a stale comment at `controller.py:31-32` (says a 300 s default safety delay; actual 60 s). Correct it here as a comment-only change; it is not a requirement.
-**Plans**: 21 plans (16 waves; 131-12 to 131-21 are gap closure; 17 executed, 2 to execute (131-18 and 131-19), 2 superseded and not executed (131-20 and 131-21, owner decision D-30))
+**Plans**: 21 plans (16 waves; 131-12 to 131-21 are gap closure; 19 executed, 2 superseded and not executed (131-20 and 131-21, owner decision D-30))
 
 Plans:
 **Wave 1**
@@ -222,7 +222,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 21/21 | Complete   | 2026-11-30 |
+| 131. Prune Only Transferred Files | 19/21 | Verifying (human_needed) | - |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |

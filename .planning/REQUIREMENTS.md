@@ -63,7 +63,7 @@ None committed. These stay in the ROADMAP Backlog or as conditional milestones:
 | Requirement | Phase | Status |
 |-------------|-------|--------|
 | PRUNE-01 | Phase 131 | Pending |
-| PRUNE-02 | Phase 131 | Reopened 2026-11-30 (re-verification: folder form of SA-01) |
+| PRUNE-02 | Phase 131 / 131.1 | Open: folder form of SA-01 closed 2026-11-30 (plan 131-18); completion-authority gap (D-29) carried by Phase 131.1 |
 | PRUNE-03 | Phase 131 | Complete |
 | PRUNE-04 | Phase 131 | Complete |
 | PRUNE-05 | Phase 131 | Pending |
@@ -86,4 +86,4 @@ None committed. These stay in the ROADMAP Backlog or as conditional milestones:
 
 ---
 *Requirements defined: 2026-11-29*
-*Last updated: 2026-11-30 after Phase 131 re-verification (PRUNE-02 reopened: empty leftover folder lets hand-placed files be pruned; PRUNE-03, 04, 06 complete)*
+*Last updated: 2026-11-30 after Phase 131 re-verification following gap plans 18–19 (folder form of SA-01 closed; PRUNE-02 stays open until Phase 131.1; PRUNE-01/07 await Linux PR CI; PRUNE-03, 04, 06 complete)*

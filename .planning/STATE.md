@@ -2,16 +2,16 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: executing
-stopped_at: Phase 131 context gathered
-last_updated: "2026-11-30T18:27:22.449Z"
-last_activity: 2026-11-30 -- Phase 131 execution started
+status: "Phase 131 gap plans 18–19 executed; re-verification human_needed (Linux PR CI at HEAD + two carried owner rulings); D-29 gap carried by Phase 131.1 (1.8.2 blocker); draft PR #159 not yet updated"
+stopped_at: "Phase 131 re-verified human_needed after gap plans 18–19; next: push branch for PR CI, owner rulings on WR-01 routing and wall-clock stamps"
+last_updated: "2026-11-30T18:59:36Z"
+last_activity: 2026-11-30 -- Phase 131 gap plans 18–19 executed and re-verified (human_needed)
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 21
-  completed_plans: 19
-  percent: 0
+  completed_plans: 21
+  percent: 100
 ---
 
 # Project State
@@ -25,10 +25,10 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 131 (prune-only-transferred-files) — EXECUTING
-Plan: 18 of 21
-Status: Executing Phase 131
-Last activity: 2026-11-30 -- Phase 131 execution started
+Phase: 131 (prune-only-transferred-files) — VERIFYING
+Plan: 21 of 21 accounted for (19 executed; 131-20, 131-21 superseded by D-30, not executed)
+Status: Gap plans 18–19 executed 2026-11-30. 131-18 closes the folder form of SA-01 (abandoned folder claims holding no bytes are voided after two idle checks and at startup; bounded no-follow walk); 131-19 brings SECURITY.md in line and states the completion-authority gap as an open issue. Local gates: 2575 passed, ruff clean; code review 131-18-REVIEW.md 0 critical / 0 warning / 3 info. Re-verification human_needed (16/18): Linux PR CI at HEAD pending (PR #159 head is behind local), owner rulings pending on WR-01 routing (scan interval vs prune delay docs) and wall-clock scan stamps. PRUNE-02 stays open until Phase 131.1 (D-29). Not merged or deployed.
+Last activity: 2026-11-30 -- Phase 131 gap plans 18–19 executed and re-verified (human_needed)
 
 ## Accumulated Context
 
