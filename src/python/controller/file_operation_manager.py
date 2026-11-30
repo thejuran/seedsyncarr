@@ -2,10 +2,10 @@ import os
 import threading
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from common import Context, MultiprocessingLogger, AppOneShotProcess, sanitize_log_value
+from common import Constants, Context, MultiprocessingLogger, AppOneShotProcess, sanitize_log_value
 from model import ModelFile
 from .extract import ExtractProcess, ExtractStatus
-from .delete import DeleteLocalProcess, DeleteRemoteProcess
+from .delete import DeleteLocalProcess, DeleteRemoteProcess, DeleteStagedProcess, is_valid_staged_record_id
 from .root_reservation import RootReservation
 
 # Bound on the extraction request table; a further request is refused, not
@@ -553,6 +553,67 @@ class FileOperationManager:
         wrapper = CommandProcessWrapper(
             process=process,
             post_callback=self.__force_local_scan,
+            reservation=reservation
+        )
+        self.__launch_and_track(wrapper)
+        return True
+
+    def delete_staged(self,
+                      record_id: str,
+                      reservation: Optional[RootReservation] = None,
+                      on_done: Optional[Callable[[], None]] = None) -> bool:
+        """
+        Start deleting one transfer's staged copy,
+        <local_path>/.seedsyncarr-transferring/<record_id>, and nothing else.
+
+        Returns as soon as the child has started; the deletion itself runs in
+        the child afterwards.
+
+        Args:
+            record_id: The transfer record id (32 lowercase hex characters).
+            reservation: Optional per-root reservation. From entry the manager
+                owns it and releases it when the child is observed dead, on
+                launch failure, or on stop(); the caller must not release it
+                afterwards.
+            on_done: Optional callback run on the controller thread once the
+                child has exited, after the forced local scan and before the
+                reservation is released. An exception from it is logged.
+
+        Returns:
+            True if the delete process was started successfully
+
+        Raises:
+            ValueError: the record id is malformed (nothing is launched).
+        """
+        if not is_valid_staged_record_id(record_id):
+            if reservation is not None:
+                reservation.release()
+            raise ValueError("Invalid transfer record id")
+        try:
+            process = DeleteStagedProcess(
+                staging_root=os.path.join(
+                    self.__context.config.lftp.local_path,
+                    Constants.TRANSFER_STAGING_DIR_NAME
+                ),
+                record_id=record_id
+            )
+            process.set_multiprocessing_logger(self.__mp_logger)
+        except Exception:
+            if reservation is not None:
+                reservation.release()
+            raise
+
+        def post_callback() -> None:
+            self.__force_local_scan()
+            if on_done is not None:
+                try:
+                    on_done()
+                except Exception:
+                    self.logger.exception("Completion callback failed for staged copy %s", record_id)
+
+        wrapper = CommandProcessWrapper(
+            process=process,
+            post_callback=post_callback,
             reservation=reservation
         )
         self.__launch_and_track(wrapper)
