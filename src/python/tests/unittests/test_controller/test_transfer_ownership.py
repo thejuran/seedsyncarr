@@ -19,7 +19,10 @@ import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from common import Constants
+from controller import transfer_ownership
 from controller.controller_persist import ControllerPersist
+from system import SystemScanner
 from controller.transfer_ownership import (
     ClaimResult, TransferOwnership,
     REASON_NO_RECORD, REASON_INCOMPLETE, REASON_LOCAL_MISSING, REASON_UNREADABLE,
@@ -34,6 +37,13 @@ IDENT_FIELDS = ("size", "mtime_ns", "ino", "dev")
 CAUSE_LOCAL_GONE = "local copy no longer present"
 CAUSE_ABSENT = "gone from seedbox and local folder"
 CAUSE_ABANDONED = "transfer abandoned before writing anything"
+CAUSE_LEFTOVER = getattr(transfer_ownership, "_CAUSE_LEFTOVER", "leftover lftp file next to the finished file")
+
+# The files lftp can leave next to a single-file destination, in probe order:
+# the temp file, the segment-status file of a transfer into the temp file, and
+# the segment-status file of a transfer without a temp file.
+LEFTOVER_SUFFIXES = (".lftp", ".lftp.lftp-pget-status", ".lftp-pget-status")
+LEFTOVER_SIZES = (("empty", b""), ("partial", b"x" * 4))
 
 
 class BaseTransferOwnershipTestCase(unittest.TestCase):
@@ -144,6 +154,51 @@ class TestTransferOwnershipClaim(BaseTransferOwnershipTestCase):
 
     def test_claim_inflight_at_upgrade_pget_status(self):
         self._write("a.mkv.lftp-pget-status")
+        self.assertEqual(ClaimResult.UNOWNED, self.own.claim("a.mkv", False))
+        self.assertFalse(self.own.has_record("a.mkv"))
+
+    def test_claim_leftover_temp_empty_only_fresh(self):
+        """An empty leftover regular file counts as nothing written (owner ruling 2026-11-29)."""
+        for i, suffix in enumerate(LEFTOVER_SUFFIXES):
+            with self.subTest(suffix=suffix):
+                name = "e{}.mkv".format(i)
+                self._write(name + suffix, data=b"")
+                self.assertEqual(ClaimResult.FRESH, self.own.claim(name, False))
+                self.assertTrue(self.own.has_record(name))
+
+    def test_claim_leftover_temp_partial_unowned(self):
+        for i, suffix in enumerate(LEFTOVER_SUFFIXES):
+            with self.subTest(suffix=suffix):
+                name = "p{}.mkv".format(i)
+                self._write(name + suffix, data=b"x" * 4)
+                self.assertEqual(ClaimResult.UNOWNED, self.own.claim(name, False))
+                self.assertFalse(self.own.has_record(name))
+
+    def test_claim_leftover_temp_not_regular_unowned(self):
+        """A symlink (dangling, or to an empty file), a directory or a FIFO under a
+        leftover name is content, never "nothing written"."""
+        empty_target = os.path.join(self.parent, "empty")
+        with open(empty_target, "wb"):
+            pass
+        kinds = ("dangling", "to_empty", "directory", "fifo")
+        for i, (suffix, kind) in enumerate(itertools.product(LEFTOVER_SUFFIXES, kinds)):
+            with self.subTest(suffix=suffix, kind=kind):
+                name = "s{}.mkv".format(i)
+                path = self._path(name + suffix)
+                if kind == "dangling":
+                    os.symlink(os.path.join(self.parent, "nowhere"), path)
+                elif kind == "to_empty":
+                    os.symlink(empty_target, path)
+                elif kind == "directory":
+                    os.mkdir(path)
+                else:
+                    os.mkfifo(path)
+                self.assertEqual(ClaimResult.UNOWNED, self.own.claim(name, False))
+                self.assertFalse(self.own.has_record(name))
+
+    def test_claim_leftover_temp_empty_with_final_name_unowned(self):
+        self._write("a.mkv")
+        self._write("a.mkv.lftp", data=b"")
         self.assertEqual(ClaimResult.UNOWNED, self.own.claim("a.mkv", False))
         self.assertFalse(self.own.has_record("a.mkv"))
 
@@ -312,6 +367,66 @@ class TestTransferOwnershipCompletion(BaseTransferOwnershipTestCase):
         self.assertTrue(self.own.mark_complete("a.mkv", ["a.mkv"]))
         self.assertEqual({"a.mkv": self._stored(self._ident(path))},
                          self.persist.ownership_get("a.mkv")["files"])
+
+    def test_mark_complete_leftover_temp_refused(self):
+        """A single-file record is not marked complete while any lftp leftover of the
+        file is on disk, whatever its size; the INFO line names the leftover and
+        gives no advice."""
+        cases = list(itertools.product(LEFTOVER_SUFFIXES, LEFTOVER_SIZES))
+        for i, (suffix, (size_label, data)) in enumerate(cases):
+            with self.subTest(suffix=suffix, size=size_label):
+                name = "a{}.mkv".format(i)
+                leftover = name + suffix
+                self.assertEqual(ClaimResult.FRESH, self.own.claim(name, False))
+                self._write(name)
+                self._write(leftover, data=data)
+                self.assertFalse(self.own.mark_complete(name, [name]))
+                self.assertFalse(self.own.is_complete(name))
+                self.assertTrue(self.own.has_record(name))
+                infos = [m for m in self._messages("info")
+                         if "'{}'".format(name) in m and "'{}'".format(leftover) in m]
+                self.assertEqual(1, len(infos))
+                self.assertNotIn("remov", infos[0].lower())
+                self.assertFalse(self.own.mark_complete(name, [name]))
+                self.assertEqual(1, len([m for m in self._messages("info")
+                                         if "'{}'".format(name) in m and "'{}'".format(leftover) in m]))
+                self.assertIn(infos[0], self._messages("debug"))
+
+    def test_mark_complete_leftover_temp_removed_completes(self):
+        """lftp finishing its own rename and cleanup: once the leftover is gone the
+        record completes (the running app voids the claim first when two checks
+        with no job find the leftover)."""
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
+        path = self._write("a.mkv")
+        self._write("a.mkv.lftp", data=b"")
+        self.assertFalse(self.own.mark_complete("a.mkv", ["a.mkv"]))
+        os.remove(self._path("a.mkv.lftp"))
+        self.assertTrue(self.own.mark_complete("a.mkv", ["a.mkv"]))
+        self.assertEqual({"a.mkv": self._stored(self._ident(path))},
+                         self.persist.ownership_get("a.mkv")["files"])
+
+    def test_mark_complete_leftover_temp_probe_error_refused(self):
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
+        self._write("a.mkv")
+        real_lstat = os.lstat
+        leftover = self._path("a.mkv.lftp")
+
+        def fake_lstat(path, *args, **kwargs):
+            if path == leftover:
+                raise PermissionError(13, "Permission denied")
+            return real_lstat(path, *args, **kwargs)
+
+        with patch("controller.transfer_ownership.os.lstat", side_effect=fake_lstat):
+            self.assertFalse(self.own.mark_complete("a.mkv", ["a.mkv"]))
+        self.assertFalse(self.own.is_complete("a.mkv"))
+
+    def test_mark_complete_leftover_temp_dir_record_unchanged(self):
+        """Directory roots are unchanged: a stray temp file inside the folder blocks
+        pruning later as unowned content, not completion."""
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
+        self._write("Pack/e1.mkv")
+        self._write("Pack/e1.mkv.lftp")
+        self.assertTrue(self.own.mark_complete("Pack", ["e1.mkv"]))
 
     def test_mark_complete_twice_after_rewrite_unchanged(self):
         self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
@@ -874,6 +989,184 @@ class TestTransferOwnershipRetirement(BaseTransferOwnershipTestCase):
                 self.context.config.lftp.local_path = local_path
                 self.assertEqual([], self.own.void_abandoned_at_startup())
                 self.assertTrue(self.own.has_record("Empty"))
+
+    # Leftover lftp files of a stopped single-file transfer (owner ruling 2026-11-29)
+
+    def test_reconcile_leftover_temp_empty_voided(self):
+        """The local scanner shows an empty temp file as a local copy of size 0."""
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
+        self._write("a.mkv.lftp", data=b"")
+        self.assertEqual([], self._reconcile({"a.mkv": 0}, 1000.0))
+        self.assertEqual([("a.mkv", CAUSE_ABANDONED)], self._reconcile({"a.mkv": 0}, 1001.0))
+        self.assertFalse(self.own.has_record("a.mkv"))
+
+    def test_reconcile_leftover_temp_partial_kept(self):
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
+        self._write("a.mkv.lftp", data=b"x" * 4)
+        for k in range(3):
+            self.assertEqual([], self._reconcile({"a.mkv": 4}, 1000.0 + k))
+        self.assertTrue(self.own.has_record("a.mkv"))
+
+    def test_void_at_startup_leftover_temp_empty_only(self):
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("e.mkv", False))
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("p.mkv", False))
+        self._write("e.mkv.lftp", data=b"")
+        self._write("p.mkv.lftp", data=b"x" * 4)
+        self.assertEqual(["e.mkv"], self.own.void_abandoned_at_startup())
+        self.assertFalse(self.own.has_record("e.mkv"))
+        self.assertTrue(self.own.has_record("p.mkv"))
+
+    def test_reconcile_leftover_temp_dir_empty_folder_kept(self):
+        """The size-0 allowance is for single-file records only: a claim on an
+        existing empty folder is kept as before."""
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
+        os.mkdir(self._path("Pack"))
+        for k in range(3):
+            self.assertEqual([], self._reconcile({"Pack": 0}, 1000.0 + k))
+        self.assertTrue(self.own.has_record("Pack"))
+
+    # A leftover next to the final file while lftp has no job (owner decision 2026-11-30)
+
+    def _beside_final(self, name="a.mkv", suffix=".lftp", data=b"x" * 4):
+        self.assertEqual(ClaimResult.FRESH, self.own.claim(name, False))
+        self._write(name)
+        self._write(name + suffix, data=data)
+
+    def _all_log_texts(self):
+        return [str(c.args[0]) for c in self.logger.method_calls if c.args]
+
+    def test_reconcile_leftover_temp_beside_final_voided(self):
+        cases = list(itertools.product(LEFTOVER_SUFFIXES, LEFTOVER_SIZES))
+        for i, (suffix, (size_label, data)) in enumerate(cases):
+            with self.subTest(suffix=suffix, size=size_label):
+                name = "a{}.mkv".format(i)
+                leftover = name + suffix
+                self._beside_final(name, suffix, data)
+                self.assertEqual([], self._reconcile({name: 10}, 1000.0))
+                self.assertTrue(self.own.has_record(name))
+                self.assertEqual([(name, CAUSE_LEFTOVER)], self._reconcile({name: 10}, 1001.0))
+                self.assertFalse(self.own.has_record(name))
+                warnings = [m for m in self._messages("warning")
+                            if "'{}'".format(name) in m and "'{}'".format(leftover) in m
+                            and "left for you to clean up" in m]
+                self.assertEqual(1, len(warnings))
+                self.assertEqual([], [m for m in self._all_log_texts() if "remov" in m.lower()])
+
+    def test_reconcile_leftover_temp_beside_final_in_flight_kept(self):
+        self._beside_final()
+        for k in range(3):
+            self.assertEqual([], self._reconcile({"a.mkv": 10}, 1000.0 + k, in_flight={"a.mkv"}))
+        self.assertTrue(self.own.has_record("a.mkv"))
+
+    def test_reconcile_leftover_temp_beside_final_no_status_kept(self):
+        self._beside_final()
+        for k in range(3):
+            self.assertEqual([], self._reconcile({"a.mkv": 10}, 1000.0 + k, in_flight=None))
+        self.assertTrue(self.own.has_record("a.mkv"))
+
+    def test_reconcile_leftover_temp_beside_final_local_scan_failed_kept(self):
+        self._beside_final()
+        for k in range(3):
+            self.assertEqual([], self._reconcile({"a.mkv": 10}, 1000.0 + k, local_scan_ok=False))
+        self.assertTrue(self.own.has_record("a.mkv"))
+
+    def test_reconcile_leftover_temp_beside_final_checks_must_be_consecutive(self):
+        self._beside_final()
+        self.assertEqual([], self._reconcile({"a.mkv": 10}, 1000.0))
+        self.assertEqual([], self._reconcile({"a.mkv": 10}, 1001.0, in_flight={"a.mkv"}))
+        self.assertEqual([], self._reconcile({"a.mkv": 10}, 1002.0))
+        self.assertTrue(self.own.has_record("a.mkv"))
+
+    def test_reconcile_leftover_temp_beside_final_gone_at_second_check_kept(self):
+        """lftp finished between the two checks (rename and cleanup done)."""
+        self._beside_final()
+        self.assertEqual([], self._reconcile({"a.mkv": 10}, 1000.0))
+        os.remove(self._path("a.mkv.lftp"))
+        self.assertEqual([], self._reconcile({"a.mkv": 10}, 1001.0))
+        self.assertTrue(self.own.has_record("a.mkv"))
+        self.assertTrue(self.own.mark_complete("a.mkv", ["a.mkv"]))
+
+    def test_reconcile_leftover_temp_beside_final_probe_error_kept(self):
+        self._beside_final()
+        real_lstat = os.lstat
+        leftover = self._path("a.mkv.lftp")
+
+        def fake_lstat(path, *args, **kwargs):
+            if path == leftover:
+                raise PermissionError(13, "Permission denied")
+            return real_lstat(path, *args, **kwargs)
+
+        with patch("controller.transfer_ownership.os.lstat", side_effect=fake_lstat):
+            for k in range(3):
+                self.assertEqual([], self._reconcile({"a.mkv": 10}, 1000.0 + k))
+            self.assertFalse(self.own.mark_complete("a.mkv", ["a.mkv"]))
+        self.assertTrue(self.own.has_record("a.mkv"))
+
+    def test_reconcile_leftover_temp_beside_final_complete_record_kept(self):
+        """A complete record is protected by the identity check at prune time."""
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
+        self._write("a.mkv")
+        self.assertTrue(self.own.mark_complete("a.mkv", ["a.mkv"]))
+        self._write("a.mkv.lftp", data=b"x" * 4)
+        for k in range(3):
+            self.assertEqual([], self._reconcile({"a.mkv": 10}, 1000.0 + k))
+        self.assertTrue(self.own.has_record("a.mkv"))
+
+    def test_reconcile_leftover_temp_beside_final_dir_record_kept(self):
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
+        self._write("Pack/e1.mkv")
+        self._write("Pack/e1.mkv.lftp", data=b"x" * 4)
+        for k in range(3):
+            self.assertEqual([], self._reconcile({"Pack": 14}, 1000.0 + k))
+        self.assertTrue(self.own.has_record("Pack"))
+
+    # Scanner-backed: the size reconcile sees is the one the local scanner reports
+
+    def _scanned_size(self, name="a.mkv"):
+        scanner = SystemScanner(self.tmp)
+        scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
+        sizes = [f.size for f in scanner.scan() if f.name == name]
+        self.assertEqual(1, len(sizes))
+        return sizes[0]
+
+    def test_reconcile_leftover_temp_scanner_empty_temp_voided(self):
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
+        self._write("a.mkv.lftp", data=b"")
+        size = self._scanned_size()
+        self.assertEqual(0, size)
+        self.assertEqual([], self._reconcile({"a.mkv": size}, 1000.0))
+        self.assertEqual([("a.mkv", CAUSE_ABANDONED)], self._reconcile({"a.mkv": size}, 1001.0))
+
+    def test_reconcile_leftover_temp_scanner_empty_temp_and_status_voided(self):
+        """Two empty leftovers are still nothing written."""
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
+        self._write("a.mkv.lftp", data=b"")
+        self._write("a.mkv.lftp.lftp-pget-status", data=b"")
+        size = self._scanned_size()
+        self.assertEqual(0, size)
+        self.assertEqual([], self._reconcile({"a.mkv": size}, 1000.0))
+        self.assertEqual([("a.mkv", CAUSE_ABANDONED)], self._reconcile({"a.mkv": size}, 1001.0))
+
+    def test_reconcile_leftover_temp_scanner_status_says_nothing_done_kept(self):
+        """A non-empty status file is content even when it parses to 0 bytes done."""
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
+        self._write("a.mkv.lftp", data=b"")
+        self._write("a.mkv.lftp.lftp-pget-status", data=b"size=10\n0.pos=0\n0.limit=10\n")
+        size = self._scanned_size()
+        self.assertEqual(0, size)
+        for k in range(3):
+            self.assertEqual([], self._reconcile({"a.mkv": size}, 1000.0 + k))
+        self.assertTrue(self.own.has_record("a.mkv"))
+
+    def test_reconcile_leftover_temp_scanner_partial_with_status_kept(self):
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
+        self._write("a.mkv.lftp", data=b"x" * 4)
+        self._write("a.mkv.lftp.lftp-pget-status", data=b"size=10\n0.pos=7\n0.limit=10\n")
+        size = self._scanned_size()
+        self.assertEqual(7, size)
+        for k in range(3):
+            self.assertEqual([], self._reconcile({"a.mkv": size}, 1000.0 + k))
+        self.assertTrue(self.own.has_record("a.mkv"))
 
 
 class TestTransferOwnershipEligibility(BaseTransferOwnershipTestCase):

@@ -479,6 +479,158 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._assert_not_deleted("a.mkv")
         self.assertIn(_skip_line("a.mkv", "no SeedSyncarr ownership record"), self._skips("a.mkv"))
 
+    # --- leftover lftp files of a stopped single-file transfer ----------------
+
+    def _queued_single_file(self):
+        """a.mkv queued AUTO into an empty destination: a fresh, incomplete claim."""
+        self._remote_root("a.mkv")
+        self._shown["a.mkv"] = self._model_file("a.mkv", state=DEFAULT, local_size=None)
+        self._queue("a.mkv", AUTO)
+        record = self._record("a.mkv")
+        self.assertIsNotNone(record)
+        self.assertFalse(record["complete"])
+        return record["id"]
+
+    def _idle(self, local_size, cycles):
+        """Cycles with the item not transferring; the model shows the leftover as the scanner does."""
+        for _ in range(cycles):
+            self._show(self._model_file("a.mkv", state=DEFAULT, local_size=local_size),
+                       remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[])
+
+    def _shown_downloaded(self, **kwargs):
+        kwargs.setdefault("lftp_statuses", [])
+        self._show(self._model_file("a.mkv"), remote_scan=self._scan(), local_scan=self._scan(), **kwargs)
+
+    def _leftover_warnings(self, leftover):
+        return [m for m in self._messages("warning")
+                if "'{}'".format(leftover) in m and "left for you to clean up" in m]
+
+    def _assert_hand_copy_kept(self):
+        self._import("a.mkv")
+        self._fire("a.mkv")
+        self.assertIsNone(self._record("a.mkv"))
+        self.assertNotIn("a.mkv", self._pending())
+        self._assert_not_deleted("a.mkv")
+        self.assertIn(_skip_line("a.mkv", "no SeedSyncarr ownership record"), self._skips("a.mkv"))
+
+    def test_leftover_temp_empty_hand_placed_after_void_not_pruned(self):
+        """SA-01: a stopped single-file transfer left an empty a.mkv.lftp, two idle
+        checks passed, then a copy was placed by hand under the final name;
+        before the fix the empty temp file kept the claim alive, the hand copy
+        was marked complete under it and deleted after the import."""
+        self._queued_single_file()
+        self._write("a.mkv.lftp", data=b"")
+        self._idle(0, 2)
+        self.assertIsNone(self._record("a.mkv"))
+        self._write("a.mkv")
+        self._show(self._model_file("a.mkv"))
+        self._assert_hand_copy_kept()
+
+    def test_leftover_temp_empty_hand_placed_at_once_not_pruned(self):
+        """SA-01: a stopped single-file transfer left an empty a.mkv.lftp and a copy
+        was placed by hand under the final name before any idle check ran;
+        before the fix the hand copy was marked complete on the next cycle and
+        deleted after the import."""
+        self._queued_single_file()
+        self._write("a.mkv.lftp", data=b"")
+        self._write("a.mkv")
+        self._shown_downloaded()
+        self.assertIsNotNone(self._record("a.mkv"))
+        self.assertFalse(self._record("a.mkv")["complete"])
+        self._shown_downloaded()
+        self.assertIsNone(self._record("a.mkv"))
+        self._shown_downloaded()
+        self._assert_hand_copy_kept()
+
+    def test_leftover_temp_partial_hand_placed_not_pruned(self):
+        """SA-01: a stopped single-file transfer kept a partial a.mkv.lftp for a
+        resume, then a copy was placed by hand under the final name while lftp
+        had no job for it; before the fix the hand copy was marked complete
+        under the kept claim and deleted after the import."""
+        record_id = self._queued_single_file()
+        self._write("a.mkv.lftp", data=b"x" * 4)
+        self._idle(4, 4)
+        self.assertEqual(record_id, self._own().record_id("a.mkv"))
+        self._write("a.mkv")
+        self._shown_downloaded()
+        self.assertIsNotNone(self._record("a.mkv"))
+        self.assertFalse(self._record("a.mkv")["complete"])
+        self._shown_downloaded()
+        self.assertIsNone(self._record("a.mkv"))
+        self.assertEqual(1, len(self._leftover_warnings("a.mkv.lftp")))
+        self._shown_downloaded()
+        self._assert_hand_copy_kept()
+        self._queue("a.mkv", AUTO)
+        self.assertIsNone(self._record("a.mkv"))
+
+    def test_leftover_temp_partial_hand_placed_kept_while_job_or_no_status(self):
+        """A partial a.mkv.lftp next to a copy at the final name does not void the
+        claim while lftp lists a job for the item (a resume in flight) or while
+        lftp status is unavailable."""
+        record_id = self._queued_single_file()
+        self._write("a.mkv.lftp", data=b"x" * 4)
+        self._write("a.mkv")
+        for _ in range(3):
+            self._show(self._model_file("a.mkv", state=ModelFile.State.DOWNLOADING),
+                       remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[self._job("a.mkv")])
+        self.assertEqual(record_id, self._own().record_id("a.mkv"))
+        self.assertFalse(self._record("a.mkv")["complete"])
+        self.assertEqual([], [m for m in self._messages("warning") if "left for you to clean up" in m])
+        for _ in range(3):
+            self._shown_downloaded(lftp_statuses=None)
+        self.assertEqual(record_id, self._own().record_id("a.mkv"))
+
+    def test_leftover_temp_partial_resumed_pruned(self):
+        """PRUNE-07: a single-file transfer stopped with a partial temp file and
+        resumed by SeedSyncarr keeps its record, completes once lftp has renamed
+        the temp file to the final name, and is pruned."""
+        record_id = self._queued_single_file()
+        self._write("a.mkv.lftp", data=b"x" * 4)
+        self._idle(4, 2)
+        self._queue("a.mkv", AUTO)
+        self.assertEqual(record_id, self._own().record_id("a.mkv"))
+        os.remove(self._path("a.mkv.lftp"))
+        self._write("a.mkv")
+        self._shown_downloaded()
+        self.assertTrue(self._record("a.mkv")["complete"])
+        self._import("a.mkv")
+        self._fire("a.mkv")
+        self._assert_deleted_once("a.mkv")
+
+    def test_leftover_temp_empty_requeued_pruned(self):
+        """PRUNE-07: a single-file transfer stopped at 0 bytes loses its claim, and
+        queuing it again makes a fresh claim that completes and is pruned."""
+        record_id = self._queued_single_file()
+        self._write("a.mkv.lftp", data=b"")
+        self._idle(0, 2)
+        self.assertIsNone(self._record("a.mkv"))
+        self._queue("a.mkv", AUTO)
+        self.assertIsNotNone(self._record("a.mkv"))
+        self.assertNotEqual(record_id, self._own().record_id("a.mkv"))
+        os.remove(self._path("a.mkv.lftp"))
+        self._write("a.mkv")
+        self._shown_downloaded()
+        self.assertTrue(self._record("a.mkv")["complete"])
+        self._import("a.mkv")
+        self._fire("a.mkv")
+        self._assert_deleted_once("a.mkv")
+
+    def test_leftover_temp_stale_status_beside_transferred_file_not_pruned(self):
+        """Accepted cost: a stale segment-status file next to a file SeedSyncarr did
+        transfer voids the claim once lftp has no job for it, so the file is
+        never pruned and is left for the owner."""
+        self._queued_single_file()
+        self._write("a.mkv")
+        self._write("a.mkv.lftp.lftp-pget-status", data=b"size=10\n")
+        self._shown_downloaded()
+        self.assertIsNotNone(self._record("a.mkv"))
+        self.assertFalse(self._record("a.mkv")["complete"])
+        self._shown_downloaded()
+        self.assertIsNone(self._record("a.mkv"))
+        self._shown_downloaded()
+        self.assertEqual(1, len(self._leftover_warnings("a.mkv.lftp.lftp-pget-status")))
+        self._assert_hand_copy_kept()
+
     def test_grown_release_after_complete_not_pruned(self):
         """D-22: a file a follow-up transfer adds after verified completion is not owned."""
         self._owned_complete("Pack", True, ["e1.mkv", "e2.mkv"])

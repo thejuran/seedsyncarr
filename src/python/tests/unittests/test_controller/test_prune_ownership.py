@@ -968,10 +968,28 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         self.mock_lftp_manager.submitted_unobserved_file_names.return_value = ["a.mkv"]
         self._assert_kept_three_cycles(files, local_scan=self._scan(), lftp_statuses=[])
 
-    def test_abandoned_claim_kept_with_lftp_temp_file(self):
-        files = self._abandoned()
+    def test_abandoned_claim_kept_with_partial_lftp_temp_file(self):
+        """A partial temp file is content SeedSyncarr wrote, so the claim is kept for
+        a resume; what is blocked while it is on disk is completion. The model
+        shows the temp file as the local scanner reports it: under the final
+        name, with the temp file's size."""
+        self._abandoned()
         self._write("a.mkv.lftp")
+        files = [self._model_file("a.mkv", state=ModelFile.State.DEFAULT, local_size=10)]
         self._assert_kept_three_cycles(files, local_scan=self._scan(), lftp_statuses=[])
+
+    def test_abandoned_claim_leftover_temp_empty_voided(self):
+        """An empty leftover temp file counts as nothing written (owner ruling
+        2026-11-29): the claim is voided by the abandoned-claim rule."""
+        self._abandoned()
+        self._write("a.mkv.lftp", data=b"")
+        files = [self._model_file("a.mkv", state=ModelFile.State.DEFAULT, local_size=0)]
+        self.controller.logger.reset_mock()
+        self._cycle(files, local_scan=self._scan(), lftp_statuses=[])
+        self.assertIsNotNone(self._record("a.mkv"))
+        self._cycle(files, local_scan=self._scan(), lftp_statuses=[])
+        self.assertIsNone(self._record("a.mkv"))
+        self.assertEqual(1, len([m for m in self._messages("info") if "abandoned" in m]))
 
     def test_abandoned_claim_kept_when_local_scan_failed(self):
         files = self._abandoned()
