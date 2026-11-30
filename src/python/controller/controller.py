@@ -156,7 +156,8 @@ class Controller:
 
         def __init__(self, action: Action, filename: str,
                      origin: "Controller.Command.Origin" = None,
-                     release_unverified: bool = False):
+                     release_unverified: bool = False,
+                     quiet: bool = False):
             self.action = action
             self.filename = filename
             self.origin = origin if origin is not None else Controller.Command.Origin.USER
@@ -165,6 +166,11 @@ class Controller:
             # persisted, so the approval is never remembered (D-08). Honored
             # for USER queue commands only.
             self.release_unverified = bool(release_unverified)
+            # Set by AutoQueue on a repeat of an automatic extraction that was
+            # refused. The controller then logs the receipt and a refusal of
+            # this command at DEBUG, so a retry that stays refused does not
+            # fill the log. It changes log levels only.
+            self.quiet = bool(quiet)
             self.callbacks = []
 
         def add_callback(self, callback: ICallback):
@@ -1793,13 +1799,15 @@ class Controller:
         def _notify_failure(_command: Controller.Command, _msg: str, _code: int = 400):
             # Sanitize _msg for log output only — _msg is built from command.filename
             # (user-supplied via URL path / bulk JSON) and could otherwise forge log entries.
-            self.logger.warning("Command failed. {}".format(sanitize_log_value(_msg)))
+            _log = self.logger.debug if getattr(_command, "quiet", False) is True else self.logger.warning
+            _log("Command failed. {}".format(sanitize_log_value(_msg)))
             for _callback in _command.callbacks:
                 _callback.on_failure(_msg, _code)
 
         while not self.__command_queue.empty():
             command = self.__command_queue.get()
-            self.logger.info("Received command {} for file {}".format(str(command.action), sanitize_log_value(command.filename)))
+            log = self.logger.debug if getattr(command, "quiet", False) is True else self.logger.info
+            log("Received command {} for file {}".format(str(command.action), sanitize_log_value(command.filename)))
             with self.__model_lock:
                 try:
                     file = self.__model.get_file(command.filename)
