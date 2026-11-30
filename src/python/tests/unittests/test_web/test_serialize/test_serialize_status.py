@@ -84,6 +84,18 @@ class TestSerializeStatus(unittest.TestCase):
         data = json.loads(out["data"])
         self.assertEqual(True, data["controller"]["latest_remote_scan_failed"])
 
+    def test_controller_status_safe_publish_available(self):
+        serialize = SerializeStatus()
+        status = Status()
+        out = parse_stream(serialize.status(status))
+        data = json.loads(out["data"])
+        self.assertIs(True, data["controller"]["safe_publish_available"])
+
+        status.controller.safe_publish_available = False
+        out = parse_stream(serialize.status(status))
+        data = json.loads(out["data"])
+        self.assertIs(False, data["controller"]["safe_publish_available"])
+
     def test_controller_status_latest_remote_scan_error(self):
         serialize = SerializeStatus()
         status = Status()
@@ -164,6 +176,7 @@ class TestSerializeStatus(unittest.TestCase):
                 "latest_remote_scan_time",
                 "latest_remote_scan_failed",
                 "latest_remote_scan_error",
+                "safe_publish_available",
             },
             set(data["controller"].keys())
         )

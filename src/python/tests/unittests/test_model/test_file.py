@@ -280,3 +280,89 @@ class TestModelFile(unittest.TestCase):
         self.assertFalse(file1 == file2)
         file1.hold_reason = "no_queue_entry"
         self.assertTrue(file1 == file2)
+
+    def test_held_state(self):
+        self.assertEqual(7, ModelFile.State.HELD.value)
+        file = ModelFile("test", False)
+        file.state = ModelFile.State.HELD
+        self.assertEqual(ModelFile.State.HELD, file.state)
+
+    def test_staged_fields_default(self):
+        file = ModelFile("test", False)
+        self.assertIsNone(file.staged_reason)
+        self.assertIsNone(file.staged_size)
+        self.assertIsNone(file.staged_stopped)
+        self.assertIs(False, file.has_staged_copy)
+
+    def test_staged_reason_and_size(self):
+        file = ModelFile("test", False)
+        file.staged_reason = "collision"
+        file.staged_size = 1400
+        self.assertEqual("collision", file.staged_reason)
+        self.assertEqual(1400, file.staged_size)
+        file.staged_size = 0
+        self.assertEqual(0, file.staged_size)
+        file.staged_reason = None
+        file.staged_size = None
+        self.assertIsNone(file.staged_reason)
+        self.assertIsNone(file.staged_size)
+
+    def test_staged_reason_and_size_type_checks(self):
+        file = ModelFile("test", False)
+        with self.assertRaises(TypeError):
+            file.staged_reason = 5
+        with self.assertRaises(TypeError):
+            file.staged_size = "1"
+        with self.assertRaises(TypeError):
+            file.staged_size = True
+        with self.assertRaises(ValueError):
+            file.staged_size = -1
+
+    def test_staged_stopped(self):
+        file = ModelFile("test", False)
+        file.staged_stopped = True
+        self.assertIs(True, file.staged_stopped)
+        file.staged_stopped = False
+        self.assertIs(False, file.staged_stopped)
+        file.staged_stopped = None
+        self.assertIsNone(file.staged_stopped)
+        with self.assertRaises(TypeError):
+            file.staged_stopped = 1
+        with self.assertRaises(TypeError):
+            file.staged_stopped = "yes"
+
+    def test_has_staged_copy(self):
+        file = ModelFile("test", False)
+        file.has_staged_copy = True
+        self.assertIs(True, file.has_staged_copy)
+        # A staged copy whose size is unknown is a valid combination
+        self.assertIsNone(file.staged_size)
+        with self.assertRaises(TypeError):
+            file.has_staged_copy = 1
+        with self.assertRaises(TypeError):
+            file.has_staged_copy = None
+
+    def test_staged_fields_frozen(self):
+        file = ModelFile("test", False)
+        file.freeze()
+        with self.assertRaises(ValueError):
+            file.staged_reason = "collision"
+        with self.assertRaises(ValueError):
+            file.staged_size = 10
+        with self.assertRaises(ValueError):
+            file.staged_stopped = True
+        with self.assertRaises(ValueError):
+            file.has_staged_copy = True
+
+    def test_staged_fields_participate_in_equality(self):
+        for attr, value in (("staged_reason", "collision"),
+                            ("staged_size", 1400),
+                            ("staged_stopped", False),
+                            ("has_staged_copy", True)):
+            file1 = ModelFile("test", False)
+            file2 = ModelFile("test", False)
+            self.assertTrue(file1 == file2)
+            setattr(file2, attr, value)
+            self.assertFalse(file1 == file2, attr)
+            setattr(file1, attr, value)
+            self.assertTrue(file1 == file2, attr)

@@ -43,7 +43,8 @@ class SerializeModel(Serialize):
         ModelFile.State.DOWNLOADED: "downloaded",
         ModelFile.State.DELETED: "deleted",
         ModelFile.State.EXTRACTING: "extracting",
-        ModelFile.State.EXTRACTED: "extracted"
+        ModelFile.State.EXTRACTED: "extracted",
+        ModelFile.State.HELD: "held"
     }
     __KEY_FILE_REMOTE_SIZE = "remote_size"
     __KEY_FILE_LOCAL_SIZE = "local_size"
@@ -62,6 +63,10 @@ class SerializeModel(Serialize):
         ModelFile.ImportStatus.IMPORTED: "imported"
     }
     __KEY_FILE_HOLD_REASON = "hold_reason"
+    __KEY_FILE_STAGED_REASON = "staged_reason"
+    __KEY_FILE_STAGED_SIZE = "staged_size"
+    __KEY_FILE_STAGED_STOPPED = "staged_stopped"
+    __KEY_FILE_HAS_STAGED_COPY = "has_staged_copy"
 
     @staticmethod
     def __model_file_to_json_dict(model_file: ModelFile) -> dict:
@@ -86,6 +91,10 @@ class SerializeModel(Serialize):
         json_dict[SerializeModel.__KEY_FILE_IMPORT_STATUS] = \
             SerializeModel.__VALUES_FILE_IMPORT_STATUS[model_file.import_status]
         json_dict[SerializeModel.__KEY_FILE_HOLD_REASON] = model_file.hold_reason
+        json_dict[SerializeModel.__KEY_FILE_STAGED_REASON] = model_file.staged_reason
+        json_dict[SerializeModel.__KEY_FILE_STAGED_SIZE] = model_file.staged_size
+        json_dict[SerializeModel.__KEY_FILE_STAGED_STOPPED] = model_file.staged_stopped
+        json_dict[SerializeModel.__KEY_FILE_HAS_STAGED_COPY] = model_file.has_staged_copy
         json_dict[SerializeModel.__KEY_FILE_CHILDREN] = list()
         for child in model_file.get_children():
             json_dict[SerializeModel.__KEY_FILE_CHILDREN].append(SerializeModel.__model_file_to_json_dict(child))

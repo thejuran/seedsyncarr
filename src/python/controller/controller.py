@@ -122,6 +122,8 @@ class Controller:
             EXTRACT = 2
             DELETE_LOCAL = 3
             DELETE_REMOTE = 4
+            DELETE_STAGED = 5  # delete an item's staged copy
+            DISMISS_NOTICE = 6  # dismiss an unverified-ownership notice
 
         class Origin(Enum):
             """Who requested the command. AUTO commands re-check the
