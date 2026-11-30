@@ -3,7 +3,7 @@ phase: 131
 reviewers: [codex]
 reviewed_at: 2026-11-29T21:57:37Z
 plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md]
-round: 4
+round: 5
 ---
 
 # Cross-AI Plan Review — Phase 131
@@ -370,4 +370,26 @@ This is a remaining ordinary-use non-pruning case, not a new deletion vulnerabil
 **T-131-84:** Accepting this is reasonable as an explicit owner-approved residual involving externally placed symlinks, but inexpensive defense is available. The existing [publication code](/Users/julianamacbook/seedsyncarr/src/python/controller/extract/dispatch.py:303) already avoids following destination-entry symlinks during merges; the remaining concern includes symlinked output-directory or staging-directory ancestors. Before extraction and publication, reject paths whose resolved destinations escape the configured extraction tree, including staging paths. This reduces exposure without scanning the entire tree, although it does not eliminate concurrent symlink replacement races. Documentation should qualify claims that SeedSyncarr’s own writes are *always* excluded.
 
 **Risk assessment: HIGH**, limited to the remaining systematic non-pruning case above. The completion-race and test-migration revisions are satisfactory; implementation and Linux CI evidence remain outstanding.
+
+
+
+---
+
+## Codex Review — Round 5 (scoped fix-up)
+
+**Focused revision still needed.** The round-4 systematic recovery gap is addressed; two narrower issues remain.
+
+| Round-4 concern | Status | Assessment |
+|---|---|---|
+| HIGH: EXTRACTING masks recovery | **RESOLVED** | Parking now checks extraction requests independently of the state-guard reason. Regressions cover EXTRACTING throughout exhaustion, mixed reasons, and delayed model updates. |
+| LOW: Task 2 verification sequencing | **RESOLVED** | The intermediate command now excludes both controller classes implemented in Task 3. |
+| T-131-84 mitigation suggestion | **PARTIAL** | D-26’s directory-identity checks, containment checkpoints, cleanup protection and regression cases are planned. Residual-risk wording misses one remaining timing window below. |
+
+New issues from this diff:
+
+- **MEDIUM — Request closure between the two pending checks can still strand pruning.** [Plan 10:391–394](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-10-PLAN.md:391) re-reads pending status in `__defer_auto_delete`. On the exhausted firing, a DOWNLOADED release can encounter the extraction guard, then the blocking request closes before that re-read. `extraction_open=False` and `extracting=False`, so it gives up despite this firing having been blocked by extraction. Preserve the extraction observation from the guard as an explicit boolean alongside the current-request check. Add a deterministic regression that closes the request between those reads and verifies rescheduling without another webhook.
+
+- **LOW — Residual documentation excludes swaps during unpacking.** [Plan 08:194](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-08-PLAN.md:194) describes the remaining symlink race only after the second check or during publication. A staging ancestor swapped **after the first check, while unpacking**, can already redirect writes outside the tree; rejection at the second check cannot undo those writes. Plan 06 explicitly acknowledges leaving such writes in place. Include this window in SECURITY.md’s prescribed wording, with the same prerequisites and deletion impact.
+
+**Risk assessment: MEDIUM.** No new HIGH finding under your criteria. This is plan verification only; implementation and Linux CI evidence remain outstanding.
 
