@@ -99,7 +99,7 @@ Plans:
 
 **Wave 5** *(blocked on Wave 4 completion)*
 
-- [ ] 131-05-PLAN.md — Model pipeline marks owned transfers complete and retires, revokes or voids records (local copy gone, sustained absence, abandoned claim), also when the model is unchanged
+- [x] 131-05-PLAN.md — Model pipeline marks owned transfers complete and retires, revokes or voids records (local copy gone, sustained absence, abandoned claim), also when the model is unchanged
 
 **Wave 6** *(blocked on Wave 5 completion)*
 
@@ -169,7 +169,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 5/11 | In Progress|  |
+| 131. Prune Only Transferred Files | 6/11 | In Progress|  |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
