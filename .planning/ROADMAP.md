@@ -170,16 +170,16 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 24 plans (12 waves)
+**Plans:** 5/24 plans executed
 
 Plans:
 **Wave 1**
 
-- [ ] 131.1-01-PLAN.md — A move that cannot replace anything and its support check; staging folders trusted only as app-owned 0700 directories reached by descriptor from the downloads folder; a link-refusing reading of a staged release's files in which any unexpected file is a refusal; the staging folder name
-- [ ] 131.1-02-PLAN.md — Ownership records carry the staging phase, the identities captured before the move and a held reason, validated on load and write; records with staged data are never evicted; the state file can be saved with a required folder sync
-- [ ] 131.1-03-PLAN.md — Held state with its reason and staged size in the model and its serialization, plus whether a staged partial was stopped by the user and whether a staged copy exists at all; safe-publication flag on the server status; the two new command action names
-- [ ] 131.1-04-PLAN.md — Each lftp job gets its own target folder (required), with the same escaping as the remote name; every existing test call moved to the new form
-- [ ] 131.1-06-PLAN.md — Web UI: Held status, eligibility flags (from whether a staged copy exists, not from its measured size), every new string (owner's wording verbatim) and the Held row with its reason shown inline; a restart-interrupted partial shows Pending, a user-stopped one Failed
+- [x] 131.1-01-PLAN.md — A move that cannot replace anything and its support check; staging folders trusted only as app-owned 0700 directories reached by descriptor from the downloads folder; a link-refusing reading of a staged release's files in which any unexpected file is a refusal; the staging folder name
+- [x] 131.1-02-PLAN.md — Ownership records carry the staging phase, the identities captured before the move and a held reason, validated on load and write; records with staged data are never evicted; the state file can be saved with a required folder sync
+- [x] 131.1-03-PLAN.md — Held state with its reason and staged size in the model and its serialization, plus whether a staged partial was stopped by the user and whether a staged copy exists at all; safe-publication flag on the server status; the two new command action names
+- [x] 131.1-04-PLAN.md — Each lftp job gets its own target folder (required), with the same escaping as the remote name; every existing test call moved to the new form
+- [x] 131.1-06-PLAN.md — Web UI: Held status, eligibility flags (from whether a staged copy exists, not from its measured size), every new string (owner's wording verbatim) and the Held row with its reason shown inline; a restart-interrupted partial shows Pending, a user-stopped one Failed
 
 **Wave 2** *(blocked on Wave 1 completion)*
 
