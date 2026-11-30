@@ -2,16 +2,16 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Executing Phase 131 gap closure (waves 11–13 done: plans 12, 14, 15, 13, 17); draft PR #159 open; not merged"
-stopped_at: "Phase 131 gap wave 13 merged (17), post-merge gate green; next wave 14 (131-16)"
-last_updated: "2026-11-30T16:35:14Z"
-last_activity: 2026-11-30 -- Phase 131 gap wave 13 executed (plan 17)
+status: "Phase 131 gap closure executed (17/17 plans); code review + re-verification next; draft PR #159 open; not merged"
+stopped_at: "Phase 131 all gap waves merged (12–17), local gates green; running code review, regression gate and re-verification"
+last_updated: "2026-11-30T16:40:59Z"
+last_activity: 2026-11-30 -- Phase 131 gap closure executed (plans 12–17, waves 11–14)
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 17
-  completed_plans: 16
-  percent: 94
+  completed_plans: 17
+  percent: 100
 ---
 
 # Project State
@@ -25,10 +25,10 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 131 (prune-only-transferred-files) — EXECUTING
-Plan: 16 of 17 complete (gap plan 16 remaining)
-Status: Executing Phase 131 gap closure — waves 11–13 merged (SA-01, WR-01 in-flight + fresh-scan sealing, WR-02, WR-03); unit suite 2467 pass, ruff clean. Draft PR #159 open. Not merged or deployed.
-Last activity: 2026-11-30 -- Phase 131 gap wave 13 executed (plan 17)
+Phase: 131 (prune-only-transferred-files) — VERIFYING
+Plan: 17 of 17 complete
+Status: Phase 131 gap closure executed — SA-01, WR-01 (in-flight + fresh-scan sealing), WR-02, WR-03, SECURITY.md residuals; full local suite 2532 pass / 62 skip (macOS exclusions), ruff clean; Linux-only tests pending PR #159 CI. Not merged or deployed.
+Last activity: 2026-11-30 -- Phase 131 gap closure executed (plans 12–17)
 
 ## Accumulated Context
 
