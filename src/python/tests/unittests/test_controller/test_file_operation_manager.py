@@ -681,6 +681,140 @@ class TestFileOperationManager(unittest.TestCase):
 
         mock_extract.propagate_exception.assert_called_once()
 
+    # --- Staged copy deletion ----------------------------------------------
+    # delete_staged deletes <local_path>/.seedsyncarr-transferring/<id> only,
+    # under the same reservation lifetime as delete_local.
+
+    _STAGED_ID = "0123456789abcdef0123456789abcdef"
+
+    @patch('controller.file_operation_manager.DeleteStagedProcess')
+    @patch('controller.file_operation_manager.ExtractProcess')
+    def test_delete_staged_launches_process_with_staging_root(self, mock_extract_class, mock_staged_class):
+        mock_staged = MagicMock()
+        mock_staged_class.return_value = mock_staged
+        manager = self._make_manager()
+        self.assertTrue(manager.delete_staged(self._STAGED_ID))
+        mock_staged_class.assert_called_once_with(
+            staging_root=os.path.join("/local/path", ".seedsyncarr-transferring"),
+            record_id=self._STAGED_ID
+        )
+        mock_staged.set_multiprocessing_logger.assert_called_once_with(self.mock_mp_logger)
+        mock_staged.start.assert_called_once()
+
+    @patch('controller.file_operation_manager.DeleteStagedProcess')
+    @patch('controller.file_operation_manager.ExtractProcess')
+    def test_delete_staged_holds_reservation_until_child_exits(self, mock_extract_class, mock_staged_class):
+        mock_staged = MagicMock()
+        mock_staged.is_alive.return_value = True
+        mock_staged_class.return_value = mock_staged
+        reservations = RootReservations()
+        token = reservations.acquire("Pack", "delete_staged")
+        on_done = MagicMock()
+        try:
+            manager = self._make_manager()
+            self.assertTrue(manager.delete_staged(self._STAGED_ID, reservation=token, on_done=on_done))
+            self.assertEqual("delete_staged", reservations.holder_of("Pack"))
+
+            manager.cleanup_completed_processes()
+            self.assertEqual("delete_staged", reservations.holder_of("Pack"))
+            on_done.assert_not_called()
+            self.mock_force_local_scan.assert_not_called()
+
+            mock_staged.is_alive.return_value = False
+            manager.cleanup_completed_processes()
+            self.assertIsNone(reservations.holder_of("Pack"))
+            on_done.assert_called_once_with()
+            self.mock_force_local_scan.assert_called_once()
+            mock_staged.propagate_exception.assert_called_once()
+        finally:
+            token.release()
+
+    @patch('controller.file_operation_manager.DeleteStagedProcess')
+    @patch('controller.file_operation_manager.ExtractProcess')
+    def test_delete_staged_runs_on_done_before_release(self, mock_extract_class, mock_staged_class):
+        mock_staged = MagicMock()
+        mock_staged.is_alive.return_value = False
+        mock_staged_class.return_value = mock_staged
+        order = []
+        self.mock_force_local_scan.side_effect = lambda: order.append("scan")
+        reservation = MagicMock()
+        reservation.release.side_effect = lambda: order.append("release")
+        manager = self._make_manager()
+        manager.delete_staged(self._STAGED_ID, reservation=reservation,
+                              on_done=lambda: order.append("on_done"))
+        self.assertEqual([], order)
+        manager.cleanup_completed_processes()
+        self.assertEqual(["scan", "on_done", "release"], order)
+
+    @patch('controller.file_operation_manager.DeleteStagedProcess')
+    @patch('controller.file_operation_manager.ExtractProcess')
+    def test_delete_staged_on_done_failure_still_releases(self, mock_extract_class, mock_staged_class):
+        mock_staged = MagicMock()
+        mock_staged.is_alive.return_value = False
+        mock_staged_class.return_value = mock_staged
+        reservations = RootReservations()
+        token = reservations.acquire("Pack", "delete_staged")
+        try:
+            manager = self._make_manager()
+            manager.delete_staged(self._STAGED_ID, reservation=token,
+                                  on_done=MagicMock(side_effect=RuntimeError("callback failed")))
+            manager.cleanup_completed_processes()
+            self.assertIsNone(reservations.holder_of("Pack"))
+            self.mock_context.logger.getChild.return_value.exception.assert_called()
+        finally:
+            token.release()
+
+    @patch('controller.file_operation_manager.DeleteStagedProcess')
+    @patch('controller.file_operation_manager.ExtractProcess')
+    def test_delete_staged_releases_reservation_when_construction_fails(self, mock_extract_class, mock_staged_class):
+        mock_staged_class.side_effect = RuntimeError("construction failed")
+        reservations = RootReservations()
+        token = reservations.acquire("Pack", "delete_staged")
+        try:
+            manager = self._make_manager()
+            with self.assertRaises(RuntimeError):
+                manager.delete_staged(self._STAGED_ID, reservation=token)
+            self.assertIsNone(reservations.holder_of("Pack"))
+            manager.cleanup_completed_processes()
+            self.mock_force_local_scan.assert_not_called()
+        finally:
+            token.release()
+
+    @patch('controller.file_operation_manager.DeleteStagedProcess')
+    @patch('controller.file_operation_manager.ExtractProcess')
+    def test_delete_staged_releases_reservation_on_launch_failure(self, mock_extract_class, mock_staged_class):
+        mock_staged = MagicMock()
+        mock_staged.start.side_effect = RuntimeError("fork failed")
+        mock_staged_class.return_value = mock_staged
+        reservations = RootReservations()
+        token = reservations.acquire("Pack", "delete_staged")
+        on_done = MagicMock()
+        try:
+            manager = self._make_manager()
+            with self.assertRaises(RuntimeError):
+                manager.delete_staged(self._STAGED_ID, reservation=token, on_done=on_done)
+            self.assertIsNone(reservations.holder_of("Pack"))
+            manager.cleanup_completed_processes()
+            on_done.assert_not_called()
+        finally:
+            token.release()
+
+    @patch('controller.file_operation_manager.DeleteStagedProcess')
+    @patch('controller.file_operation_manager.ExtractProcess')
+    def test_delete_staged_bad_id_refused_before_launch(self, mock_extract_class, mock_staged_class):
+        manager = self._make_manager()
+        for bad in ["", "../x", "A" * 32, "g" * 32, "a" * 31, self._STAGED_ID + "/..", None]:
+            with self.subTest(record_id=bad):
+                reservations = RootReservations()
+                token = reservations.acquire("Pack", "delete_staged")
+                try:
+                    with self.assertRaises(ValueError):
+                        manager.delete_staged(bad, reservation=token)
+                    self.assertIsNone(reservations.holder_of("Pack"))
+                finally:
+                    token.release()
+        mock_staged_class.assert_not_called()
+
 
 class TestDeleteRemoteProcessShellEscaping(unittest.TestCase):
     """Tests that DeleteRemoteProcess uses shlex.quote to escape shell metacharacters."""
