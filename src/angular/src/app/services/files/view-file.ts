@@ -30,6 +30,15 @@ interface IViewFile {
     importStatus: ViewFile.ImportStatus | null;
     // Completion-gate hold reason code (e.g. "still_downloading"), null when not held
     holdReason: string | null;
+    // Held reason code (e.g. "collision"), null when not held
+    stagedReason: string | null;
+    // Measured staged size; null when nothing is staged or it could not be measured
+    stagedSize: number | null;
+    stagedStopped: boolean | null;
+    // Whether the server holds a staged copy of this file
+    hasStagedCopy: boolean | null;
+    isStagedDeletable: boolean | null;
+    isNoticeDismissible: boolean | null;
 }
 
 // Boiler plate code to set up an immutable class
@@ -55,7 +64,13 @@ const DefaultViewFile: IViewFile = {
     remoteCreatedTimestamp: null,
     remoteModifiedTimestamp: null,
     importStatus: null,
-    holdReason: null
+    holdReason: null,
+    stagedReason: null,
+    stagedSize: null,
+    stagedStopped: null,
+    hasStagedCopy: null,
+    isStagedDeletable: null,
+    isNoticeDismissible: null
 };
 const ViewFileRecord = Record(DefaultViewFile);
 
@@ -85,6 +100,12 @@ export class ViewFile extends ViewFileRecord implements IViewFile {
     remoteModifiedTimestamp!: Date | null;
     importStatus!: ViewFile.ImportStatus | null;
     holdReason!: string | null;
+    stagedReason!: string | null;
+    stagedSize!: number | null;
+    stagedStopped!: boolean | null;
+    hasStagedCopy!: boolean | null;
+    isStagedDeletable!: boolean | null;
+    isNoticeDismissible!: boolean | null;
 
     constructor(props: Partial<ViewFile>) {
         super(props);
@@ -100,7 +121,8 @@ export namespace ViewFile {
         STOPPED         = "stopped",
         DELETED         = "deleted",
         EXTRACTING      = "extracting",
-        EXTRACTED       = "extracted"
+        EXTRACTED       = "extracted",
+        HELD            = "held"
     }
 
     export enum ImportStatus {

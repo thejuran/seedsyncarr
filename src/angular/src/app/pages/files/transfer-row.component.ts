@@ -56,6 +56,7 @@ export class TransferRowComponent {
         [ViewFile.Status.EXTRACTED]: "Extracted",
         [ViewFile.Status.DEFAULT]: "\u2014",
         [ViewFile.Status.DELETED]: "Deleted",
+        [ViewFile.Status.HELD]: "Held",
     };
 
     private static readonly BADGE_CLASSES: Record<ViewFile.Status, string> = {
@@ -67,6 +68,7 @@ export class TransferRowComponent {
         [ViewFile.Status.EXTRACTED]: "badge bg-info",
         [ViewFile.Status.DEFAULT]: "badge bg-dark",
         [ViewFile.Status.DELETED]: "badge bg-danger",
+        [ViewFile.Status.HELD]: "badge bg-warning text-dark",
     };
 
     /**
