@@ -87,7 +87,7 @@ Plans:
 
 **Wave 2** *(blocked on Wave 1 completion)*
 
-- [ ] 131-02-PLAN.md — TransferOwnership lifecycle: claim only into an empty destination with its claim time, save result reported, verified completion with identity capture, extraction outputs bound to a complete report of owned input files, retirement (failed-scan time never counts), revocation and voiding of abandoned claims
+- [x] 131-02-PLAN.md — TransferOwnership lifecycle: claim only into an empty destination with its claim time, save result reported, verified completion with identity capture, extraction outputs bound to a complete report of owned input files, retirement (failed-scan time never counts), revocation and voiding of abandoned claims
 
 **Wave 3** *(blocked on Wave 2 completion)*
 
@@ -169,7 +169,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 2/11 | In Progress|  |
+| 131. Prune Only Transferred Files | 3/11 | In Progress|  |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
