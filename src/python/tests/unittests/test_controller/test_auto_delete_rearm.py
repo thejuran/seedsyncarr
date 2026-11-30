@@ -6,6 +6,7 @@ import pytest
 from controller import Controller
 from controller.controller import _AUTO_DELETE_MAX_REARMS
 from model import ModelFile, ModelError
+from tests.unittests.test_controller.ownership_support import seed_owned
 from tests.unittests.test_controller.test_auto_delete import BaseAutoDeleteTestCase
 
 
@@ -22,7 +23,9 @@ class BaseAutoDeleteRearmTestCase(BaseAutoDeleteTestCase):
 
     def setUp(self):
         super().setUp()
+        # The disk mirror comes from BaseAutoDeleteTestCase.setUp.
         self.persist.downloaded_file_names.add(INCIDENT_ROOT)
+        seed_owned(self.persist, INCIDENT_ROOT, is_dir=True)
 
     def _make_file(self, state=ModelFile.State.DOWNLOADED, is_dir=False, children=None):
         mock_file = MagicMock(spec=ModelFile)
@@ -258,6 +261,7 @@ class TestAutoDeleteTerminalSkipsDoNotRearm(BaseAutoDeleteRearmTestCase):
         self._set_model_file(self._make_file(state=ModelFile.State.EXTRACTING))
         self._fire("test_file.mkv")
         self._assert_terminal("test_file.mkv")
+        self.assertIn("DRY-RUN: Would delete local file 'test_file.mkv'", self._info_messages())
 
     def test_file_gone_from_model(self):
         self._rearms()["test_file.mkv"] = 3
@@ -331,6 +335,8 @@ class TestAutoDeleteDeferralShutdown(BaseAutoDeleteRearmTestCase):
         self.assertEqual({}, self._pending())
         self.assertEqual({}, self._rearms())
         self.mock_file_op_manager.delete_local.assert_not_called()
+        # Got past the evidence gate: the deferral step is what stayed silent.
+        self._assert_no_gate_stopped("test_file.mkv")
 
     def test_fire_after_exit_is_noop(self):
         self._set_model_file(self._make_file(state=ModelFile.State.EXTRACTING))
@@ -379,6 +385,7 @@ class TestAutoDeleteSubmittedUnobserved(BaseAutoDeleteRearmTestCase):
         self.mock_file = self._make_file(state=ModelFile.State.DOWNLOADED, is_dir=False)
         self.mock_file.name = INCIDENT_ROOT
         self._set_model_file(self.mock_file)
+        seed_owned(self.persist, INCIDENT_ROOT, is_dir=False)
 
     def test_timer_defers_when_root_submitted_unobserved_and_status_unavailable(self):
         self._fire(INCIDENT_ROOT)
@@ -448,6 +455,7 @@ class TestAutoDeleteRootReservation(BaseAutoDeleteRearmTestCase):
         self.mock_file.remote_size = 1234
         self.mock_file.local_size = 1234
         self._set_model_file(self.mock_file)
+        seed_owned(self.persist, INCIDENT_ROOT, is_dir=False)
         self._captured = []
 
     def tearDown(self):
@@ -611,9 +619,11 @@ class TestAutoDeleteRootReservation(BaseAutoDeleteRearmTestCase):
 
         # Evidence-gate terminal path
         self.persist.downloaded_file_names.discard(INCIDENT_ROOT)
+        self.persist.ownership_remove(INCIDENT_ROOT)
         self._fire(INCIDENT_ROOT)
         self.assertIsNone(reservations.holder_of(INCIDENT_ROOT))
         self.persist.downloaded_file_names.add(INCIDENT_ROOT)
+        seed_owned(self.persist, INCIDENT_ROOT, is_dir=False)
 
         # Shutdown begins mid-callback: the final-commit early return
         shutdown_event = self.controller._Controller__shutdown_event
