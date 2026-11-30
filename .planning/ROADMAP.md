@@ -1,6 +1,6 @@
 # Roadmap: SeedSyncarr
 
-Updated 2026-11-29. Milestone v1.8.2 Pruning and Webhook Trust is active (Phases 131–134, started 2026-11-29; Phase 131 executed on branch gsd/phase-131-prune-only-transferred-files and awaiting verification; Phases 132–134 not started). Milestone v1.8.1 Configuration and Shutdown Correctness shipped 2026-11-29 (Phases 127–130; 1.8.1 published and running on NAS production by digest). Existing implementation must be checked before planning any carried-forward fix.
+Updated 2026-11-29. Milestone v1.8.2 Pruning and Webhook Trust is active (Phases 131–134, started 2026-11-29; Phase 131 executed on branch gsd/phase-131-prune-only-transferred-files, plans 01–11 done, gap-closure plans 12–16 planned and not yet executed; Phases 132–134 not started). Milestone v1.8.1 Configuration and Shutdown Correctness shipped 2026-11-29 (Phases 127–130; 1.8.1 published and running on NAS production by digest). Existing implementation must be checked before planning any carried-forward fix.
 
 ## Milestones
 
@@ -56,7 +56,7 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
 
 **CI gate (every phase):** full Python suite green AND whole-tree `ruff check src/python/` clean (CI runs ruff as a separate gate from pytest, so build-verify must run it on the whole tree, not just touched files); Python `fail_under` ≥ 88 holds; every targeted regression shown to fail before its fix and pass after.
 
-- [ ] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion (11/11 plans executed 2026-11-29; verification human_needed: PR CI, owner ruling on review SA-01)
+- [ ] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion (11/16 plans executed; plans 01–11 executed 2026-11-29; gap-closure plans 12–16 planned 2026-11-29 after the owner rulings on review SA-01 and WR-01..03; PR CI pending)
 - [ ] **Phase 132: Arr-Compatible Webhook Authentication** - Sonarr/Radarr can authenticate import webhooks with credentials they can send, alongside the existing body HMAC, with clear setup and rejection messages
 - [ ] **Phase 133: Startup Failure Visibility** - A web server that cannot start (for example port 8800 in use) says so in the app log and the app shuts down in an orderly way
 - [ ] **Phase 134: Release 1.8.2** - Release gate on the exact image digest, publication with the upgrade notice, and NAS production deploy pinned to that digest
@@ -77,7 +77,7 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
   5. When an imported item is not pruned because it has no transfer record, the app log says so with that reason; a skipped cleanup is never silent
 
 **Scope note:** backlog 999.9 also names a stale comment at `controller.py:31-32` (says a 300 s default safety delay; actual 60 s). Correct it here as a comment-only change; it is not a requirement.
-**Plans**: 11 plans (10 waves)
+**Plans**: 16 plans (13 waves; 131-12 to 131-16 are gap closure)
 
 Plans:
 **Wave 1**
@@ -120,6 +120,20 @@ Plans:
 **Wave 10** *(blocked on Wave 9 completion)*
 
 - [x] 131-09-PLAN.md — Ownership assertions after real transfers (PR CI), audit of the test migration, phase gate and validation sign-off
+
+**Wave 11** *(gap closure; blocked on Wave 10 completion)*
+
+- [ ] 131-12-PLAN.md — A leftover lftp temp file never lets a hand-placed single file be pruned: an empty leftover counts as nothing written (claim voided), and a single-file transfer is not verified complete while a leftover is on disk (review SA-01, blocking)
+- [ ] 131-14-PLAN.md — Extract worker closes the request as failed on any error, so one unexpected error cannot pause pruning until restart (review WR-02)
+- [ ] 131-15-PLAN.md — A refused automatic extraction (busy or too many pending) is retried on a later cycle instead of being lost (review WR-03)
+
+**Wave 12** *(gap closure; blocked on Wave 11 completion)*
+
+- [ ] 131-13-PLAN.md — Completion is verified only after lftp has let go of the release; nothing is completed in a cycle without lftp status (review WR-01)
+
+**Wave 13** *(gap closure; blocked on Wave 12 completion)*
+
+- [ ] 131-16-PLAN.md — SECURITY.md: the two accepted risks (share not mounted at claim time; transfer never verified complete after an early move) and the single-file temp-file rule; gap-closure gate
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
@@ -169,7 +183,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 11/11 | Executed, awaiting verification | - |
+| 131. Prune Only Transferred Files | 11/16 | Gap closure planned | - |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
