@@ -107,7 +107,7 @@ Plans:
 
 **Wave 7** *(blocked on Wave 6 completion)*
 
-- [ ] 131-10-PLAN.md — Extraction and pruning made mutually exclusive for every folder an extraction can write to, until its outputs are recorded; EXTRACT passes the ownership record id
+- [x] 131-10-PLAN.md — Extraction and pruning made mutually exclusive for every folder an extraction can write to, until its outputs are recorded; EXTRACT passes the ownership record id
 
 **Wave 8** *(blocked on Wave 7 completion)*
 
@@ -169,7 +169,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 7/11 | In Progress|  |
+| 131. Prune Only Transferred Files | 8/11 | In Progress|  |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
