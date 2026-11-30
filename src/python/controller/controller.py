@@ -380,6 +380,7 @@ class Controller:
             logger=self.logger,
             completion_gate=self.__completion_gate,
             on_lifecycle_reset=self._on_root_lifecycle_reset,
+            ownership=self.__ownership,
         )
 
         self.__started = False
@@ -680,9 +681,12 @@ class Controller:
         """Forwarding wrapper — logic lives in ModelPipeline.apply_model_diff (D-06/109-03)."""
         return self.__model_pipeline.apply_model_diff(diffs)
 
-    def _build_and_apply_model(self, latest_remote_scan: Optional[ScannerResult]) -> None:
+    def _build_and_apply_model(self,
+                               latest_remote_scan: Optional[ScannerResult],
+                               latest_local_scan: Optional[ScannerResult] = None,
+                               lftp_statuses: Optional[List[LftpJobStatus]] = None) -> None:
         """Forwarding wrapper — logic lives in ModelPipeline.build_and_apply_model (D-06/109-03)."""
-        return self.__model_pipeline.build_and_apply_model(latest_remote_scan)
+        return self.__model_pipeline.build_and_apply_model(latest_remote_scan, latest_local_scan, lftp_statuses)
 
     @staticmethod
     def _should_update_capacity(old: Optional[int], new: Optional[int]) -> bool:
