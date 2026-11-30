@@ -1,176 +1,125 @@
 ---
 phase: 131-prune-only-transferred-files
-reviewed: 2026-11-29T00:00:00Z
+reviewed: 2026-11-30T00:00:00Z
 depth: standard
-files_reviewed: 33
+files_reviewed: 12
 files_reviewed_list:
   - src/python/controller/transfer_ownership.py
-  - src/python/controller/controller_persist.py
+  - src/python/controller/model_pipeline.py
   - src/python/controller/controller.py
   - src/python/controller/command_processor.py
-  - src/python/controller/model_pipeline.py
+  - src/python/controller/extract/dispatch.py
+  - src/python/controller/auto_queue.py
   - src/python/controller/file_operation_manager.py
+  - src/python/controller/controller_persist.py
+  - src/python/controller/extract/extract_process.py
   - src/python/controller/root_reservation.py
   - src/python/controller/webhook_manager.py
-  - src/python/controller/extract/dispatch.py
-  - src/python/controller/extract/extract_process.py
-  - CHANGELOG.md
-  - README.md
-  - SECURITY.md
   - docs/CONFIGURATION.md
-  - src/python/tests/integration/test_controller/test_controller.py
-  - src/python/tests/unittests/test_controller/base.py
-  - src/python/tests/unittests/test_controller/ownership_support.py
-  - src/python/tests/unittests/test_controller/test_ownership_support.py
-  - src/python/tests/unittests/test_controller/test_transfer_ownership.py
-  - src/python/tests/unittests/test_controller/test_prune_ownership.py
-  - src/python/tests/unittests/test_controller/test_prune_ownership_gates.py
-  - src/python/tests/unittests/test_controller/test_controller_persist.py
-  - src/python/tests/unittests/test_controller/test_controller.py
-  - src/python/tests/unittests/test_controller/test_auto_delete.py
-  - src/python/tests/unittests/test_controller/test_auto_delete_rearm.py
-  - src/python/tests/unittests/test_controller/test_import_credit.py
-  - src/python/tests/unittests/test_controller/test_import_ambiguity.py
-  - src/python/tests/unittests/test_controller/test_file_operation_manager.py
-  - src/python/tests/unittests/test_controller/test_root_reservation.py
-  - src/python/tests/unittests/test_controller/test_webhook_manager.py
-  - src/python/tests/unittests/test_controller/test_extract/test_dispatch.py
-  - src/python/tests/unittests/test_controller/test_extract/test_dispatch_staging.py
-  - src/python/tests/unittests/test_controller/test_extract/test_extract_process.py
 findings:
   critical: 0
-  warning: 3
-  info: 4
-  total: 7
+  warning: 1
+  info: 5
+  total: 6
 status: issues_found
 ---
 
-# Phase 131: Code Review Report
+# Phase 131: Code Review Report (gap-closure re-review)
 
-**Reviewed:** 2026-11-29
+**Reviewed:** 2026-11-30
 **Depth:** standard
-**Files Reviewed:** 33
+**Files Reviewed:** 12 production/doc files. The listed tests were read where needed to confirm behaviour.
 **Status:** issues_found
 
 ## Summary
 
-I reviewed the phase diff (`050af3b1..HEAD`) for the ten production modules, the four docs and the listed tests, and checked it against the locked decisions D-01..D-26. The main focus was any path that could delete data that should not be deleted.
+This review replaces the 2026-11-29 report. It focuses on the gap-closure diff `0116d54a..HEAD -- src/` (plans 131-12, 13, 14, 15 and 17): completion evidence in `model_pipeline.py`, the D-27 leftover rule in `transfer_ownership.py`, the worker catch-all in `extract/dispatch.py`, auto-extract retry in `auto_queue.py`, and refusal-log throttling in `file_operation_manager.py` / `controller.py`.
 
-I found **no path that deletes unowned content**. Every way into deletion goes through the same checks: the auto-delete Timer, the webhook arm, arm-on-commit, and the parked-waiter resume. Each one needs a record (`record_reason`), and the content check (`content_reason`) runs under the root reservation and the model lock right before the commit. The content check fails closed on every error, on any missing or mistyped identity field, on symlinks and special files, and on walk errors. Only the claim at transfer start creates records. They are never rebuilt from name/size matches, imports or the legacy list. What gets deleted is still `local_path/root` via `delete_local`, never a path built from a record. Cross-root extraction races are covered: an open "outside" extraction makes every Timer defer, and a parked extraction is registered before any Timer can look. I traced the restart, re-grab (`not_before`, cleared import marks, epoch bump), save-failure and eviction paths, and all of them fail safe.
+**Absolute invariant (no deletion of content SeedSyncarr does not own):** I found **no path that can cause a wrong deletion**. Only one gap change widens what SeedSyncarr may claim: `_destination_is_empty` now treats an empty regular leftover file as empty, so `claim()` returns FRESH in more cases. Everything written after such a claim is written by lftp. A leftover with bytes, a symlink or a special file still counts as content (`lstat`-based). Every other gap change only withholds completion, retires a claim, or retries an extraction, and all of these fail safe. Delete Local and the Timer paths are unchanged.
 
-The three warnings are fail-safe defects in robustness and availability, not deletion bugs. One lets a record be marked complete while lftp is still writing, which leaves a SeedSyncarr transfer permanently unprunable. One lets a crashed extract worker stall all pruning until restart. One is a regression where an auto-extract can be dropped for good. 327 tests in the four core ownership/persist test modules pass locally (`poetry run pytest`).
+**Controller-loop crashes:** none found. The new code in the controller thread (`_note_scan_health`, `_update_release_marks`, AutoQueue callbacks, the `quiet` log switch) has no failure paths that are not handled. Extract worker exceptions are now contained. The extract *process* intake (`ExtractProcess.run_loop`) still lets non-`ExtractDispatchError` exceptions escape, but that brings the whole app down through `propagate_exception`. The app restarts and nothing gets stuck.
+
+**Stuck prune/extract:** WR-02 and WR-03 are closed. The WR-01 fix brings in one new availability problem (WR-01 below). Pruning can be given up for good on every release when the remote scan interval is long compared with `delay_seconds × 24`.
+
+Checks: 537 tests plus 143 subtests pass in the seven gap-relevant unit modules (`poetry run pytest`). `ruff check .` on `src/python` is clean. The convention checker (`gsd-tools verify conventions --check`) reported no findings.
+
+### Status of prior findings
+
+| Prior | Status | Evidence |
+|-------|--------|----------|
+| **WR-01** (completion recorded while lftp still transferring) | **Closed** | `model_pipeline.py:686-726`: `in_flight` is now computed **before** any `mark_complete`. Completion is skipped when status is unavailable or the root is in flight. On top of that, a per-root release mark (`_update_release_marks`, l.584) is set at `_clock_high`, which is at or after this cycle's lftp status poll. Completion then needs a remote scan and a local listing that both *started* after that mark (`_evidence_after_release`, l.569). The local evidence follows the model builder's semantics exactly: `set_local_files` replaces the listing, and `set_active_files` overwrites the entries for its roots (`model_builder.py:42-52`). That is mirrored by `_active_scan_started` being cleared on a local result and set per root on an active result. `note_transfer_submitted` (wired at `controller.py:417`, called only after a real `lftp_manager.queue`, `command_processor.py:279-280`) drops the mark, so a job that starts and ends between polls cannot be sealed from a pre-submission listing. Commands run before `update_model` on the same thread (`controller.py:485-486`), so there is no ordering race. Side effect: see the new WR-01. |
+| **WR-02** (crashed extract worker leaves request open forever) | **Closed** | `dispatch.py:301-303` catches `Exception` and marks the task failed. The listener block after `finally` then always sends `extract_failed` + `extract_request_closed` for a failed task. The inner `except Exception` (l.282) discards staging output before re-raising. `__discard_staged_output` checks containment before `rmtree`, and anything it raises (for example from `__list_staged_output`) is caught by the outer handler. `__remove_task_staging` swallows `OSError`. The "stale waiter" backstop the prior review suggested was not implemented. It is no longer needed for the worker-thread case. |
+| **WR-03** (refused auto-extract lost forever) | **Closed** | `auto_queue.py:427-489, 498-540`: each auto EXTRACT carries `_AutoExtractCallback`. A 409/503 refusal puts the name in `__extract_retry`, and it is re-sent with exponential backoff (5 s up to 300 s) while the item still passes `extract_accept` and the patterns. Any other refusal, acceptance, or the item leaving the model or the DOWNLOADED state forgets it. Callbacks run in `Controller.__process_commands`, which runs on the same thread as `AutoQueue.process` (`controller_job.py:36-37`), so the claim that no lock is needed holds. `__filter_candidates` de-duplicates by name. Repeat refusals are logged at DEBUG through `Command.quiet` (`controller.py:1807-1812`). |
+| **SA-01** (stopped single-file transfer with `.lftp` temp + hand-placed final becomes prunable) | **Closed per D-27** | `mark_complete` refuses a single-file record while any leftover (`X.lftp`, `X.lftp.lftp-pget-status`, `X.lftp-pget-status`) exists, whatever its size (`transfer_ownership.py:503-524`). Reconcile step 1b (l.1065-1078) retires the claim after two consecutive checks that show final + leftover with lftp status available and no job. The strikes dict is rebuilt on every reconcile, so a cycle without status breaks the run. Step 1 (l.1045) now also voids an empty-temp-only destination (scanner `local_size == 0`, file records only, judged by the record's own `is_dir`). `mark_complete` runs before `reconcile` in each cycle but cannot seal while the leftover is present, so the retire always wins. The remaining window (someone deletes the leftover and places a copy between two checks) is documented in SECURITY.md residual 1. The stray-status-file cost is residual 6, and the owner accepted it in D-27. |
+| SA-02, SA-03 | Accepted by owner (D-27 note) | Documented as SECURITY.md residual 6 and residual 1 (fourth case). Not re-raised. |
+| IN-01..IN-04 | Still open | Not in gap scope. Carried forward below as IN-02..IN-05. |
 
 ## Narrative Findings (AI reviewer)
 
 ## Warnings
 
-### WR-01: Completion can be recorded while lftp is still transferring the root (no in-flight exclusion)
+### WR-01: The completion-evidence wait now depends on the remote scan interval, but the prune retry budget is a fixed 24 × `delay_seconds`, so some configurations give up pruning on most releases
 
-**File:** `src/python/controller/model_pipeline.py:500-560`, `src/python/controller/model_pipeline.py:564-590`
-**Issue:** `_collect_ownership_observations` picks any incomplete owned root whose model state is DOWNLOADED/EXTRACTED. `_apply_ownership_observations` then calls `mark_complete` (line 581) **before** it computes `in_flight` (line 588), and it never checks lftp's job list or `submitted_unobserved_file_names()`. This codebase already documents (XFER-02, the DEL-01 guard in `controller.py:1652-1662`) that the model can keep showing a stale DOWNLOADED state after a QUEUE until lftp status catches up.
+**File:** `src/python/controller/model_pipeline.py:569-582,718-722`; `src/python/controller/controller.py:1426-1446` (`_AUTO_DELETE_MAX_REARMS = 24`, `controller.py:38`); `docs/CONFIGURATION.md:111,171`
+**Issue:** Before this gap closure, a record was sealed in the first cycle the model showed DOWNLOADED, which took roughly one local scan interval (10 s by default). Now it also needs a **remote** scan that *started* after the release mark. That takes up to `interval_ms_remote_scan` + the remote scan's duration, plus the cycle in which the mark is set (a scan arriving in that cycle never counts, because the mark is raised to "now" first). While the record is incomplete, the Timer path gets `REASON_INCOMPLETE` (a transient reason) and spends one of its 24 re-arms each `delay_seconds` (`controller.py:1741-1746` → `__defer_auto_delete`). When they run out, the root gets the "Auto-delete given up" warning. Only a new import webhook re-arms it, and for an imported release none comes. The extraction-waiter parking does not apply to this reason.
 
-Here is the concrete case. The user runs Delete Local (or a prune finishes) and the item is re-queued in a following cycle. `claim()` sees an empty disk and returns FRESH. The stale local scan still lists the old children as DOWNLOADED, so the same cycle's `mark_complete` stats the old `rel_paths`:
-- Usually it fails and logs a misleading WARNING ("Could not verify the transferred files…").
-- If every file in the stale listing is already back at its final name while lftp is still mirroring files the stale listing lacks (for example a release that grew on the seedbox), the record is marked complete with a subset of the files.
-
-A complete record is never re-verified (D-22). The rest of lftp's files are then "unowned content" and become a **terminal** skip, so SeedSyncarr's own transfer stays unprunable for good (a PRUNE-07/D-16 regression). This is fail-safe: nothing is wrongly deleted.
-**Fix:** Compute the in-flight set first and skip completion for anything lftp is still working on. Skip all completions when status is unavailable:
+The budget therefore runs out whenever `interval_ms_remote_scan / 1000 + remote scan duration` is larger than about `24 × delay_seconds`, counted from the import webhook. Sonarr/Radarr often import as soon as the final file names appear, before or right at lftp release. With defaults (30 s vs 24 min) this is fine. With an ordinary user choice it is not. For example, `interval_ms_remote_scan = 300000` (5-minute seedbox scans to reduce load) with `delay_seconds = 10` gives a 4-minute budget against a wait of 5 minutes or more. Pruning is then given up for nearly every release and the local copies pile up. Nothing is deleted wrongly, but the feature stops working and only per-release warnings show it. SECURITY.md residual 6 mentions that retries "can also run out when seeing the transfer as finished takes longer than usual". This case is not unusual: it is systematic and set by configuration, and neither `delay_seconds` nor `interval_ms_remote_scan` in CONFIGURATION.md says anything about the coupling.
+**Fix:** Recommended: do not spend the budget while completion is only waiting for fresh scan evidence. Park the root the same way extraction waiters are parked, and resume it when the record is sealed. `_apply_ownership_observations` already knows the moment (`completed = True`). Have it notify the controller, which reschedules parked roots, just as `__resume_extraction_blocked_auto_deletes` does:
 ```python
-if lftp_statuses is None:
-    in_flight = None
-else:
-    in_flight = {status.name for status in lftp_statuses}
-    in_flight.update(self._lftp_manager.submitted_unobserved_file_names())
-completed = False
-for name, rel_paths in candidates:
-    if in_flight is None or name in in_flight:
-        continue  # completion is only verified once lftp has let go of the root
-    if self._ownership.mark_complete(name, rel_paths):
-        completed = True
+# model_pipeline._apply_ownership_observations
+if self._ownership.mark_complete(name, rel_paths):
+    completed = True
+    self._release_marks.pop(name, None)
+    sealed.append(name)
+...
+if sealed and self._on_records_sealed is not None:
+    self._on_records_sealed(sealed)   # Controller re-arms roots parked on REASON_INCOMPLETE
 ```
-Add a regression test: FRESH claim, then a stale DOWNLOADED model with the root submitted-unobserved, then `mark_complete` is not called.
-
-### WR-02: A crashed extract worker leaves its request open forever, and pruning stalls everywhere until restart
-
-**File:** `src/python/controller/extract/dispatch.py:259-292`, `src/python/controller/extract/extract.py:49-61`, `src/python/controller/file_operation_manager.py:395-410`
-**Issue:** The worker loop catches only `ExtractError`. `Extract.extract_archive` turns only `FileNotFoundError` and `PatoolError` into `ExtractError`. Any other `OSError` (for example `PermissionError` from `os.makedirs(out_dir_path)` on a NAS volume with wrong ownership) escapes `__worker`. The `finally` pops the task, but no listener is told, so neither `extract_completed` nor `extract_request_closed` is sent. The request number stays in `FileOperationManager.__extract_open` forever. If that request was an "outside" one (a single-file archive in SAME scope, or any extraction in OVERLAP/unknown scope), `is_extraction_pending()` returns True for **every** root. Every auto-delete then defers, uses its 24 re-arms, and is parked in `__auto_delete_extraction_waiters` with no end until the process restarts. The only log is the one-time "paused … rescheduled when the extraction ends" INFO, and the extraction never ends.
-
-The worker dying is a pre-existing weakness. What this phase adds is that one crash now silently stops all pruning. This is fail-safe (nothing is deleted), but the feature stops working with no actionable signal.
-**Fix:** In the worker, treat any unexpected exception as a failed task so the request is always closed:
-```python
-except ExtractError:
-    self.logger.exception("Caught an extraction error")
-    completed = False
-except Exception:
-    self.logger.exception("Unexpected error during extraction")
-    completed = False
-```
-As a backstop, consider logging a WARNING when a parked waiter has been blocked for longer than some bound, naming the open extraction.
-
-### WR-03: EXTRACT now returns 409/503 for auto-extract too, and auto-extract is edge-triggered, so the extraction is lost
-
-**File:** `src/python/controller/command_processor.py:327-339`, `src/python/controller/auto_queue.py:375-421`
-**Issue:** Before this phase `_handle_extract` had no reservation and no table limit. It now refuses with 409 when the root's reservation is held and with 503 when 1000 requests are open, whatever the command's origin. The class docstring says a held root is "skipped quietly for an AUTO one". But `AutoQueue` creates EXTRACT commands with no origin (`auto_queue.py:420`), and it creates them only on the transition into DOWNLOADED (`auto_queue.py:383-387`). A refused auto-extract is never retried. The release stays unextracted, so Sonarr/Radarr cannot import a rar-only release until the user extracts it by hand. The collision is rare (it needs the same root's reservation to be held at that moment, or a backlog of 1000), but when it happens it is permanent and only shows as a generic "Command failed" warning.
-**Fix:** Either retry refused auto-extracts (keep them in AutoQueue's candidate list until a command succeeds), or have FileOperationManager park a request whose reservation is busy instead of refusing it, the same way it parks "outside" extractions. At minimum, mark auto-extract commands `origin=AUTO` and log a WARNING that says the release will not be extracted automatically.
+In `__defer_auto_delete`, park instead of giving up when the last reason is `"ownership not verifiable yet: " + REASON_INCOMPLETE` and the record is incomplete (bounded by the same `_AUTO_DELETE_MAX_EXTRACTION_WAITERS` cap). At minimum, document in CONFIGURATION.md (`delay_seconds` and `interval_ms_remote_scan`) that `24 × delay_seconds` must be well above the remote scan interval, and add "transfer not yet verified complete" to the listed deferral reasons. Also log a WARNING (not DEBUG, `model_pipeline.py:719`) the first time a root's completion has waited longer than one remote interval.
 
 ## Info
 
-### IN-01: Unused ownership query API
+### IN-01: The refusal-log memo in FileOperationManager never forgets items that leave without being accepted
 
-**File:** `src/python/controller/transfer_ownership.py:370-376`, `src/python/controller/controller_persist.py:385-388`
-**Issue:** `TransferOwnership.has_record`, `TransferOwnership.is_complete` and `ControllerPersist.ownership_roots` have no production callers. Dead public API on a safety boundary invites a future caller to use the wrong check (for example `has_record` where `content_reason` is needed).
+**File:** `src/python/controller/file_operation_manager.py:126-131,318-336`
+**Issue:** `__extract_refusal_logged` shrinks only when the same name is later accepted (l.332), or on `stop()`. A name refused while the table was full that then leaves the model (deleted or pruned before it was ever accepted) stays in the set for the life of the process. After enough such names (1000, across several table-full episodes over a long uptime), `__extract_refusal_overflow` can no longer reset (l.333). The first refusal of every new item is then logged only at DEBUG, and the one aggregate WARNING may be months old. Logging only; AutoQueue still writes its own INFO line.
+**Fix:** Discard the name when it leaves the model (for example from the same lifecycle-reset hook the pipeline already calls), or clear the set whenever the open table drops below the cap.
+
+### IN-02 (carried, prior IN-01): Unused ownership query API
+
+**File:** `src/python/controller/transfer_ownership.py:408-415`, `src/python/controller/controller_persist.py:385`
+**Issue:** `has_record`, `is_complete` and `ownership_roots` still have no production callers. Dead public API on a safety boundary invites the wrong check later.
 **Fix:** Remove them, or mark them test-only.
 
-### IN-02: Ownership validation rules are duplicated across two modules, plus a duplicated docstring
+### IN-03 (carried, prior IN-02): Ownership validation rules duplicated across modules
 
-**File:** `src/python/controller/transfer_ownership.py:86-88,145-149,388-418`, `src/python/controller/controller_persist.py:145-185`
-**Issue:** `_is_int` and the relative-path rule (`_clean_rel` vs `_valid_ownership_entry`) are written twice. The store's rule and the class's rule must stay identical, otherwise an entry the class accepts could be dropped on reload, or the other way round. The `_identity_matches` docstring also says the D-23 policy twice in two paragraphs.
-**Fix:** Have `TransferOwnership` call `ControllerPersist._valid_ownership_entry` / `_is_int` (or move both into a shared helper). Remove the second docstring paragraph.
+**File:** `src/python/controller/transfer_ownership.py:87,146`, `src/python/controller/controller_persist.py:151-185`
+**Issue:** `_is_int` and the relative-path rule (`_clean_rel` vs `_valid_ownership_entry`) are still written twice. If they drift, an accepted entry can be dropped on reload.
+**Fix:** Share one helper.
 
-### IN-03: Dry-run verdict skips the lifecycle and extraction guards, so it can disagree with a real run
+### IN-04 (carried, prior IN-03): Dry-run verdict skips the lifecycle and extraction guards
 
-**File:** `src/python/controller/controller.py:1627-1636`
-**Issue:** Dry-run returns before the state guard, the submitted-unobserved guard and the extraction guard. During an extraction it can log a terminal "unowned content" skip for outputs that are not on the record yet (a real run would defer). For a complete root that a follow-up transfer is still writing, it can log "DRY-RUN: Would delete" (a real run would defer, then refuse). This is intended ("never defers"), but users rely on dry-run to preview real behaviour.
-**Fix:** Run the same guards first. When one would defer, log "DRY-RUN: would wait: <reason>" instead of a content verdict.
+**File:** `src/python/controller/controller.py:1638-1647`
+**Issue:** This is unchanged, but the gap closure makes it more visible. Because completion now waits for fresh remote evidence, a dry-run firing shortly after import usually logs a terminal-looking skip for "transfer not verified complete", where a real run would defer. Users previewing pruning in dry-run see "would not delete" for releases that a real run would prune.
+**Fix:** When `content_reason` returns a reason in `TRANSIENT_REASONS`, log "DRY-RUN: would wait: <reason>" and defer, instead of `log_skip` + clear.
 
-### IN-04: Abandoned-claim voiding treats an empty (possibly unmounted) downloads folder as evidence
+### IN-05 (carried, prior IN-04): Abandoned-claim voiding treats an empty (possibly unmounted) downloads folder as evidence
 
-**File:** `src/python/controller/transfer_ownership.py:946-955,1012-1037`
-**Issue:** D-21 says an empty listing cannot be told apart from an unmounted share, yet `void_abandoned_at_startup` and reconcile step 1 void every incomplete record whose destination is empty. That includes the case where the share is not mounted yet at container start, because `_local_folder_present` only checks `isdir` of the mount point. This is fail-safe, but SeedSyncarr's own interrupted transfers lose eligibility (PRUNE-07) after a restart with a late mount. Only an INFO "retired" line is logged.
-**Fix:** Skip voiding when the downloads folder is completely empty (match the `local_listing_nonempty` condition used for D-18), or say so in the docs.
+**File:** `src/python/controller/transfer_ownership.py:962-965,1045-1055,1135-1160`
+**Issue:** `_local_folder_present` only checks `isdir` of the mount point. With a late-mounting share at startup, interrupted transfers of SeedSyncarr's own are voided and lose eligibility. Fail-safe. Step 1's new `local_size == 0` allowance does not change this.
+**Fix:** Require `local_listing_nonempty` (as D-18 does) before voiding, or document it.
 
 ## Set aside (needs ruling)
 
-### SA-01: A stopped single-file transfer that leaves a `.lftp` temp keeps its claim, so a hand-placed copy becomes prunable
+### SA-01: Wall-clock evidence makes any backward clock step stall all completions for the size of the step
 
-**Where:** `src/python/controller/transfer_ownership.py:181-211,946-955`; `content_reason` for file roots at `transfer_ownership.py:764-768`
-**Why excluded:** `_destination_is_empty` deliberately counts a leftover `name.lftp` / pget-status file as content, and that is pinned by `test_abandoned_claim_kept_with_lftp_temp_file`. SECURITY.md residual 1 covers "SeedSyncarr wrote part of a file … and a person or another tool finished the file". It does not clearly cover a 0-byte temp next to a separately hand-placed final file. For a file root, the prune check stats only the root path and ignores the leftover temp.
-**Effect if left as is:** Queue a single file, stop it right away (a 0-byte `.lftp` is left), copy the file in by hand, an import arrives, and SeedSyncarr prunes the hand-placed copy. This is the D-20 regression scenario with a temp file left behind. Directory roots are protected, because the leftover temp inside the folder is unowned content.
-**Needs:** Owner ruling: should a 0-byte temp count as "nothing it wrote is on disk" for D-20, or is this an accepted residual to state in SECURITY.md?
-
-### SA-02: Completion depends only on the model reaching DOWNLOADED/EXTRACTED
-
-**Where:** `src/python/controller/model_pipeline.py:500-530`
-**Why excluded:** Whether the importer in this setup can move (not hardlink/copy) a child out before SeedSyncarr sees the root as DOWNLOADED depends on the deployment. The legacy list has an import-evidence commit for this race (incident 2026-10-09). Ownership completion has nothing equivalent.
-**Effect if left as is:** If it happens, the record stays incomplete, the Timer defers on "transfer not verified complete" 24 times and gives up. Leftovers in the folder stay for good (fail-safe, eligibility loss).
-**Needs:** Ruling: accept and document, or defer.
-
-### SA-03: A claim made while the share is unmounted
-
-**Where:** `src/python/controller/transfer_ownership.py:181-211`
-**Why excluded:** This needs the share to change between unmounted and mounted while the app is running.
-**Effect if left as is:** A FRESH claim against an empty mount point. If the real share is mounted later with a same-named pre-existing copy and the transfer is not voided first, completion records the foreign copy as owned.
-**Needs:** Ruling: accept as a residual (add it to SECURITY.md residual 1) or defer.
-
-### SA-04: Convention tool output
-
-**Where:** `src/python/controller/controller.py:1`
-**Why excluded:** `gsd-tools verify conventions` reported "file name casing is camel (controller)". That is a false positive: `controller.py` is already snake case, and this rule pack targets JS/TS. Not counted.
-**Effect if left as is:** None.
-**Needs:** None (tooling noise).
+**Where:** `src/python/controller/model_pipeline.py:103-110,540,557-567`; scanner stamps at `src/python/controller/scan/scanner_process.py:86`
+**Why excluded:** SECURITY.md residual 6 already accepts that retries can run out "around a daylight-saving clock change", and the code comment accepts clock steps. Under the review instructions this is an accepted risk, not a finding.
+**Effect if left as is:** `_clock_high` only ever rises. After a fall-back or an NTP backward correction of D, every completion waits about D, silently (the wait is logged at DEBUG), and releases imported during that time are given up (see WR-01). The cause is naive local `datetime.now()` on both sides. `time.monotonic()` uses CLOCK_MONOTONIC on Linux, which all processes on the host share. Stamping scans with it (or using UTC epoch values) would remove the DST case completely at low cost.
+**Needs:** Owner ruling: keep it as an accepted residual, or take the small change to monotonic stamps and drop the DST sentence from residual 6.
 
 ---
 
-_Reviewed: 2026-11-29_
+_Reviewed: 2026-11-30_
 _Reviewer: Claude (bm-code-reviewer)_
 _Depth: standard_
