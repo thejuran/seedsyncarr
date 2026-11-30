@@ -2,8 +2,8 @@
 phase: 131
 reviewers: [codex]
 reviewed_at: 2026-11-29T21:57:37Z
-plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md, 131-12-PLAN.md, 131-13-PLAN.md, 131-14-PLAN.md, 131-15-PLAN.md, 131-16-PLAN.md, 131-17-PLAN.md, 131-18-PLAN.md, 131-19-PLAN.md]
-round: 7
+plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md, 131-12-PLAN.md, 131-13-PLAN.md, 131-14-PLAN.md, 131-15-PLAN.md, 131-16-PLAN.md, 131-17-PLAN.md, 131-18-PLAN.md, 131-19-PLAN.md, 131-20-PLAN.md, 131-21-PLAN.md]
+round: 8
 ---
 
 # Cross-AI Plan Review — Phase 131
@@ -668,3 +668,89 @@ Reviewer: Codex (`codex exec --skip-git-repo-check --sandbox read-only`), run in
 ### Risk Assessment
 
 **Overall: HIGH.** The ordinary empty-folder fix is well targeted, but bounded traversal currently leaves an explicitly required empty-folder case capable of sealing and deleting hand-placed content.
+
+## Gap Codex Review — Round 6 (after revision 1: plans 131-18 revised, 131-20/131-21 new for D-29, 131-19 rewritten; commit 38cab9f0)
+
+### Summary
+
+**Revise 131-20 and 131-21 before execution.** Revised 131-18 addresses the round-5 findings, but the proposed write-evidence mechanism still permits hand-placed files to become owned. Several window transitions also admit time when no transfer was running.
+
+This was a read-only static review. No files were modified or tests executed.
+
+| Round-5 concern | Status | Assessment |
+|---|---|---|
+| **HIGH:** walk-limit exhaustion preserves deletion authority | **Resolved at plan level** | Exhaustion now voids abandoned claims but refuses fresh claims. Depth-33 and 1,001-sibling end-to-end regressions are specified. |
+| **MEDIUM:** pathname traversal follows a substituted symlink | **Resolved at plan level** | Descriptor-relative, directory-only, no-follow opens replace pathname descent; substitution tests and a mutation check are required. |
+| **MEDIUM:** resume tests omit production state transitions | **Resolved at plan level** | The revised lifecycle test covers submitted-unobserved → listed → released → fresh scans, asserting the same ownership ID and eventual pruning. |
+
+These resolutions still require implementation evidence.
+
+### Strengths
+
+- **131-18 targets the actual gap:** scanner directory sizes sum their children (`src/python/system/scanner.py:118`), and reconciliation will now probe directory claims at size zero.
+- The bounded walk distinguishes uncertainty from verified emptiness. Budget exhaustion cannot grant a fresh claim; ordinary zero-byte files, links, special files and probe errors remain content.
+- Startup closure at the **last persisted window end**, rather than restart time, is conservative. A crash can lose recent transfer evidence without inherently expanding ownership.
+- Extraction outputs retain a separate provenance check. `_record_extracted` validates source ownership and identities, then checks current folder contents (`src/python/controller/transfer_ownership.py:727`, `:748`). Excluding a foreign archive from `files` should prevent its outputs gaining ownership through that route.
+- Linux temp-file rename is compatible with the proposed timestamp check: lftp calls `rename()` before marking its local copy done, and ext4 updates the renamed inode’s ctime. Preserving the remote mtime therefore does not preserve an old ctime. This supports the normal-transfer case, not writer attribution. [lftp source](https://raw.githubusercontent.com/lavv17/lftp/master/src/FileCopy.cc), [Linux ext4 source](https://raw.githubusercontent.com/torvalds/linux/master/fs/ext4/namei.c)
+- Real model/scanner fixtures, behavioral RED requirements and mutation checks materially strengthen the verification plan.
+
+### Concerns
+
+- **HIGH — 131-21 / 131-19: ctime establishes a metadata-change time, not that SeedSyncarr wrote the file.**
+
+  Concrete scenario: a folder claim survives because it contains partial data. Someone copies `e2.mkv` into it while stopped. During a later session transferring another member, an importer hardlinks `e2.mkv`, or a permissions operation changes its mode. Its ctime now falls inside a transfer window although SeedSyncarr never wrote its contents. Completion records it; subsequent identity checks accept that newly recorded identity.
+
+  The proposal explicitly admits any in-window ctime (`131-21-PLAN.md:205`, `:207`, `:211`). Existing completion captures current identities (`src/python/controller/transfer_ownership.py:525`), which the proposal filters but does not otherwise establish provenance for. Linux ctime changes for link-count, ownership and permission changes as well as writes. [Linux inode documentation](https://www.man7.org/linux/man-pages/man7/inode.7.html)
+
+  More directly, `131-21` explicitly accepts concurrent hand copies as T-131-145. That conflicts with the absolute invariant in this review request. D-29’s suggested timestamp approach does not make that attribution valid. The proposed SECURITY.md assertion that copies placed outside transfer periods are protected (`131-19-PLAN.md:118`) also misses subsequent metadata changes.
+
+- **HIGH — 131-20: idle observations can leave a window open until a later scan, swallowing an abandoned interval.**
+
+  Concrete scenario: stop a partial folder transfer; subsequent controller cycles receive successful empty lftp statuses but no new scans and no model changes. Copy a matching file into the folder during that idle interval. On the next scan-bearing cycle, `note_released` closes the window at the current time, placing the hand copy inside it.
+
+  Evidence: `src/python/controller/model_pipeline.py:512` returns before `_apply_ownership_observations`; release marks are updated only inside that later method (`:692`). The plan moves **in-flight touches** before the return (`131-20-PLAN.md:249`) but leaves **release closure** at `_update_release_marks` (`:250`).
+
+  Requeueing before that scan is worse: `ownership_window_open` is a no-op while already open (`131-20-PLAN.md:237`), so separate sessions become one continuous interval. The proposed no-scan test covers extending an active window, not closing an idle one.
+
+- **HIGH — 131-20: the 64-window cap is bypassed by the next in-flight observation.**
+
+  Concrete scenario: an incomplete record has 64 closed sessions. A hand copy arrives during the following idle interval. Submission 65 correctly refuses a new window and warns that later files will not be recorded. The next listed-job observation calls `ownership_window_touch`, which extends and reopens window 64. The hand copy now falls within that expanded window.
+
+  Evidence: `131-20-PLAN.md:237` makes `touch` reopen any nonempty window list, even when closed; `:241` handles cap refusal only in `note_submitted`; `:242` subsequently touches every incomplete in-flight record. Production supplies listed names and submitted-unobserved names (`src/python/controller/model_pipeline.py:690`).
+
+  This contradicts both the cap’s fail-closed promise and the per-session isolation requirement. Testing the refusal and warning without the following status cycle misses the failure.
+
+- **MEDIUM — 131-19 / 131-21: the prescribed documentation omits authorization intervals the implementation deliberately admits.**
+
+  `_in_window` accepts **five seconds before the start**, not just after the end (`131-21-PLAN.md:207`). Thus a hand copy placed shortly before a resume can qualify without being touched during that resume. Similarly, startup closure does not prevent a downtime copy within five seconds of the saved endpoint from qualifying.
+
+  Yet `131-19-PLAN.md:118` promises protection for copies placed before transfer or during downtime and describes slack only after transfer. Its clock description also omits the forward-then-backward case explicitly accepted in `131-20-PLAN.md:292`: retaining the maximum endpoint can leave a future authorization interval after release.
+
+  These are D-29 window/documentation issues, separate from the excluded scan-clock monotonic question. The existing SECURITY.md is necessarily pre-change; its prescribed replacement does not accurately describe the proposed behavior.
+
+- **MEDIUM — 131-21: the tests prove timestamp classification more strongly than production provenance and persistence.**
+
+  The negative controller cases assign artificial ctimes an hour away (`131-21-PLAN.md:135`), and the hardlink case changes the timestamp seam rather than creating a hardlink (`:142`). Restart cases rebuild against the same in-memory store (`:140`, `:171`), not a saved snapshot with unsaved updates discarded.
+
+  Existing fixtures feed scan results directly (`src/python/tests/unittests/test_controller/test_prune_ownership_gates.py:1047`); the lifecycle helper defaults to `changed=True` (`test_prune_ownership.py:674`). Those choices can conceal the idle-without-scans failure above.
+
+  The sighting mechanism reasonably preserves a genuine download through a later hardlink operation, while losing that sighting on restart fails conservatively. However, the specified tests do not establish actual hardlink behavior, crash persistence boundaries, or rejection of a foreign file whose ctime changes during a resume.
+
+### Suggestions
+
+1. **Resolve writer attribution first.** Under the absolute invariant, ctime can corroborate transfer evidence but cannot be its sole source. Consider per-file evidence tied to SeedSyncarr-created temporary files and their completion, or isolated transfer staging. Do not silently convert concurrent foreign writes into an accepted residual.
+2. Process successful idle status observations before the no-scan early return. Preserve separate sessions even when scans are delayed.
+3. Make cap exhaustion persistent and fail closed. A subsequent touch must not reopen the previous session or bridge idle time.
+4. Add production-sequence regressions for:
+   - Idle status cycles with no scans, followed by hand copy and resume.
+   - Session 65 followed by submitted/listed/released observations.
+   - A real hardlink or chmod on a foreign file during another member’s transfer.
+   - Crash recovery from serialized state that excludes the latest in-memory updates.
+   - Rejected foreign extraction sources, including pending extraction applied after completion.
+5. Rewrite SECURITY.md from the final behavior, including both slack boundaries and the D-29 clock-step consequences. Keep Linux/NAS evidence explicitly pending.
+
+### Risk Assessment
+
+**Overall: HIGH.**
+
+131-18 is substantially improved and closes the reviewed bounded-walk variants. The remaining blockers are in ownership authorization: ctime alone admits foreign files, and the proposed window lifecycle can classify idle periods as transfer time. Those issues must be resolved before the plans can support the stated fail-safe invariant.
