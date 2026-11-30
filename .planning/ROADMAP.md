@@ -179,7 +179,8 @@ Plans:
   2. On the sandbox, against the exact release image digest: hand-placed files survive a legitimate import webhook and a forged one (rejected when authentication is enabled; not pruned when it is disabled), and an item SeedSyncarr transferred is still pruned after import
   3. On the same digest: webhook authentication works end to end with real Sonarr and real Radarr, and a port-in-use startup failure appears in the app log and the app shuts down in an orderly way
   4. 1.8.2 is published to GHCR, GitHub and PyPI, with release notes that include the upgrade notice (pre-upgrade files need a one-time manual cleanup, and why)
-  5. NAS production is deployed using the **exact smoke-tested image digest** (pinned `:1.8.2@sha256:…`), followed by a successful post-deploy scan and owner confirmation
+  5. (Release gate carried from Phase 131 gap closure, owner decision D-27) On the NAS sandbox, against the release image: a large single-file transfer that lftp splits into segments is stopped, resumed and completed; afterwards no `name.lftp` or `name.lftp.lftp-pget-status` file remains next to it, the item is logged as verified complete, and it is pruned after import. If lftp leaves a status file, large single-file downloads would never be auto-pruned, so this blocks the 1.8.2 tag
+  6. NAS production is deployed using the **exact smoke-tested image digest** (pinned `:1.8.2@sha256:…`), followed by a successful post-deploy scan and owner confirmation
 
 **Plans**: TBD
 

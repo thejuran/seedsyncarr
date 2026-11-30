@@ -2,16 +2,16 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Phase 131 executed — draft PR #159 open, in review; gap closure (SA-01, WR-01..03) pending; not merged"
-stopped_at: "Phase 131 executed; owner ruled gap closure for SA-01 + WR-01..03; next /bm:plan-phase 131 --gaps"
-last_updated: "2026-11-30T03:51:35Z"
-last_activity: 2026-11-29 -- Phase 131 executed; code review and verification run
+status: "Phase 131 gap closure planned (plans 12–17); draft PR #159 open; not merged"
+stopped_at: "Phase 131 gap-closure plans 12–17 planned and reviewed; next /bm:execute-phase 131 --gaps-only"
+last_updated: "2026-11-30T15:55:43Z"
+last_activity: 2026-11-30 -- Phase 131 gap closure planned (6 plans, waves 11–14)
 progress:
   total_phases: 5
   completed_phases: 0
-  total_plans: 11
+  total_plans: 17
   completed_plans: 11
-  percent: 100
+  percent: 65
 ---
 
 # Project State
@@ -26,13 +26,15 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 131 (prune-only-transferred-files) — VERIFYING
-Plan: 11 of 11 complete
-Status: Phase 131 executed — draft PR #159 open, in review. Owner ruled gap closure: fix SA-01 (blocking) and WR-01..03; SA-02/SA-03 accepted as SECURITY.md residual risks. Not merged or deployed.
-Last activity: 2026-11-29 -- Phase 131 executed on branch gsd/phase-131-prune-only-transferred-files; code review (0 critical, 3 warnings) and verification (14/18, 4 uncertain, 0 failed)
+Plan: 11 of 17 complete (gap plans 12–17 planned)
+Status: Phase 131 gap closure planned — plans 12–17 (SA-01, WR-01 in-flight + fresh-scan sealing, WR-02, WR-03, SECURITY.md residuals). Draft PR #159 open. Not merged or deployed.
+Last activity: 2026-11-30 -- Phase 131 gap closure planned; plan-checker + Codex 4 rounds (0 blockers); owner decision D-27
 
 ## Accumulated Context
 
 ### Roadmap Evolution
+
+- 2026-11-30: Phase 131 gap closure planned: plans 131-12..131-17 in waves 11–14 (12 SA-01 leftover/void rule; 13 WR-01 in-flight gate; 17 WR-01 seal only on scans started after lftp release; 14 WR-02 worker closes request on any error; 15 WR-03 auto-extract retry with backoff and log dedupe; 16 SECURITY.md residuals SA-02/SA-03 + gate). bm-plan-checker and Codex ran in parallel each round (3 rounds + owner-authorized scoped fix-up), final 0 blockers. Owner decision D-27: void a single-file claim when an lftp leftover and the final file coexist with no job. New 1.8.2 tag gate (segmented single-file stop/resume sidecar cleanup) added to Phase 134 criterion 5. Nothing implemented.
 
 - 2026-11-29: Phase 131 executed: 11/11 plans in 10 waves, all TDD gates RED→GREEN. Local gates green (2437–2440 pass; test_app_process macOS flake proven pre-existing on base 050af3b1), ruff clean, coverage 91.45%. Code review 131-REVIEW.md: 0 critical, WR-01..03 (liveness, no wrong deletion), SA-01 (empty .lftp leftover keeps a single-file claim → hand-placed copy can be pruned) awaiting owner ruling. Verification human_needed. PRUNE-02/03/04/06 checked; PRUNE-01/07 pending PR CI; PRUNE-05 publish half is Phase 134.
 
