@@ -363,6 +363,8 @@ class TestAutoDeleteLogSanitization(unittest.TestCase):
         c._Controller__auto_delete_lock = threading.Lock()
         c._Controller__pending_auto_deletes = {}
         c._Controller__auto_delete_rearms = {}
+        c._Controller__auto_delete_extraction_waiters = {}
+        c._Controller__auto_delete_extraction_seen = set()
         c._Controller__auto_delete_epochs = collections.defaultdict(int)
         c._Controller__shutdown_event = threading.Event()
         c._Controller__started = True
@@ -372,6 +374,7 @@ class TestAutoDeleteLogSanitization(unittest.TestCase):
         c._Controller__model_lock = threading.Lock()
         c._Controller__persist = MagicMock()
         c._Controller__file_op_manager = MagicMock()
+        c._Controller__file_op_manager.is_extraction_pending.return_value = False
 
         # managers needed by exit()
         c._Controller__lftp_manager = MagicMock()

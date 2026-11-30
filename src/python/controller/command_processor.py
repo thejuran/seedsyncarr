@@ -22,10 +22,12 @@ class CommandProcessor:
     Thread-safety: The _handle_* methods never take a Controller lock. They
     are called from Controller.__process_commands AFTER __model_lock is
     released, so subprocess-spawning operations (delete_local) run with no
-    Controller lock held. QUEUE and DELETE_LOCAL take the per-root reservation
-    (RootReservations, shared with the auto-delete Timer) so a submission and a
-    local deletion for the same root can never overlap. QUEUE holds it across
-    the submitted-unobserved check and lftp.queue; DELETE_LOCAL transfers it to
+    Controller lock held. QUEUE, EXTRACT and DELETE_LOCAL take the per-root
+    reservation (RootReservations, shared with the auto-delete Timer) so a
+    submission, an extraction request and a local deletion for the same root
+    can never overlap. QUEUE holds it across the submitted-unobserved check and
+    lftp.queue; EXTRACT holds it while the request is registered with
+    FileOperationManager.extract; DELETE_LOCAL transfers it to
     FileOperationManager.delete_local, which keeps it until the deletion child
     exits, so it outlives the handler. A held root is refused with 409 for a
     USER command and skipped quietly for an AUTO one. The injected managers
@@ -313,7 +315,28 @@ class CommandProcessor:
         elif file.local_size is None:
             return False, "File '{}' does not exist locally".format(command.filename), 404
         else:
-            self.__file_op_manager.extract(file)
+            # The reservation is held only for the submission; what keeps a
+            # deletion away afterwards is the request the manager registered
+            # inside it, which the auto-delete Timer reads under its own
+            # reservation. The probe lets the manager hold back an extraction
+            # that can publish into other release folders while any other
+            # item is being queued or deleted; the command's own reservation
+            # is excluded from it. The record id binds the outputs to this
+            # transfer generation (D-03); an item without a record passes
+            # None and its outputs are never recorded.
+            reservation = self.__root_reservations.acquire(file.name, "extract")
+            if reservation is None:
+                return False, "File '{}' has an operation in progress ({}); retry shortly".format(
+                    command.filename, self.__root_reservations.holder_of(file.name)
+                ), 409
+            with reservation:
+                accepted = self.__file_op_manager.extract(
+                    file,
+                    ownership_id=self.__ownership.record_id(file.name),
+                    others_busy=lambda: self.__root_reservations.any_held(exclude=file.name),
+                )
+            if accepted is False:
+                return False, "Too many extractions are pending; retry shortly", 503
             return True, None, None
 
     def _handle_delete(self, file: ModelFile, command) -> Tuple[bool, Optional[str], Optional[int]]:

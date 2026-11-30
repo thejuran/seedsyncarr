@@ -1180,3 +1180,516 @@ class TestOwnershipExtractionOutputs(BaseOwnershipScenarioTestCase):
         result.name = "Pack"
         self._deliver(result)
         self.assertEqual({}, self._extracted())
+
+
+EXTRACTING = ModelFile.State.EXTRACTING
+EXTRACTED = ModelFile.State.EXTRACTED
+
+
+class _ExtractionScenarioMixin:
+    """Shared helpers for the extraction and pruning exclusion scenarios.
+
+    Owned roots are directories with PACK_FILES on disk, completed by one
+    model cycle; their model state can be changed with _show(). Extra roots
+    are single files in the model with no ownership record.
+    """
+
+    _model_dir = staticmethod(TestOwnershipCompletionAndLifecycle._model_dir)
+    _model_file = staticmethod(TestOwnershipCompletionAndLifecycle._model_file)
+    _cycle = TestOwnershipCompletionAndLifecycle._cycle
+    _owned_incomplete = TestOwnershipCompletionAndLifecycle._owned_incomplete
+
+    def _build(self, owned, extra=()):
+        # Long delay: no Timer fires by itself; every firing is driven by _fire.
+        self.mock_context.config.autodelete.delay_seconds = 3600
+        self._states = {}
+        for name in owned:
+            self._owned_incomplete(name, True, ["e1.mkv", "sub/e2.mkv"])
+            self._states[name] = DL
+        self._extra = list(extra)
+        self._refresh()
+        for name in owned:
+            self.assertTrue(self._record(name)["complete"])
+            self.assertIn(name, self.persist.downloaded_file_names)
+
+    def _refresh(self):
+        files = [self._model_dir(n, PACK_FILES, state=s) for n, s in self._states.items()]
+        files += [self._model_file(n) for n in self._extra]
+        self._cycle(files)
+
+    def _show(self, name, state):
+        self._states[name] = state
+        self._refresh()
+
+    def _extract(self, name):
+        return self._command(Controller.Command.Action.EXTRACT, name)
+
+    def _pending(self):
+        return self.controller._Controller__pending_auto_deletes
+
+    def _waiters(self):
+        return self.controller._Controller__auto_delete_extraction_waiters
+
+    def _fire(self, name):
+        timer = self._pending().pop(name, None)
+        if timer is not None:
+            timer.cancel()
+        self.controller._Controller__execute_auto_delete(name)
+
+    def _hold(self, name, who):
+        token = self.controller._Controller__root_reservations.acquire(name, who)
+        self.assertIsNotNone(token)
+        self.addCleanup(token.release)
+        return token
+
+    def _import(self, name):
+        self.wm.enqueue_import("Sonarr", name)
+        self.controller.process()
+        self.assertIn(name, self.persist.imported_file_names)
+        self.assertIn(name, self._pending())
+
+    def _deferred(self, name):
+        return [m for m in self._messages("info") if m.startswith("Auto-delete deferred for '{}'".format(name))]
+
+    def _paused(self, name):
+        return [m for m in self._messages("info") if m.startswith("Auto-delete of '{}' paused".format(name))]
+
+    def _rescheduled(self, name):
+        return [m for m in self._messages("info") if m.startswith("Auto-delete of '{}' rescheduled".format(name))]
+
+    def _given_up(self, name):
+        return [m for m in self._messages("warning") if "Auto-delete given up for '{}'".format(name) in m]
+
+    def _queue_size(self):
+        return self.wm._WebhookManager__import_queue.qsize()
+
+
+class TestExtractionExclusion(_ExtractionScenarioMixin, BaseOwnershipScenarioTestCase):
+    """SeedSyncarr's extractor and its pruning stay out of each other's way (PRUNE-02, PRUNE-07, D-03).
+
+    "Pack" is owned, complete and DOWNLOADED; "bundle.rar" is a single-file
+    root without an ownership record. The model keeps showing DOWNLOADED,
+    as it does until a status from the extract process has been built in.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._build(["Pack"], extra=["bundle.rar"])
+
+    # --- the record id -------------------------------------------------------
+
+    def test_extract_carries_record_id_owned(self):
+        cb = self._extract("Pack")
+        cb.on_success.assert_called_once()
+        self.mock_file_op_manager.extract.assert_called_once()
+        self.assertEqual("Pack", self.mock_file_op_manager.extract.call_args.args[0].name)
+        self.assertEqual(self._record("Pack")["id"],
+                         self.mock_file_op_manager.extract.call_args.kwargs["ownership_id"])
+
+    def test_extract_carries_record_id_none_without_record(self):
+        self.assertIsNone(self._record("bundle.rar"))
+        self._extract("bundle.rar")
+        self.mock_file_op_manager.extract.assert_called_once()
+        self.assertIsNone(self.mock_file_op_manager.extract.call_args.kwargs["ownership_id"])
+
+    # --- the reservation -----------------------------------------------------
+
+    def test_extract_reservation_held_refused_409(self):
+        self._hold("Pack", "auto-delete")
+        cb = self._extract("Pack")
+        message = self._assert_failed(cb, 409)
+        self.assertIn("auto-delete", message)
+        self.mock_file_op_manager.extract.assert_not_called()
+
+    def test_extract_reservation_free_after_success(self):
+        cb = self._extract("Pack")
+        cb.on_success.assert_called_once()
+        self.assertIsNone(self.controller._Controller__root_reservations.holder_of("Pack"))
+        cb = self._queue("Pack")
+        if cb.on_failure.called:
+            self.assertNotEqual(409, cb.on_failure.call_args.args[1])
+
+    def test_extract_reservation_manager_refusal_503(self):
+        self.mock_file_op_manager.extract.return_value = False
+        cb = self._extract("Pack")
+        message = self._assert_failed(cb, 503)
+        self.assertIn("retry", message)
+
+    # --- the Timer -----------------------------------------------------------
+
+    def test_extract_race_pending_at_fire_defers(self):
+        self.mock_file_op_manager.is_extraction_pending.return_value = True
+        self._fire("Pack")
+        self.mock_file_op_manager.delete_local.assert_not_called()
+        deferred = self._deferred("Pack")
+        self.assertEqual(1, len(deferred))
+        self.assertIn("extraction", deferred[0])
+        self.assertIn("Pack", self._pending())
+
+    def test_extract_race_not_pending_at_fire_deletes(self):
+        self._fire("Pack")
+        self.mock_file_op_manager.delete_local.assert_called_once()
+
+    def test_extract_race_extraction_first(self):
+        def _accept(*args, **kwargs):
+            self.mock_file_op_manager.is_extraction_pending.return_value = True
+            return True
+        self.mock_file_op_manager.extract.side_effect = _accept
+        self._extract("Pack").on_success.assert_called_once()
+        self._fire("Pack")
+        self.mock_file_op_manager.delete_local.assert_not_called()
+        deferred = self._deferred("Pack")
+        self.assertEqual(1, len(deferred))
+        self.assertIn("extraction", deferred[0])
+
+    def test_extract_race_deletion_first(self):
+        self._fire("Pack")
+        self.mock_file_op_manager.delete_local.assert_called_once()
+        cb = self._extract("Pack")
+        self._assert_failed(cb, 409)
+        self.mock_file_op_manager.extract.assert_not_called()
+
+    def test_extract_race_cross_root_probe_sees_other_hold(self):
+        hold = self._hold("Pack", "auto-delete")
+        self._extract("bundle.rar")
+        self.mock_file_op_manager.extract.assert_called_once()
+        probe = self.mock_file_op_manager.extract.call_args.kwargs["others_busy"]
+        self.assertTrue(probe())
+        hold.release()
+        self.assertFalse(probe())
+
+    def test_extract_race_cross_root_own_reservation_not_counted(self):
+        seen = []
+
+        def _accept(*args, **kwargs):
+            seen.append(kwargs["others_busy"]())
+            return True
+        self.mock_file_op_manager.extract.side_effect = _accept
+        self._extract("bundle.rar")
+        self.assertEqual([False], seen)
+
+    def test_extract_race_cross_root_timer_defers(self):
+        def _accept(*args, **kwargs):
+            self.mock_file_op_manager.is_extraction_pending.return_value = True
+            return True
+        self.mock_file_op_manager.extract.side_effect = _accept
+        self._extract("bundle.rar").on_success.assert_called_once()
+        self._fire("Pack")
+        self.mock_file_op_manager.delete_local.assert_not_called()
+        self.assertEqual(1, len(self._deferred("Pack")))
+
+    # --- the cycle -----------------------------------------------------------
+
+    def test_extract_parked_submitted_each_cycle(self):
+        self.mock_file_op_manager.submit_parked_extractions.reset_mock()
+        self.controller.process()
+        self.assertEqual(1, self.mock_file_op_manager.submit_parked_extractions.call_count)
+        probe = self.mock_file_op_manager.submit_parked_extractions.call_args.args[0]
+        hold = self._hold("Pack", "queue")
+        self.assertTrue(probe())
+        hold.release()
+        self.assertFalse(probe())
+
+    def test_extract_result_applied_after_recording(self):
+        result = ExtractCompletedResult(datetime.now(), "Pack", True, seq=1)
+        order = MagicMock()
+        order.attach_mock(self.mock_file_op_manager.mark_extraction_results_applied, "applied")
+        with patch.object(self._own(), "add_extracted", wraps=self._own().add_extracted) as recorded:
+            order.attach_mock(recorded, "recorded")
+            self.mock_file_op_manager.pop_completed_extractions.return_value = [result]
+            try:
+                self.controller.process()
+            finally:
+                self.mock_file_op_manager.pop_completed_extractions.return_value = []
+        self.assertEqual(["recorded", "applied"], [c[0] for c in order.mock_calls])
+        self.assertEqual([result], order.applied.call_args.args[0])
+
+
+class TestExtractionBlockedResume(_ExtractionScenarioMixin, BaseOwnershipScenarioTestCase):
+    """Pruning held back by an extraction is preserved and rescheduled (PRUNE-07, D-25).
+
+    "Pack" and "Other" are owned, complete and DOWNLOADED; "Other" has an
+    import on record and a Timer armed by it.
+    """
+
+    def setUp(self):
+        super().setUp()
+        from controller.controller import _AUTO_DELETE_MAX_REARMS
+        self.max_rearms = _AUTO_DELETE_MAX_REARMS
+        self._build(["Pack", "Other"])
+        self._import("Other")
+        self.pending_mark = self.mock_file_op_manager.is_extraction_pending
+
+    def _set_pending(self, value):
+        self.pending_mark.side_effect = lambda n: value
+
+    def _exhaust(self, name):
+        for _ in range(self.max_rearms + 1):
+            self._fire(name)
+
+    def _other_file_deleted_once(self):
+        self.mock_file_op_manager.delete_local.assert_called_once()
+        self.assertEqual("Other", self.mock_file_op_manager.delete_local.call_args.args[0].name)
+
+    def _no_import_between(self, action):
+        imported = len(self.persist.imported_file_names)
+        queued = self._queue_size()
+        action()
+        self.assertEqual(imported, len(self.persist.imported_file_names))
+        self.assertEqual(queued, self._queue_size())
+
+    def _park_on_extraction(self):
+        self._set_pending(True)
+        self._exhaust("Other")
+        self.assertIn("Other", self._waiters())
+        self.assertNotIn("Other", self._pending())
+
+    def test_extract_blocked_resume_after_budget(self):
+        """An extraction that lasts longer than the re-arm budget must not cost an
+        unrelated, imported release its pruning (Codex round 3, HIGH)."""
+        self._set_pending(True)
+        self._exhaust("Other")
+        self.assertEqual(24, len(self._deferred("Other")))
+        self.assertEqual([], self._given_up("Other"))
+        self.assertEqual(1, len(self._paused("Other")))
+        self.assertNotIn("Other", self._pending())
+        self.assertIn("Other", self._waiters())
+        self.mock_file_op_manager.delete_local.assert_not_called()
+
+        self.controller.process()
+        self.assertNotIn("Other", self._pending())
+
+        def _resume():
+            self._set_pending(False)
+            self.controller.process()
+        self._no_import_between(_resume)
+        self.assertIn("Other", self._pending())
+        self.assertNotIn("Other", self._waiters())
+        self.assertEqual(1, len(self._rescheduled("Other")))
+
+        self._fire("Other")
+        self._other_file_deleted_once()
+
+    def test_extract_blocked_resume_fresh_budget(self):
+        self._park_on_extraction()
+        self._set_pending(False)
+        self.controller.process()
+        self.assertIn("Other", self._pending())
+        self._show("Other", EXTRACTING)
+        self.controller.logger.reset_mock()
+        self._fire("Other")
+        deferred = self._deferred("Other")
+        self.assertEqual(1, len(deferred))
+        self.assertIn("(attempt 1/24)", deferred[0])
+
+    def test_extract_blocked_resume_rechecks_lifecycle(self):
+        self._park_on_extraction()
+        self.controller._cancel_auto_delete("Other", "test")
+        self._set_pending(False)
+        self.controller.process()
+        self.assertNotIn("Other", self._pending())
+        self.assertNotIn("Other", self._waiters())
+        self.mock_file_op_manager.delete_local.assert_not_called()
+
+    def test_extract_blocked_resume_rechecks_import(self):
+        self._park_on_extraction()
+        self.persist.imported_file_names.remove("Other")
+        self._set_pending(False)
+        self.controller.process()
+        self.assertNotIn("Other", self._pending())
+        self.assertNotIn("Other", self._waiters())
+        self.mock_file_op_manager.delete_local.assert_not_called()
+
+    def test_extract_blocked_resume_superseded(self):
+        self._park_on_extraction()
+        self.controller._Controller__schedule_auto_delete("Other")
+        self.assertNotIn("Other", self._waiters())
+        timer = self._pending()["Other"]
+        self._set_pending(False)
+        self.controller.process()
+        self.assertIs(timer, self._pending()["Other"])
+
+    def test_extract_blocked_resume_other_reasons_unchanged(self):
+        self._set_pending(False)
+        hold = self._hold("Other", "queue")
+        self._exhaust("Other")
+        self.assertEqual(1, len(self._given_up("Other")))
+        self.assertEqual({}, self._waiters())
+        hold.release()
+        self.controller.process()
+        self.assertNotIn("Other", self._pending())
+
+    def test_extract_blocked_resume_model_extracting(self):
+        """An imported release shown as EXTRACTING defers on the state guard, never on
+        the extraction reason; parking keyed on the reason of the last deferral
+        gives it up after 24 and nothing arms it again (Codex round 4, HIGH)."""
+        self._show("Other", EXTRACTING)
+        self.pending_mark.side_effect = lambda n: n == "Other"
+        self._exhaust("Other")
+        deferred = self._deferred("Other")
+        self.assertEqual(24, len(deferred))
+        for line in deferred:
+            self.assertIn("file is in state", line)
+            self.assertNotIn("extraction submitted", line)
+        self.assertEqual([], self._given_up("Other"))
+        self.assertEqual(1, len(self._paused("Other")))
+        self.assertIn("Other", self._waiters())
+        self.mock_file_op_manager.delete_local.assert_not_called()
+
+        self.controller.process()
+        self.assertNotIn("Other", self._pending())
+
+        def _resume():
+            self._set_pending(False)
+            self._show("Other", EXTRACTED)
+            self.controller.process()
+        self._no_import_between(_resume)
+        self.assertEqual(1, len(self._rescheduled("Other")))
+        self.assertIn("Other", self._pending())
+        self._fire("Other")
+        self._other_file_deleted_once()
+
+    def test_extract_blocked_resume_mixed_reasons_parked(self):
+        self._set_pending(False)
+        hold = self._hold("Other", "queue")
+        for _ in range(self.max_rearms):
+            self._fire("Other")
+        deferred = self._deferred("Other")
+        self.assertEqual(24, len(deferred))
+        for line in deferred:
+            self.assertIn("root operation in progress", line)
+        self._set_pending(True)
+        self._fire("Other")
+        self.assertEqual([], self._given_up("Other"))
+        paused = self._paused("Other")
+        self.assertEqual(1, len(paused))
+        self.assertIn("root operation in progress", paused[0])
+        self.assertIn("Other", self._waiters())
+
+        hold.release()
+        self._set_pending(False)
+        self.controller.process()
+        self._fire("Other")
+        self._other_file_deleted_once()
+
+    def _five_then_twenty(self):
+        self._set_pending(True)
+        for _ in range(5):
+            self._fire("Other")
+        self.assertTrue(all("extraction" in m for m in self._deferred("Other")))
+        self._set_pending(False)
+        hold = self._hold("Other", "queue")
+        for _ in range(20):
+            self._fire("Other")
+        return hold
+
+    def test_extract_blocked_resume_mixed_reasons_parked_after_extraction(self):
+        """Pruning that an extraction held back earlier in the budget is preserved,
+        not abandoned, when the budget then runs out on another transient reason."""
+        hold = self._five_then_twenty()
+        self.assertEqual([], self._given_up("Other"))
+        paused = self._paused("Other")
+        self.assertEqual(1, len(paused))
+        self.assertIn("root operation in progress", paused[0])
+        self.assertIn("Other", self._waiters())
+        self.assertNotIn("Other", self.controller._Controller__auto_delete_extraction_seen)
+
+        self._no_import_between(self.controller.process)
+        self.assertEqual(1, len(self._rescheduled("Other")))
+        self.assertIn("Other", self._pending())
+
+        hold.release()
+        self._fire("Other")
+        self._other_file_deleted_once()
+
+    def test_extract_blocked_resume_fresh_budget_forgets_extraction(self):
+        """A rescheduled root starts with an empty mark, so parking cannot repeat
+        without an extraction holding the root back again (D-07)."""
+        self._five_then_twenty()
+        self.controller.process()
+        self.assertEqual(1, len(self._rescheduled("Other")))
+        self._exhaust("Other")
+        given_up = self._given_up("Other")
+        self.assertEqual(1, len(given_up))
+        self.assertIn("root operation in progress", given_up[0])
+        self.assertEqual({}, self._waiters())
+        self.assertNotIn("Other", self._pending())
+        self.mock_file_op_manager.delete_local.assert_not_called()
+
+    def test_extract_blocked_resume_closed_between_checks(self):
+        """The request table is read twice per deferral, by the guard and again when
+        the deferral is recorded; a request that closes between the two must not
+        make an extraction-blocked root look as if no extraction had held it back."""
+        flag = {"armed": False}
+
+        def _pending(name):
+            if flag["armed"]:
+                flag["armed"] = False
+                return True
+            return False
+        self.pending_mark.side_effect = _pending
+
+        def _fire_closing():
+            flag["armed"] = True
+            self._fire("Other")
+        for _ in range(self.max_rearms + 1):
+            _fire_closing()
+        deferred = self._deferred("Other")
+        self.assertEqual(24, len(deferred))
+        for line in deferred:
+            self.assertIn("extraction submitted", line)
+        self.assertEqual([], self._given_up("Other"))
+        self.assertEqual(1, len(self._paused("Other")))
+        self.assertIn("Other", self._waiters())
+        self.mock_file_op_manager.delete_local.assert_not_called()
+
+        def _resume():
+            self._set_pending(False)
+            self.controller.process()
+        self._no_import_between(_resume)
+        self.assertEqual(1, len(self._rescheduled("Other")))
+        self.assertIn("Other", self._pending())
+        self._fire("Other")
+        self._other_file_deleted_once()
+
+    def test_extract_blocked_resume_closed_before_model_caught_up(self):
+        self._show("Other", EXTRACTING)
+        self._set_pending(True)
+        for _ in range(self.max_rearms):
+            self._fire("Other")
+        self._set_pending(False)
+        self._fire("Other")
+        self.assertIn("Other", self._waiters())
+        self.assertEqual([], self._given_up("Other"))
+        self._show("Other", EXTRACTED)
+        self.controller.process()
+        self.assertEqual(1, len(self._rescheduled("Other")))
+        self._fire("Other")
+        self._other_file_deleted_once()
+
+    def test_extract_blocked_resume_state_alone_gives_up(self):
+        """The model state alone, with no extraction request open during the budget,
+        does not park (D-07)."""
+        self._show("Other", EXTRACTING)
+        self._set_pending(False)
+        self._exhaust("Other")
+        self.assertEqual(1, len(self._given_up("Other")))
+        self.assertEqual({}, self._waiters())
+
+    def test_extract_blocked_resume_bounded(self):
+        self._import("Pack")
+        self._set_pending(True)
+        with patch("controller.controller._AUTO_DELETE_MAX_EXTRACTION_WAITERS", 1):
+            self._exhaust("Other")
+            self._exhaust("Pack")
+        self.assertIn("Other", self._waiters())
+        self.assertNotIn("Pack", self._waiters())
+        self.assertEqual(1, len(self._given_up("Pack")))
+
+    def test_extract_blocked_resume_shutdown(self):
+        self._park_on_extraction()
+        self.controller.exit()
+        self.assertEqual({}, self._waiters())
+        self._set_pending(False)
+        self.controller._Controller__resume_extraction_blocked_auto_deletes()
+        self.assertEqual({}, self._pending())
