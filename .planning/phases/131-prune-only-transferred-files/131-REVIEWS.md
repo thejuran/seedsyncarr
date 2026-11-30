@@ -537,3 +537,46 @@ I found no concrete new authorization path for deleting unowned content. The pri
 Plan-checker round 2: 0 blockers, 3 warnings (131-13 negative completion assertions can pass vacuously under fresh-scan gate; 131-12/16 leftover-removal guidance can hand a hand-placed copy to pruning; 131-13 later sealing widens SA-02 window, undisclosed), 3 info.
 
 Orchestrator ruling on checker W2: adopt the stronger rule (void a single-file claim when an lftp leftover and the final name coexist with no job, confirmed on fresh scans), consistent with the owner SA-01 ruling that a hand-placed single file is never pruned; cost is that a stale sidecar after a genuine success leaves that file unpruned (fail-safe, same class as accepted SA-02).
+
+
+## Gap Codex Review — Round 3 (after revision 2, commit 9df93456)
+
+## Round-2 resolution table
+
+These are plan-review conclusions; proposed RED/GREEN tests have not been executed.
+
+| Round-2 concern | Status | Reason |
+|---|---|---|
+| **HIGH — 131-13:** two received results do not prove freshness | **RESOLVED** for ordinary clock operation | Scan-start timestamps replace receipt counts; active-scan overwrites are tracked per root. The queued/in-progress sequence is explicitly tested. |
+| **MEDIUM — 131-13:** successful QUEUE can be a no-op | **RESOLVED** | The listener runs inside the actual-submission branch, after `lftp_manager.queue` succeeds. Tests assert submission counts and unchanged ownership IDs, and separately cover successful no-ops. |
+| **MEDIUM — 131-15:** mocked manager conceals repeated warnings | **PARTIAL** | Real-manager tests and dedupe are added, but capacity overflow restores indefinite warnings; see below. |
+| **LOW — 131-13:** status-only recovery expectation contradicts production | **RESOLVED** | The scenario explicitly uses `changed=False`, expects no ownership work without scans, and completes on the next scan-bearing cycle. |
+| Carried: segmented-transfer cleanup and deployed sidecar name | **PARTIAL** | Evidence remains pending, but 131-16 now makes the NAS stop/resume walkthrough a tag gate rather than claiming the 10 KiB integration test proves it. |
+| Checker: negative completion assertions can pass vacuously | **RESOLVED** | The migration audit requires evidence that `mark_complete` was reached for non-freshness failures. |
+| Checker: removing leftovers can make a hand copy prunable | **RESOLVED within the stated scope** | Step 1b retires the claim after repeated coexistence observations; removal guidance is eliminated. Between-check replacement remains explicitly residual. |
+| Checker: later sealing widens SA-02 | **RESOLVED** | The delay, earlier-import window and possible retry-budget exhaustion are disclosed. |
+
+## New Concerns
+
+- **MEDIUM — 131-15: Clearing the dedupe set at capacity recreates indefinite warning spam.**  
+  [131-15-PLAN.md:162](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-15-PLAN.md:162) explicitly expects a repeated warning after overflow. With capacity 2 and persistent refused items A, B and C, cycling through those names repeatedly clears the set; every attempt can remain a WARNING indefinitely. The same happens with more than `_MAX_OPEN_EXTRACTIONS` waiting names in production. This contradicts the once-per-item claim and leaves the round-2 concern open under sustained overload.
+
+  Keep bounded memory without resetting suppression for the whole backlog—for example, retain tracked names and suppress additional per-item warnings during an overflow episode, with one aggregate notice. Add a real-manager test cycling through more than the capacity for several rounds and asserting warning counts stop growing.
+
+- **LOW — 131-13: The active-scanner regression cannot produce a meaningful RED result as prescribed.**  
+  [131-13-PLAN.md:286](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-13-PLAN.md:286) forwards the new fourth argument during the tests-only step, while support for it is introduced only in GREEN at [line 307](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-13-PLAN.md:307). The active-result scenario therefore encounters an unsupported-argument `TypeError`, rather than demonstrating premature sealing. The primary stale-scan RED tests remain meaningful, but this additional regression needs a compatible forwarding scaffold before its RED run, or a separate test sequence that isolates the behavioral failure.
+
+## Risk Assessment
+
+**MEDIUM overall.** No concrete new deletion-authority path was found in these revisions. The remaining actionable issue is overload logging; the principal release uncertainty is real segmented-transfer behavior.
+
+The focused designs otherwise look sound:
+
+- **Clock:** taking the maximum observed time when creating a release mark is conservative for observed backward steps. It does **not** establish universal ordering: a pre-step scan timestamp received after the mark can exceed it, and raising `_clock_high` does not raise existing marks. The plan explicitly accepts this narrow remainder. Its backward-clock test covers the conservative-delay case, not that remainder; completion claims should retain this qualification.
+- **Active scans:** per-root timestamps, overwritten in builder application order and cleared by a successful full local result, correctly match the model’s actual evidence.
+- **Submission listener:** its specified placement avoids both no-op resets and fresh-claim rollback on listener execution.
+- **Step 1b:** direct disk probes avoid stale scanner-name evidence; listed and submitted-unobserved jobs prevent retirement during a known resume. Safety around lftp’s final rename still depends on cleanup occurring before the job disappears. The new NAS gate appropriately treats this as unproven.
+- **WR-03 exclusion:** retries still pass through the existing reservation and extraction-registration path. Accepted parked requests are not retried, and failed extraction outputs gain no ownership.
+
+
+Plan-checker round 3 (final iteration): 0 blockers, 4 warnings (131-16 SECURITY.md count criteria unsatisfiable; 131-13 Task 3 oversized; 131-13 daylight-saving fall-back cost undisclosed; 1.8.2 tag gate only in phase-local files), 3 info (owner should confirm the stronger void rule; 131-12 docstring wording; walkthrough auto-extract item should check pruning).
