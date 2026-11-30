@@ -40,7 +40,24 @@ import uuid
 from typing import Dict, List, Mapping, Optional, Set, Tuple
 
 from common import sanitize_log_value, Constants
+from .auto_delete_manager import _AUTO_DELETE_BFS_NODE_LIMIT
 from .controller_persist import ControllerPersist
+
+
+# Reasons a prune is skipped. The text is fixed and holds no external value;
+# the two prefixed reasons are followed by a sanitized list of paths.
+REASON_NO_RECORD = "no SeedSyncarr ownership record"
+REASON_INCOMPLETE = "transfer not verified complete"
+REASON_LOCAL_MISSING = "local copy not found on disk"
+REASON_UNREADABLE = "local folder could not be read"
+REASON_TOO_MANY = "too many files to verify ownership"
+REASON_REPLACED = "local copy is no longer the transferred item"
+REASON_UNOWNED_PREFIX = "unowned content in the folder: "
+REASON_CHANGED_PREFIX = "content changed since transfer: "
+
+# Reasons that can clear by themselves (completion not verified yet, folder
+# briefly unreadable); a caller retries these instead of treating them as final.
+TRANSIENT_REASONS = frozenset({REASON_INCOMPLETE, REASON_UNREADABLE})
 
 
 # Suffix of the pget status file lftp writes next to a single-file partial.
@@ -383,6 +400,21 @@ class TransferOwnership:
         identity compared with the one this process generated at start; no
         in-memory list is consulted. Any missing or wrongly typed field is a
         mismatch (fail closed).
+
+        Owner policy (D-23): within one process run device, inode, size and
+        modification time are compared; after a restart inode, size and
+        modification time must match and the device number is not compared,
+        because device numbers of btrfs subvolumes and container bind mounts
+        can change across a remount or restart while the files are untouched.
+        The run boundary is the run value stored with each identity against
+        self._run_id, so nothing held in memory and no eviction can weaken
+        the check inside a run. Missing or unreadable fields always block.
+        Residual: this is a practical guard against accidental replacement,
+        not proof of identical content. After a restart a replacement file
+        with the same size, the same modification time and the same inode
+        number matches, which needs no deliberate forgery: the filesystem can
+        reuse an inode number, or a different filesystem can be mounted at
+        the same path.
         """
         if not isinstance(recorded, dict) or not isinstance(actual, dict):
             return False
@@ -644,9 +676,41 @@ class TransferOwnership:
                     sanitize_log_value(name), sanitize_log_value(key)),
                 level="warning")
             return 0
-        # The extractor is a child of this process and results never cross a
-        # restart, so its identities belong to this run.
-        stored = {key: dict(identity, run=self._run_id) for key, identity in outputs.items()}
+        # The extractor reads every archive volume in the folder, including
+        # ones it does not list as a source, so outputs are trusted only when
+        # the whole folder is owned now (D-03): every file on disk must be a
+        # recorded, unchanged file or one of these outputs as reported. A
+        # refusal leaves the outputs unowned, which keeps the folder from
+        # being pruned.
+        status, entries = self._scan_disk(name, True)
+        if status != "ok":
+            self._log_changed(
+                name, "extract",
+                "Extraction outputs of '{}' not recorded as owned: the folder could not be checked".format(
+                    sanitize_log_value(name)),
+                level="warning")
+            return 0
+        on_disk = {}
+        for key, identity in sorted(entries.items()):
+            if identity is not None:
+                if key in files and self._identity_matches(files[key], identity, self._run_id):
+                    continue
+                if key in extracted and self._identity_matches(extracted[key], identity, self._run_id):
+                    continue
+                output = outputs.get(key)
+                if output is not None and all(output[f] == identity[f] for f in ("size", "mtime_ns", "ino")):
+                    on_disk[key] = output
+                    continue
+            self._log_changed(
+                name, "extract",
+                "Extraction outputs of '{}' not recorded as owned: the folder holds '{}', which SeedSyncarr "
+                "did not transfer or extract".format(sanitize_log_value(name), sanitize_log_value(key)),
+                level="warning")
+            return 0
+        # A reported output no longer on disk (already moved by an import) is
+        # left out. The extractor is a child of this process and results
+        # never cross a restart, so its identities belong to this run.
+        stored = {key: dict(identity, run=self._run_id) for key, identity in on_disk.items()}
         if not stored:
             return 0
         if not self._persist.ownership_add_extracted(name, stored):
@@ -668,6 +732,157 @@ class TransferOwnership:
         with self._lock:
             entry = self._pending_extractions.get(name)
             return entry[0] if entry is not None else None
+
+    # Prune eligibility
+
+    def record_reason(self, name: str) -> Optional[str]:
+        """
+        None when name has an ownership record, else REASON_NO_RECORD.
+
+        No disk access; safe to call under the Controller model lock. Every
+        pre-upgrade item gets REASON_NO_RECORD too, whatever the legacy lists
+        say (D-12).
+        """
+        return REASON_NO_RECORD if self._persist.ownership_get(name) is None else None
+
+    def _scan_disk(self, name: str, is_dir: bool) -> Tuple[str, Dict[str, Optional[dict]]]:
+        """
+        Every file found on disk under name, with its identity.
+
+        :return: (status, entries); status is one of "ok", "missing",
+                 "unreadable", "too_many", "replaced". With "ok", entries
+                 maps each rel path ("/" separators; the root name for a file
+                 record) to its identity, or to None for an entry that is not
+                 a regular file (symlink, symlinked directory, special file).
+        """
+        root = self._root_path(name)
+        if root is None:
+            return "unreadable", {}
+        try:
+            if not self._lexists(root):
+                return "missing", {}
+            if not is_dir:
+                identity = self._stat_identity(root)
+                if identity is None:
+                    return "replaced", {}
+                return "ok", {name: identity}
+            st = os.lstat(root)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                return "replaced", {}
+            errors = []
+            entries: Dict[str, Optional[dict]] = {}
+            visited = 0
+            # Symlinked directories show up in dirnames and are not descended
+            # into; they are still recorded, as entries that are never owned.
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=errors.append):
+                rel_dir = os.path.relpath(dirpath, root)
+                prefix = "" if rel_dir == os.curdir else rel_dir.replace(os.sep, "/") + "/"
+                # The limit is read at call time so a patch of the module
+                # attribute applies; it is checked before each stat call.
+                visited += 1
+                if visited > _AUTO_DELETE_BFS_NODE_LIMIT:
+                    return "too_many", {}
+                for dirname in dirnames:
+                    if os.path.islink(os.path.join(dirpath, dirname)):
+                        visited += 1
+                        if visited > _AUTO_DELETE_BFS_NODE_LIMIT:
+                            return "too_many", {}
+                        entries[prefix + dirname] = None
+                for filename in filenames:
+                    visited += 1
+                    if visited > _AUTO_DELETE_BFS_NODE_LIMIT:
+                        return "too_many", {}
+                    entries[prefix + filename] = self._stat_identity(os.path.join(dirpath, filename))
+            if errors:
+                return "unreadable", {}
+            return "ok", entries
+        except (OSError, ValueError) as e:
+            self.logger.warning("Could not read the local copy of '{}' ({})".format(
+                sanitize_log_value(name), type(e).__name__))
+            return "unreadable", {}
+
+    @staticmethod
+    def _listing(paths) -> str:
+        """Sorted, sanitized paths, the first five joined, with a "(+N more)" suffix."""
+        ordered = sorted(paths)
+        text = ", ".join(sanitize_log_value(path) for path in ordered[:5])
+        if len(ordered) > 5:
+            text += " (+{} more)".format(len(ordered) - 5)
+        return text
+
+    def content_reason(self, name: str) -> Optional[str]:
+        """
+        None when every file on disk under name is owned and unchanged, else the reason it is not.
+
+        Reads the disk. Never mutates the record, never deletes, never raises.
+        Fails closed (D-21): None is returned only after every file on disk
+        was positively matched; any unexpected error is REASON_UNREADABLE.
+        """
+        try:
+            # The kept extraction entry is read before the record, never
+            # after. mark_complete marks the record complete first and applies
+            # the extraction outputs kept for it second, with no model lock
+            # held, so this can run on the auto-delete Timer thread between
+            # the two: the record is complete and the extracted files on disk
+            # are not on it yet, which the disk check below would report as
+            # unowned content, a final answer. While the kept entry for this
+            # record is there, the transfer is not verified as far as pruning
+            # is concerned and the answer is the retriable one. An entry gone
+            # at this read was applied before the record is read, so the
+            # record read next carries its outputs; reading the record first
+            # could pair a record without the outputs with an entry removed
+            # in between. An entry cannot first appear after this read for an
+            # extraction the Timer got past, because the extraction request
+            # stays open, and the Timer defers, until add_extracted has stored
+            # or kept the result. An entry under another record id belongs to
+            # an earlier transfer and is ignored.
+            pending_id = self._pending_extraction_id(name)
+            record = self._persist.ownership_get(name)
+            if record is None:
+                return REASON_NO_RECORD
+            if not record["complete"]:
+                return REASON_INCOMPLETE
+            if pending_id is not None and pending_id == record["id"]:
+                return REASON_INCOMPLETE
+            status, entries = self._scan_disk(name, record["is_dir"])
+            if status != "ok":
+                return {
+                    "missing": REASON_LOCAL_MISSING,
+                    "unreadable": REASON_UNREADABLE,
+                    "too_many": REASON_TOO_MANY,
+                    "replaced": REASON_REPLACED,
+                }.get(status, REASON_UNREADABLE)
+            files = record["files"]
+            extracted = record["extracted"]
+            unowned = []
+            changed = []
+            # Recorded paths that are no longer on disk (moved by an import)
+            # are not looked at: only what would be deleted must be owned.
+            for rel, identity in entries.items():
+                recorded = [store[rel] for store in (files, extracted) if rel in store]
+                if identity is None or not recorded:
+                    unowned.append(rel)
+                elif not any(self._identity_matches(r, identity, self._run_id) for r in recorded):
+                    changed.append(rel)
+            if unowned:
+                return REASON_UNOWNED_PREFIX + self._listing(unowned)
+            if changed:
+                return REASON_CHANGED_PREFIX + self._listing(changed)
+            return None
+        except Exception as e:
+            self.logger.warning("Ownership check of '{}' failed ({}); it is not eligible for pruning".format(
+                sanitize_log_value(name), type(e).__name__))
+            return REASON_UNREADABLE
+
+    def log_skip(self, name: str, reason: str) -> None:
+        """
+        Log a skipped prune: INFO on a first or changed reason, DEBUG on a repeat (D-11).
+
+        reason is one of this module's reasons; any paths in it were
+        sanitized by content_reason.
+        """
+        self._log_changed(name, "skip", "Auto-delete skipped for '{}': {}; local copy left in place".format(
+            sanitize_log_value(name), reason))
 
     # Retirement
 

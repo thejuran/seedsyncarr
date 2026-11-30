@@ -8,17 +8,24 @@ tests run it against a real temporary downloads folder and a real
 ControllerPersist.
 """
 
+import copy
 import itertools
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from controller.controller_persist import ControllerPersist
-from controller.transfer_ownership import ClaimResult, TransferOwnership
+from controller.transfer_ownership import (
+    ClaimResult, TransferOwnership,
+    REASON_NO_RECORD, REASON_INCOMPLETE, REASON_LOCAL_MISSING, REASON_UNREADABLE,
+    REASON_TOO_MANY, REASON_REPLACED, REASON_UNOWNED_PREFIX, REASON_CHANGED_PREFIX,
+    TRANSIENT_REASONS,
+)
 
 
 HOUR = 3600.0
@@ -867,6 +874,507 @@ class TestTransferOwnershipRetirement(BaseTransferOwnershipTestCase):
                 self.context.config.lftp.local_path = local_path
                 self.assertEqual([], self.own.void_abandoned_at_startup())
                 self.assertTrue(self.own.has_record("Empty"))
+
+
+class TestTransferOwnershipEligibility(BaseTransferOwnershipTestCase):
+    """Prune eligibility: every file on disk owned and unchanged (D-03, D-04, D-17, D-19, D-21, D-23)."""
+
+    # Helpers
+
+    def _owned_pack(self, name="Pack", files=("e1.mkv", "sub/e2.mkv")):
+        super()._owned_pack(name, files)
+
+    def _owned_file(self, name="a.mkv"):
+        self.assertEqual(ClaimResult.FRESH, self.own.claim(name, False))
+        self._write(name)
+        self.assertTrue(self.own.mark_complete(name, [name]))
+
+    def _files_on_disk(self):
+        found = set()
+        for dirpath, dirnames, filenames in os.walk(self.parent):
+            for entry in dirnames + filenames:
+                found.add(os.path.join(dirpath, entry))
+        return found
+
+    def _rewrite_same_size(self, rel, mtime_delta_ns=5_000_000_000):
+        path = self._path(rel)
+        st = os.lstat(path)
+        with open(path, "wb") as f:
+            f.write(b"q" * st.st_size)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + mtime_delta_ns))
+        return path
+
+    def _patch_dev(self, own, target_path):
+        real = own._stat_identity
+
+        def fake(path):
+            identity = real(path)
+            if identity is not None and path == target_path:
+                identity = dict(identity, dev=identity["dev"] + 1)
+            return identity
+
+        return patch.object(own, "_stat_identity", side_effect=fake)
+
+    def _extract_pack(self):
+        """Complete Pack holding a.rar and e1.mkv; returns (sources, record id)."""
+        super()._owned_pack("Pack", ("a.rar", "e1.mkv"))
+        sources = [self._ident(self._path("Pack/a.rar")), self._ident(self._path("Pack/e1.mkv"))]
+        return sources, self.own.record_id("Pack")
+
+    def _add(self, outputs, sources, record_id):
+        return self.own.add_extracted("Pack", outputs, sources=sources, record_id=record_id,
+                                      sources_complete=True)
+
+    def _extracted(self):
+        return self.persist.ownership_get("Pack")["extracted"]
+
+    # Eligible items
+
+    def test_eligible_owned_pack(self):
+        self._owned_pack()
+        self.assertIsNone(self.own.record_reason("Pack"))
+        self.assertIsNone(self.own.content_reason("Pack"))
+
+    def test_eligible_owned_file_root(self):
+        self._owned_file()
+        self.assertIsNone(self.own.record_reason("a.mkv"))
+        self.assertIsNone(self.own.content_reason("a.mkv"))
+
+    def test_legacy_upgrade_no_record(self):
+        self.persist.downloaded_file_names.add("Legacy")
+        self.persist.imported_file_names.add("Legacy")
+        self._write("Legacy/e1.mkv")
+        self.assertEqual(REASON_NO_RECORD, self.own.record_reason("Legacy"))
+        self.assertEqual(REASON_NO_RECORD, self.own.content_reason("Legacy"))
+
+    def test_claimed_not_completed_incomplete(self):
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
+        self._write("Pack/e1.mkv")
+        self.assertIsNone(self.own.record_reason("Pack"))
+        self.assertEqual(REASON_INCOMPLETE, self.own.content_reason("Pack"))
+        self.assertIn(REASON_INCOMPLETE, TRANSIENT_REASONS)
+
+    # Content outside the record (D-04, D-17)
+
+    def test_extra_file_subtitle_after_completion(self):
+        self._owned_pack()
+        self._write("Pack/e1.en.srt")
+        reason = self.own.content_reason("Pack")
+        self.assertTrue(reason.startswith(REASON_UNOWNED_PREFIX), reason)
+        self.assertIn("e1.en.srt", reason)
+
+    def test_late_disk_file_unknown_to_record(self):
+        self._owned_pack()
+        self._write("Pack/sub/deeper/late.nfo")
+        self.assertEqual(REASON_UNOWNED_PREFIX + "sub/deeper/late.nfo", self.own.content_reason("Pack"))
+
+    def test_metadata_files_block_and_are_named(self):
+        self._owned_pack()
+        self.assertIsNone(self.own.content_reason("Pack"))
+        for rel in (".DS_Store", "@eaDir/e1.mkv/SYNOVIDEO_VIDEO_SCREENSHOT.jpg", "Thumbs.db"):
+            with self.subTest(rel=rel):
+                path = self._write("Pack/" + rel)
+                try:
+                    self.assertEqual(REASON_UNOWNED_PREFIX + rel, self.own.content_reason("Pack"))
+                finally:
+                    os.remove(path)
+                    if rel.startswith("@eaDir/"):
+                        shutil.rmtree(self._path("Pack/@eaDir"))
+
+    def test_extra_file_listing_capped_at_five(self):
+        self._owned_pack()
+        extras = ["x{}.nfo".format(i) for i in range(7)]
+        for rel in extras:
+            self._write("Pack/" + rel)
+        reason = self.own.content_reason("Pack")
+        self.assertEqual(REASON_UNOWNED_PREFIX + ", ".join(sorted(extras)[:5]) + " (+2 more)", reason)
+
+    def test_extra_file_name_with_crlf_sanitized(self):
+        self._owned_pack()
+        self._write("Pack/x\r\nINFO forged.mkv")
+        reason = self.own.content_reason("Pack")
+        self.assertTrue(reason.startswith(REASON_UNOWNED_PREFIX), reason)
+        self.assertNotIn("\r", reason)
+        self.assertNotIn("\n", reason)
+
+    def test_extra_file_check_never_mutates_or_deletes(self):
+        self._owned_pack()
+        self._write("Pack/e1.en.srt")
+        record_before = self.persist.ownership_get("Pack")
+        files_before = self._files_on_disk()
+        reason = self.own.content_reason("Pack")
+        self.assertTrue(reason.startswith(REASON_UNOWNED_PREFIX), reason)
+        self.assertEqual(record_before, self.persist.ownership_get("Pack"))
+        self.assertEqual(files_before, self._files_on_disk())
+
+    def test_import_moved_transferred_file_still_eligible(self):
+        self._owned_pack()
+        os.remove(self._path("Pack/e1.mkv"))
+        self.assertIsNone(self.own.content_reason("Pack"))
+
+    # Replaced files (D-19)
+
+    def test_identity_mismatch_same_size_different_mtime(self):
+        self._owned_pack()
+        self._rewrite_same_size("Pack/e1.mkv")
+        reason = self.own.content_reason("Pack")
+        self.assertTrue(reason.startswith(REASON_CHANGED_PREFIX), reason)
+        self.assertIn("e1.mkv", reason)
+
+    def test_identity_mismatch_different_size(self):
+        self._owned_pack()
+        self._write("Pack/e1.mkv", b"z" * 99)
+        reason = self.own.content_reason("Pack")
+        self.assertTrue(reason.startswith(REASON_CHANGED_PREFIX), reason)
+        self.assertIn("e1.mkv", reason)
+
+    def test_identity_mismatch_new_inode_same_size_and_times(self):
+        self._owned_pack()
+        path = self._path("Pack/e1.mkv")
+        st = os.lstat(path)
+        replacement = self._write("Pack/e1.mkv.new", b"r" * st.st_size)
+        os.replace(replacement, path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        st2 = os.lstat(path)
+        if st2.st_ino == st.st_ino:
+            self.skipTest("filesystem reused the inode number for the replacement file")
+        self.assertEqual((st.st_size, st.st_mtime_ns), (st2.st_size, st2.st_mtime_ns))
+        reason = self.own.content_reason("Pack")
+        self.assertTrue(reason.startswith(REASON_CHANGED_PREFIX), reason)
+        self.assertIn("e1.mkv", reason)
+
+    # Device policy (D-23)
+
+    def _restart_record(self, ino_delta=0):
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
+        path = self._write("Pack/e1.mkv")
+        st = os.lstat(path)
+        record = self.persist.ownership_get("Pack")
+        record["complete"] = True
+        record["files"] = {"e1.mkv": {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                      "ino": st.st_ino + ino_delta, "dev": st.st_dev + 1,
+                                      "run": "f" * 32}}
+        self.assertNotEqual("f" * 32, self.own._run_id)
+        self.persist.ownership_put("Pack", record)
+
+    def test_identity_device_policy_other_run_device_not_compared(self):
+        self._restart_record()
+        self.assertIsNone(self.own.content_reason("Pack"))
+
+    def test_identity_device_policy_other_run_inode_always_compared(self):
+        self._restart_record(ino_delta=1)
+        reason = self.own.content_reason("Pack")
+        self.assertTrue(reason.startswith(REASON_CHANGED_PREFIX), reason)
+
+    def test_identity_device_policy_same_run_device_compared(self):
+        self._owned_pack()
+        with self._patch_dev(self.own, self._path("Pack/e1.mkv")):
+            reason = self.own.content_reason("Pack")
+        self.assertTrue(reason.startswith(REASON_CHANGED_PREFIX), reason)
+        self.assertIn("e1.mkv", reason)
+
+    def test_identity_device_policy_run_boundary_never_evicted(self):
+        self._owned_pack()
+        for i in range(20):
+            self._owned_file("f{:02d}.mkv".format(i))
+        with self._patch_dev(self.own, self._path("Pack/e1.mkv")):
+            reason = self.own.content_reason("Pack")
+        self.assertTrue(reason.startswith(REASON_CHANGED_PREFIX), reason)
+
+    def test_identity_device_policy_restart_untouched_still_eligible(self):
+        self._owned_pack()
+        own2 = TransferOwnership(self.context, self.persist, self.logger, persist_callback=MagicMock())
+        self.assertNotEqual(self.own._run_id, own2._run_id)
+        self.assertIsNone(own2.content_reason("Pack"))
+
+    # Fail closed (D-21 condition a)
+
+    def test_identity_fail_closed_bad_recorded_identity(self):
+        self._owned_pack()
+        self.assertIsNone(self.own.content_reason("Pack"))
+        original = copy.deepcopy(self.persist.ownership["Pack"]["files"]["e1.mkv"])
+        no_mtime = dict(original)
+        del no_mtime["mtime_ns"]
+        no_run = dict(original)
+        del no_run["run"]
+        bad_identities = {"empty": {}, "no_mtime": no_mtime, "str_size": dict(original, size="10"),
+                          "no_run": no_run, "zero_ino": dict(original, ino=0)}
+        for label, bad in bad_identities.items():
+            with self.subTest(bad=label):
+                self.persist.ownership["Pack"]["files"]["e1.mkv"] = bad
+                try:
+                    reason = self.own.content_reason("Pack")
+                    self.assertIsNotNone(reason)
+                    self.assertTrue(reason.startswith(REASON_CHANGED_PREFIX), reason)
+                    self.assertIn("e1.mkv", reason)
+                finally:
+                    self.persist.ownership["Pack"]["files"]["e1.mkv"] = copy.deepcopy(original)
+
+    def test_identity_fail_closed_unreadable_file(self):
+        self._owned_pack()
+        target = self._path("Pack/e1.mkv")
+        real = self.own._stat_identity
+        with patch.object(self.own, "_stat_identity",
+                          side_effect=lambda path: None if path == target else real(path)):
+            reason = self.own.content_reason("Pack")
+        self.assertEqual(REASON_UNOWNED_PREFIX + "e1.mkv", reason)
+
+    def test_identity_fail_closed_scan_raises(self):
+        self._owned_pack()
+        self.logger.reset_mock()
+        with patch.object(self.own, "_scan_disk", side_effect=RuntimeError("secret")):
+            self.assertEqual(REASON_UNREADABLE, self.own.content_reason("Pack"))
+        warnings = self._messages("warning")
+        self.assertEqual(1, len(warnings))
+        self.assertIn("RuntimeError", warnings[0])
+        self.assertNotIn("secret", warnings[0])
+
+    def test_identity_fail_closed_unknown_scan_status(self):
+        self._owned_pack()
+        with patch.object(self.own, "_scan_disk", return_value=("bogus", {})):
+            self.assertEqual(REASON_UNREADABLE, self.own.content_reason("Pack"))
+
+    # Extraction outputs (D-03)
+
+    def test_extracted_recorded_output_eligible(self):
+        sources, rid = self._extract_pack()
+        out = self._ident(self._write("Pack/out/v.mkv", b"v" * 50))
+        self.assertEqual(1, self._add([out], sources, rid))
+        self.assertEqual({"out/v.mkv"}, set(self._extracted().keys()))
+        self.assertIsNone(self.own.content_reason("Pack"))
+
+    def test_extracted_unrecorded_output_blocks(self):
+        self._extract_pack()
+        self._write("Pack/out/other.mkv")
+        self.assertEqual(REASON_UNOWNED_PREFIX + "out/other.mkv", self.own.content_reason("Pack"))
+
+    def test_unowned_source_foreign_file_in_folder_refuses_outputs(self):
+        sources, rid = self._extract_pack()
+        self._write("Pack/part2.rar")
+        out = self._ident(self._write("Pack/out/v.mkv", b"v" * 50))
+        self.logger.reset_mock()
+        self.assertEqual(0, self._add([out], sources, rid))
+        self.assertEqual({}, self._extracted())
+        warnings = [m for m in self._messages("warning") if "part2.rar" in m]
+        self.assertEqual(1, len(warnings))
+
+    def test_unowned_source_transferred_file_rewritten_refuses_outputs(self):
+        sources, rid = self._extract_pack()
+        out = self._ident(self._write("Pack/out/v.mkv", b"v" * 50))
+        self._rewrite_same_size("Pack/e1.mkv")
+        self.assertEqual(0, self._add([out], sources, rid))
+        self.assertEqual({}, self._extracted())
+
+    def test_extracted_output_identity_differs_from_disk_refused(self):
+        sources, rid = self._extract_pack()
+        out = self._ident(self._write("Pack/out/v.mkv", b"v" * 50))
+        self._write("Pack/out/v.mkv", b"w" * 70)
+        self.assertEqual(0, self._add([out], sources, rid))
+        self.assertEqual({}, self._extracted())
+
+    def test_extracted_output_no_longer_on_disk_skipped(self):
+        sources, rid = self._extract_pack()
+        out_v = self._ident(self._write("Pack/out/v.mkv", b"v" * 50))
+        w_path = self._write("Pack/out/w.mkv", b"w" * 60)
+        out_w = self._ident(w_path)
+        os.remove(w_path)
+        self.assertEqual(1, self._add([out_v, out_w], sources, rid))
+        self.assertEqual({"out/v.mkv"}, set(self._extracted().keys()))
+
+    def test_extracted_scan_unreadable_refused(self):
+        sources, rid = self._extract_pack()
+        out = self._ident(self._write("Pack/out/v.mkv", b"v" * 50))
+        with patch.object(self.own, "_scan_disk", return_value=("unreadable", {})):
+            self.assertEqual(0, self._add([out], sources, rid))
+        self.assertEqual({}, self._extracted())
+
+    # Completion and kept outputs
+
+    def test_completion_race_pending_outputs(self):
+        own = self.own
+        self.assertEqual(ClaimResult.FRESH, own.claim("Pack", True))
+        sources = [self._ident(self._write("Pack/a.rar")), self._ident(self._write("Pack/e1.mkv"))]
+        out = self._ident(self._write("Pack/out/v.mkv", b"v" * 50))
+        rid = own.record_id("Pack")
+        self.assertEqual(0, own.add_extracted("Pack", [out], sources=sources, record_id=rid,
+                                              sources_complete=True))
+        self.assertEqual(rid, own._pending_extraction_id("Pack"))
+
+        reached = threading.Event()
+        release = threading.Event()
+        original = own._record_extracted
+        results = []
+
+        def wrapper(*args, **kwargs):
+            reached.set()
+            release.wait(10)
+            return original(*args, **kwargs)
+
+        def run():
+            try:
+                results.append(own.mark_complete("Pack", ["a.rar", "e1.mkv"]))
+            except BaseException as e:  # noqa: BLE001 - reported to the main thread
+                results.append(e)
+
+        with patch.object(own, "_record_extracted", side_effect=wrapper):
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(reached.wait(10))
+                self.assertTrue(own.is_complete("Pack"))
+                reason = own.content_reason("Pack")
+                self.assertEqual(REASON_INCOMPLETE, reason)
+                self.assertIn(reason, TRANSIENT_REASONS)
+            finally:
+                release.set()
+                thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual([True], results)
+        self.assertIsNone(own.content_reason("Pack"))
+        self.assertIn("out/v.mkv", self._extracted())
+
+    def test_completion_race_no_pending_is_final(self):
+        self._owned_pack()
+        self._write("Pack/out/other.mkv")
+        self.assertIsNone(self.own._pending_extraction_id("Pack"))
+        self.assertEqual(REASON_UNOWNED_PREFIX + "out/other.mkv", self.own.content_reason("Pack"))
+
+    def test_completion_race_other_generation_ignored(self):
+        self._owned_pack()
+        self.own._pending_extractions["Pack"] = ("f" * 32, {}, [])
+        self.assertIsNone(self.own.content_reason("Pack"))
+        self._write("Pack/out/other.mkv")
+        self.assertEqual(REASON_UNOWNED_PREFIX + "out/other.mkv", self.own.content_reason("Pack"))
+
+    # Links, replaced roots and unreadable folders
+
+    def test_symlinks_inside_folder_unowned(self):
+        self._owned_pack()
+        self.assertIsNone(self.own.content_reason("Pack"))
+        target_dir = os.path.join(self.parent, "elsewhere")
+        os.mkdir(target_dir)
+        for rel, target in (("link.mkv", self._path("Pack/e1.mkv")), ("ld", target_dir)):
+            with self.subTest(rel=rel):
+                link = self._path("Pack/" + rel)
+                os.symlink(target, link)
+                try:
+                    self.assertEqual(REASON_UNOWNED_PREFIX + rel, self.own.content_reason("Pack"))
+                finally:
+                    os.remove(link)
+
+    def test_replaced_dir_root_by_symlink(self):
+        self._owned_pack()
+        shutil.rmtree(self._path("Pack"))
+        target_dir = os.path.join(self.parent, "elsewhere")
+        os.mkdir(target_dir)
+        os.symlink(target_dir, self._path("Pack"))
+        self.assertEqual(REASON_REPLACED, self.own.content_reason("Pack"))
+
+    def test_replaced_file_root_by_directory_or_symlink(self):
+        self._owned_file()
+        self.assertIsNone(self.own.content_reason("a.mkv"))
+        path = self._path("a.mkv")
+        os.remove(path)
+        os.mkdir(path)
+        self.assertEqual(REASON_REPLACED, self.own.content_reason("a.mkv"))
+        os.rmdir(path)
+        target = self._write("elsewhere.mkv")
+        os.symlink(target, path)
+        self.assertEqual(REASON_REPLACED, self.own.content_reason("a.mkv"))
+
+    def test_local_copy_missing(self):
+        self._owned_pack()
+        shutil.rmtree(self._path("Pack"))
+        self.assertEqual(REASON_LOCAL_MISSING, self.own.content_reason("Pack"))
+
+    def test_walk_error_unreadable(self):
+        self._owned_pack()
+
+        def fake_walk(top, topdown=True, onerror=None, followlinks=False):
+            if onerror is not None:
+                onerror(OSError("denied"))
+            return iter(())
+
+        with patch("controller.transfer_ownership.os.walk", side_effect=fake_walk):
+            reason = self.own.content_reason("Pack")
+        self.assertEqual(REASON_UNREADABLE, reason)
+        self.assertIn(reason, TRANSIENT_REASONS)
+
+    def test_local_path_not_str_unreadable(self):
+        self._owned_pack()
+        self.context.config.lftp.local_path = 5
+        self.assertEqual(REASON_UNREADABLE, self.own.content_reason("Pack"))
+
+    def test_node_limit_too_many(self):
+        self._owned_pack(files=("e1.mkv", "e2.mkv", "e3.mkv", "e4.mkv", "e5.mkv"))
+        with patch("controller.transfer_ownership._AUTO_DELETE_BFS_NODE_LIMIT", 3):
+            self.assertEqual(REASON_TOO_MANY, self.own.content_reason("Pack"))
+
+
+class TestTransferOwnershipSkipLog(BaseTransferOwnershipTestCase):
+    """Skipped-prune log: INFO once per item and reason, DEBUG on repeat (D-11, D-13)."""
+
+    R1 = "transfer not verified complete"
+    R2 = "unowned content in the folder: e1.en.srt"
+
+    def _skips(self, level):
+        return [m for m in self._messages(level) if m.startswith("Auto-delete skipped for ")]
+
+    def test_skip_log_dedup_first_info_exact_text(self):
+        self.own.log_skip("Pack", self.R1)
+        self.assertEqual(["Auto-delete skipped for 'Pack': {}; local copy left in place".format(self.R1)],
+                         self._skips("info"))
+
+    def test_skip_log_dedup_repeat_is_debug(self):
+        self.own.log_skip("Pack", self.R1)
+        self.own.log_skip("Pack", self.R1)
+        self.assertEqual(1, len(self._skips("info")))
+        self.assertEqual(1, len(self._skips("debug")))
+
+    def test_skip_log_dedup_changed_reason_info_again(self):
+        self.own.log_skip("Pack", self.R1)
+        self.own.log_skip("Pack", self.R1)
+        self.own.log_skip("Pack", self.R2)
+        infos = self._skips("info")
+        self.assertEqual(2, len(infos))
+        self.assertIn(self.R2, infos[1])
+
+    def test_skip_log_dedup_per_item(self):
+        self.own.log_skip("Pack", self.R1)
+        self.own.log_skip("Other", self.R1)
+        infos = self._skips("info")
+        self.assertEqual(2, len(infos))
+        self.assertIn("'Other'", infos[1])
+
+    def test_skip_log_dedup_cleared_by_retire(self):
+        self._owned_pack()
+        self.own.log_skip("Pack", self.R1)
+        self.assertTrue(self.own.retire("Pack", "pruned"))
+        self.own.log_skip("Pack", self.R1)
+        self.own.log_skip("Pack", self.R2)
+        self.assertEqual(3, len(self._skips("info")))
+
+    def test_skip_log_dedup_cleared_by_fresh_claim(self):
+        self.own.log_skip("Fresh", self.R1)
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("Fresh", True))
+        self.own.log_skip("Fresh", self.R1)
+        self.assertEqual(2, len(self._skips("info")))
+
+    def test_skip_log_dedup_name_with_crlf_sanitized(self):
+        self.own.log_skip("Pack\r\nINFO forged", self.R1)
+        infos = self._skips("info")
+        self.assertEqual(1, len(infos))
+        self.assertNotIn("\r", infos[0])
+        self.assertNotIn("\n", infos[0])
+
+    def test_skip_log_dedup_bounded_map_evicts(self):
+        self.own.log_skip("R0000", self.R1)
+        for i in range(1, 1001):
+            self.own.log_skip("R{:04d}".format(i), self.R1)
+        self.assertEqual(1001, len(self._skips("info")))
+        self.own.log_skip("R0000", self.R1)
+        self.assertEqual(1002, len(self._skips("info")))
+        self.assertLessEqual(len(self.own._last_logged), 1000)
 
 
 if __name__ == "__main__":
