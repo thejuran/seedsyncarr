@@ -95,7 +95,7 @@ Plans:
 
 **Wave 4** *(blocked on Wave 3 completion)*
 
-- [ ] 131-04-PLAN.md — Claim and save ownership before every transfer start (no save, no transfer; generic error, retryable), abandoned claims voided at startup, re-grab reset, Delete Local retirement, one-time upgrade notice, stale comment fix
+- [x] 131-04-PLAN.md — Claim and save ownership before every transfer start (no save, no transfer; generic error, retryable), abandoned claims voided at startup, re-grab reset, Delete Local retirement, one-time upgrade notice, stale comment fix
 
 **Wave 5** *(blocked on Wave 4 completion)*
 
@@ -169,7 +169,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 4/11 | In Progress|  |
+| 131. Prune Only Transferred Files | 5/11 | In Progress|  |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
