@@ -111,7 +111,7 @@ Plans:
 
 **Wave 8** *(blocked on Wave 7 completion)*
 
-- [ ] 131-11-PLAN.md — Existing auto-delete tests given ownership records before the rule changes (test-support helpers with their own tests), so every wave ends green
+- [x] 131-11-PLAN.md — Existing auto-delete tests given ownership records before the rule changes (test-support helpers with their own tests), so every wave ends green
 
 **Wave 9** *(blocked on Wave 8 completion)*
 
@@ -169,7 +169,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 8/11 | In Progress|  |
+| 131. Prune Only Transferred Files | 9/11 | In Progress|  |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
