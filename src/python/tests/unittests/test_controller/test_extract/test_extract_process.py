@@ -1,5 +1,7 @@
 import unittest
+import datetime
 import logging
+import pickle
 from unittest.mock import patch
 import sys
 import multiprocessing
@@ -10,7 +12,7 @@ import time
 import pytest
 
 from model import ModelFile
-from controller.extract import ExtractProcess, ExtractListener, ExtractStatus
+from controller.extract import ExtractProcess, ExtractListener, ExtractStatus, ExtractCompletedResult
 
 
 class TestExtractProcess(unittest.TestCase):
@@ -237,7 +239,7 @@ class TestExtractProcess(unittest.TestCase):
 
         self.extract_counter = multiprocessing.Value('i', 0)
 
-        def _extract(file: ModelFile):
+        def _extract(file: ModelFile, ownership_id=None, seq=0):
             print(file.name)
             if self.extract_counter.value == 0:
                 self.assertEqual("a", file.name)
@@ -282,3 +284,92 @@ class TestExtractProcess(unittest.TestCase):
         self.process.extract(c)
         while self.extract_counter.value < 3:
             time.sleep(0.01)
+
+    def _dispatch_reporting_outcomes(self):
+        """
+        Mock dispatch that closes request 5 (as a rejected request) and
+        completes every other request under its number.
+        """
+        holder = {}
+
+        def _add_listener(listener: ExtractListener):
+            holder["listener"] = listener
+        self.mock_dispatch.add_listener.side_effect = _add_listener
+
+        def _extract(file: ModelFile, ownership_id=None, seq=0):
+            if seq == 5:
+                holder["listener"].extract_request_closed(seq)
+            else:
+                holder["listener"].extract_completed(name=file.name, is_dir=file.is_dir, outputs=[],
+                                                     sources=[], ownership_id=ownership_id, seq=seq,
+                                                     sources_complete=False)
+        self.mock_dispatch.extract.side_effect = _extract
+
+    @pytest.mark.timeout(10)
+    def test_rejected_request_closed_under_its_number(self):
+        self._dispatch_reporting_outcomes()
+        a = ModelFile("a", True)
+        a.local_size = 100
+
+        self.process = ExtractProcess(out_dir_path="", local_path="")
+        self.process.start()
+        self.process.extract(a, ownership_id="rid-1", seq=5)
+
+        closed = []
+        while not closed:
+            closed = self.process.pop_closed()
+            time.sleep(0.01)
+        self.assertEqual([5], closed)
+        self.assertEqual([], self.process.pop_completed())
+
+    @pytest.mark.timeout(10)
+    def test_completed_request_carries_its_number_and_is_not_closed(self):
+        self._dispatch_reporting_outcomes()
+        b = ModelFile("b", True)
+        b.local_size = 100
+        c = ModelFile("c", True)
+        c.local_size = 100
+
+        self.process = ExtractProcess(out_dir_path="", local_path="")
+        self.process.start()
+        self.process.extract(b, ownership_id="rid-1", seq=6)
+        self.process.extract(c, ownership_id="rid-2", seq=5)
+
+        completed = []
+        closed = []
+        while not completed or not closed:
+            completed += self.process.pop_completed()
+            closed += self.process.pop_closed()
+            time.sleep(0.01)
+        self.assertEqual(1, len(completed))
+        self.assertEqual("b", completed[0].name)
+        self.assertEqual(6, completed[0].seq)
+        self.assertEqual("rid-1", completed[0].ownership_id)
+        self.assertEqual([5], closed)
+        self.assertNotIn(6, closed + self.process.pop_closed())
+
+
+class TestExtractCompletedResult(unittest.TestCase):
+    """Plain data carried across the process queue; needs no child process."""
+
+    def test_defaults(self):
+        result = ExtractCompletedResult(datetime.datetime.now(), "Pack", True)
+        self.assertEqual([], result.outputs)
+        self.assertEqual([], result.sources)
+        self.assertIsNone(result.ownership_id)
+        self.assertEqual(0, result.seq)
+        self.assertIs(False, result.sources_complete)
+
+    def test_fields_survive_pickle(self):
+        output = {"path": "/d/Pack/v.mkv", "size": 1, "mtime_ns": 2, "ino": 3, "dev": 4}
+        source = {"path": "/d/Pack/a.rar", "size": 5, "mtime_ns": 6, "ino": 7, "dev": 8}
+        result = ExtractCompletedResult(datetime.datetime.now(), "Pack", True, outputs=[output],
+                                        sources=[source], ownership_id="abc", seq=7, sources_complete=True)
+        for value in (result, pickle.loads(pickle.dumps(result))):
+            self.assertEqual("Pack", value.name)
+            self.assertIs(True, value.is_dir)
+            self.assertEqual([output], value.outputs)
+            self.assertEqual([source], value.sources)
+            self.assertEqual("abc", value.ownership_id)
+            self.assertEqual(7, value.seq)
+            self.assertIs(True, value.sources_complete)

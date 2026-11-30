@@ -37,6 +37,7 @@ from unittest.mock import MagicMock, patch
 from controller import Controller
 from controller.completion_gate import Verdict
 from controller.controller_persist import ControllerPersist
+from controller.extract import ExtractCompletedResult
 from controller.scan import ScannerResult
 from controller.webhook_manager import WebhookManager
 from lftp import LftpError
@@ -975,3 +976,207 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
     def test_abandoned_claim_kept_when_local_scan_failed(self):
         files = self._abandoned()
         self._assert_kept_three_cycles(files, local_scan=self._scan(ok=False), lftp_statuses=[])
+
+
+EXTRACT_PACK_FILES = [("a.rar", 10, 10), ("e1.mkv", 10, 10)]
+
+
+class TestOwnershipExtractionOutputs(BaseOwnershipScenarioTestCase):
+    """Files SeedSyncarr's extractor publishes into an owned folder are recorded (D-03, D-19, PRUNE-07).
+
+    "Pack" is owned with the transferred files a.rar and e1.mkv on disk;
+    TMP/Pack/v.mkv is the extracted file. Results reach the pipeline through
+    pop_completed_extractions in Controller.process().
+    """
+
+    _scan = staticmethod(TestOwnershipCompletionAndLifecycle._scan)
+    _model_dir = staticmethod(TestOwnershipCompletionAndLifecycle._model_dir)
+    _cycle = TestOwnershipCompletionAndLifecycle._cycle
+    _owned_incomplete = TestOwnershipCompletionAndLifecycle._owned_incomplete
+
+    # --- helpers -------------------------------------------------------------
+
+    def _path(self, rel):
+        return os.path.join(self.tmp, *rel.split("/"))
+
+    def _ident(self, rel):
+        path = self._path(rel)
+        st = os.lstat(path)
+        return {"path": path, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino,
+                "dev": st.st_dev}
+
+    @staticmethod
+    def _numbers(identity):
+        return identity["size"], identity["mtime_ns"], identity["ino"], identity["dev"]
+
+    def _owned_pack(self, complete=True):
+        self._owned_incomplete("Pack", True, ["a.rar", "e1.mkv"])
+        if complete:
+            self._cycle([self._model_dir("Pack", EXTRACT_PACK_FILES)])
+            self.assertTrue(self._record("Pack")["complete"])
+        self._write("Pack/v.mkv", data=b"v" * 40)
+        return self._own().record_id("Pack")
+
+    def _srcs(self):
+        return [self._ident("Pack/a.rar"), self._ident("Pack/e1.mkv")]
+
+    @staticmethod
+    def _result(name, outputs, sources, ownership_id, sources_complete=True):
+        result = ExtractCompletedResult(datetime.now(), name, True)
+        result.outputs = outputs
+        result.sources = sources
+        result.ownership_id = ownership_id
+        result.sources_complete = sources_complete
+        return result
+
+    def _valid(self, rid):
+        return self._result("Pack", [self._ident("Pack/v.mkv")], self._srcs(), rid)
+
+    def _deliver(self, result):
+        self.mock_file_op_manager.pop_completed_extractions.return_value = [result]
+        try:
+            self.controller.process()
+        finally:
+            self.mock_file_op_manager.pop_completed_extractions.return_value = []
+
+    def _extracted(self, name="Pack"):
+        return {key: self._numbers(value) for key, value in self._record(name)["extracted"].items()}
+
+    def _all_warnings(self):
+        return self._messages("warning") + self._child_messages("warning")
+
+    # --- recording -----------------------------------------------------------
+
+    def test_extracted_valid_result_recorded(self):
+        rid = self._owned_pack()
+        expected = {"v.mkv": self._numbers(self._ident("Pack/v.mkv"))}
+        before = self.persist_callback.call_count
+        self._deliver(self._valid(rid))
+        self.assertEqual(expected, self._extracted())
+        self.assertIsNone(self._own().content_reason("Pack"))
+        self.assertEqual(before + 1, self.persist_callback.call_count)
+
+    def test_extracted_empty_outputs_leave_file_unowned(self):
+        rid = self._owned_pack()
+        self._deliver(self._result("Pack", [], self._srcs(), rid))
+        self.assertEqual({}, self._extracted())
+        reason = self._own().content_reason("Pack")
+        self.assertTrue(reason.startswith("unowned content in the folder: "), reason)
+        self.assertIn("v.mkv", reason)
+
+    def test_extracted_never_creates_record(self):
+        self._write("Hand/v.mkv")
+        self._write("Hand/a.rar")
+        result = self._result("Hand", [self._ident("Hand/v.mkv")], [self._ident("Hand/a.rar")], "rid-x")
+        self._deliver(result)
+        self.assertIsNone(self._record("Hand"))
+        self.assertFalse(self._own().has_record("Hand"))
+
+    # --- ordering ------------------------------------------------------------
+
+    def test_extracted_pending_extraction_same_cycle_as_completion(self):
+        rid = self._owned_pack(complete=False)
+        self.assertFalse(self._record("Pack")["complete"])
+        expected = {"v.mkv": self._numbers(self._ident("Pack/v.mkv"))}
+        model = Model()
+        model.add_file(self._model_dir("Pack", EXTRACT_PACK_FILES))
+        self.mock_scan_manager.pop_latest_results.return_value = (self._scan(), self._scan(), None)
+        self.mock_model_builder.has_changes.return_value = True
+        self.mock_model_builder.build_model.return_value = model
+        try:
+            self._deliver(self._valid(rid))
+        finally:
+            self.mock_scan_manager.pop_latest_results.return_value = (None, None, None)
+            self.mock_model_builder.has_changes.return_value = False
+        record = self._record("Pack")
+        self.assertTrue(record["complete"])
+        self.assertEqual(expected, self._extracted())
+        self.assertIsNone(self._own().content_reason("Pack"))
+
+    def test_extracted_pending_extraction_applied_two_calls_later(self):
+        rid = self._owned_pack(complete=False)
+        expected = {"v.mkv": self._numbers(self._ident("Pack/v.mkv"))}
+        self._deliver(self._valid(rid))
+        self.assertFalse(self._record("Pack")["complete"])
+        self.controller.process()
+        self.assertEqual({}, self._extracted())
+        self._cycle([self._model_dir("Pack", EXTRACT_PACK_FILES)])
+        self.assertTrue(self._record("Pack")["complete"])
+        self.assertEqual(expected, self._extracted())
+
+    # --- provenance ----------------------------------------------------------
+
+    def test_extracted_unowned_source_foreign_archive(self):
+        rid = self._owned_pack()
+        self._write("Pack/local.rar")
+        result = self._valid(rid)
+        result.sources = result.sources + [self._ident("Pack/local.rar")]
+        self.controller.logger.reset_mock()
+        self._deliver(result)
+        self.assertEqual({}, self._extracted())
+        self.assertEqual(1, len([m for m in self._all_warnings() if "local.rar" in m]))
+
+    def test_extracted_unowned_source_multipart_volume_removed_before_processing(self):
+        rid = self._owned_pack()
+        self._write("Pack/a.r00")
+        result = self._valid(rid)
+        result.sources = result.sources + [self._ident("Pack/a.r00")]
+        os.remove(self._path("Pack/a.r00"))
+        self.controller.logger.reset_mock()
+        self._deliver(result)
+        self.assertEqual({}, self._extracted())
+        self.assertEqual(1, len([m for m in self._all_warnings() if "a.r00" in m]))
+        reason = self._own().content_reason("Pack")
+        self.assertTrue(reason.startswith("unowned content in the folder: "), reason)
+        self.assertIn("v.mkv", reason)
+
+    def test_extracted_unowned_source_rewritten_archive(self):
+        rid = self._owned_pack()
+        self._write("Pack/a.rar", data=b"y" * 25)
+        self._deliver(self._valid(rid))
+        self.assertEqual({}, self._extracted())
+
+    def test_extracted_unowned_source_incomplete_report(self):
+        rid = self._owned_pack()
+        self._deliver(self._result("Pack", [self._ident("Pack/v.mkv")], self._srcs(), rid,
+                                   sources_complete=False))
+        self.assertEqual({}, self._extracted())
+        result = self._valid(rid)
+        if hasattr(result, "sources_complete"):
+            del result.sources_complete
+        self._deliver(result)
+        self.assertEqual({}, self._extracted())
+
+    def test_extracted_wrong_or_missing_record_id(self):
+        old_rid = self._owned_pack()
+        self._deliver(self._valid(None))
+        self.assertEqual({}, self._extracted())
+        shutil.rmtree(self._path("Pack"))
+        self._own().claim("Pack", True)
+        new_rid = self._own().record_id("Pack")
+        self.assertNotEqual(old_rid, new_rid)
+        for rel in ("a.rar", "e1.mkv"):
+            self._write("Pack/" + rel)
+        self._cycle([self._model_dir("Pack", EXTRACT_PACK_FILES)])
+        self.assertTrue(self._record("Pack")["complete"])
+        self._write("Pack/v.mkv", data=b"v" * 40)
+        self._deliver(self._valid(old_rid))
+        self.assertEqual({}, self._extracted())
+
+    def test_extracted_empty_sources(self):
+        rid = self._owned_pack()
+        self._deliver(self._result("Pack", [self._ident("Pack/v.mkv")], [], rid))
+        self.assertEqual({}, self._extracted())
+
+    def test_extracted_output_outside_item_folder(self):
+        rid = self._owned_pack()
+        self._write("Other/x.mkv")
+        self._deliver(self._result("Pack", [self._ident("Other/x.mkv")], self._srcs(), rid))
+        self.assertEqual({}, self._extracted())
+
+    def test_extracted_magicmock_result_ignored(self):
+        self._owned_pack()
+        result = MagicMock()
+        result.name = "Pack"
+        self._deliver(result)
+        self.assertEqual({}, self._extracted())

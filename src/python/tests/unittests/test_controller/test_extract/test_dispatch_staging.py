@@ -2,6 +2,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from unittest.mock import MagicMock, patch
@@ -10,7 +11,7 @@ import pytest
 
 from common import overrides, Constants
 from model import ModelFile
-from controller.extract import ExtractDispatch, ExtractListener, ExtractError
+from controller.extract import ExtractDispatch, ExtractDispatchError, ExtractListener, ExtractError
 
 
 class RecordingExtractListener(ExtractListener):
@@ -29,7 +30,8 @@ class RecordingExtractListener(ExtractListener):
         return {path: os.path.exists(path) for path in self.watched_paths}
 
     @overrides(ExtractListener)
-    def extract_completed(self, name: str, is_dir: bool):
+    def extract_completed(self, name: str, is_dir: bool, outputs=None, sources=None,
+                          ownership_id=None, seq=0, sources_complete=False):
         self.completed.append((name, is_dir, self._snapshot()))
         self.event.set()
 
@@ -520,3 +522,557 @@ class TestExtractDispatchStagingRealArchive(unittest.TestCase):
         with open(final_path, "rb") as f:
             self.assertEqual(self.CONTENT, f.read())
         self.assertFalse(os.path.exists(self.staging_root))
+
+
+def _identity(path):
+    st = os.lstat(path)
+    return {"path": path, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino, "dev": st.st_dev}
+
+
+class _OutputsDispatchCase(unittest.TestCase):
+    """
+    Real dispatch through the staging directory with Extract.extract_archive
+    patched; a MagicMock listener; the dispatch is stopped in addCleanup.
+
+    By default one temporary directory is both the local path and the out
+    dir path (the item's folder is <root>/Pack, and outputs land there).
+    """
+
+    SEPARATE_OUT = False
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="test_dispatch_outputs_")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        if self.SEPARATE_OUT:
+            self.local = os.path.join(self.root, "local")
+            self.out = os.path.join(self.root, "out")
+            os.makedirs(self.local)
+            os.makedirs(self.out)
+        else:
+            self.local = self.root
+            self.out = self.root
+        self.staging_root = os.path.join(self.out, Constants.EXTRACT_STAGING_DIR_NAME)
+        self.pack = os.path.join(self.local, "Pack")
+        self.out_pack = os.path.join(self.out, "Pack")
+
+        is_archive_patcher = patch("controller.extract.dispatch.Extract.is_archive", return_value=True)
+        self.addCleanup(is_archive_patcher.stop)
+        is_archive_patcher.start()
+        extract_patcher = patch("controller.extract.dispatch.Extract.extract_archive")
+        self.addCleanup(extract_patcher.stop)
+        self.mock_extract_archive = extract_patcher.start()
+
+        self.listener = MagicMock()
+        self.dispatch = self._make_dispatch(self.out)
+
+    def _make_dispatch(self, out_dir_path):
+        dispatch = ExtractDispatch(out_dir_path=out_dir_path, local_path=self.local)
+        dispatch.logger = MagicMock()
+        dispatch.add_listener(self.listener)
+        dispatch.start()
+        self.addCleanup(dispatch.stop)
+        return dispatch
+
+    # --- helpers --------------------------------------------------------------
+
+    def _write(self, path, data=b"x" * 16):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def _pack_model(self, archives=("a.rar",)):
+        root_file = ModelFile("Pack", True)
+        root_file.local_size = 4 * len(archives)
+        for archive in archives:
+            child = ModelFile(archive, False)
+            child.local_size = 4
+            root_file.add_child(child)
+        return root_file
+
+    def _pack_on_disk(self, files=("a.rar", "e1.mkv")):
+        return {name: self._write(os.path.join(self.pack, name)) for name in files}
+
+    def _extract_writes(self, *rels, data=b"v" * 32, before=None, after=None):
+        """Side effect that writes each rel into the staging dir it is given."""
+        def _extract(archive_path, out_dir_path):
+            if before is not None:
+                before(archive_path, out_dir_path)
+            for rel in rels:
+                self._write(os.path.join(out_dir_path, *rel.split("/")), data)
+            if after is not None:
+                after(archive_path, out_dir_path)
+        self.mock_extract_archive.side_effect = _extract
+
+    def _wait_for(self, predicate, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() > deadline:
+                self.fail("dispatch never reported the outcome")
+            time.sleep(0.02)
+
+    def _wait_done(self):
+        self._wait_for(lambda: self.listener.extract_completed.called or self.listener.extract_failed.called)
+
+    def _completed_kwargs(self):
+        self._wait_done()
+        self.listener.extract_failed.assert_not_called()
+        self.listener.extract_completed.assert_called_once()
+        return self.listener.extract_completed.call_args.kwargs
+
+    def _warnings(self, dispatch=None):
+        dispatch = dispatch or self.dispatch
+        return [str(c.args[0]) for c in dispatch.logger.warning.call_args_list if c.args]
+
+    @staticmethod
+    def _by_path(entries):
+        return {entry["path"]: entry for entry in entries}
+
+
+class TestExtractDispatchPublishedOutputs(_OutputsDispatchCase):
+    """
+    The extractor reports every file it published into the item's folder, and
+    every file that was in the folder immediately before each archive was read
+    (companion volumes included), with identities, under the ownership record
+    id and request number it was given (D-03, D-19).
+    """
+
+    @pytest.mark.timeout(10)
+    def test_outputs_one_archive_reports_output_sources_id_and_seq(self):
+        on_disk = self._pack_on_disk()
+        expected_sources = {path: _identity(path) for path in on_disk.values()}
+        self._extract_writes("v.mkv")
+
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+
+        self.assertEqual(("Pack", True), self.listener.extract_completed.call_args.args)
+        final = os.path.join(self.out_pack, "v.mkv")
+        self.assertEqual([_identity(final)], kwargs["outputs"])
+        self.assertEqual(expected_sources, self._by_path(kwargs["sources"]))
+        self.assertEqual(2, len(kwargs["sources"]))
+        self.assertEqual("rid-1", kwargs["ownership_id"])
+        self.assertEqual(3, kwargs["seq"])
+        self.assertIs(True, kwargs["sources_complete"])
+
+    @pytest.mark.timeout(10)
+    def test_outputs_sources_include_companion_volumes(self):
+        on_disk = self._pack_on_disk(("a.rar", "a.r00", "e1.mkv"))
+        expected_sources = {path: _identity(path) for path in on_disk.values()}
+        self._extract_writes("v.mkv")
+
+        # The model lists only a.rar; a.r00 is on disk (the archive tool reads it)
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+
+        self.assertEqual(expected_sources, self._by_path(kwargs["sources"]))
+        self.assertIs(True, kwargs["sources_complete"])
+
+    @pytest.mark.timeout(10)
+    def test_outputs_sources_include_companion_volumes_removed_during_extraction(self):
+        on_disk = self._pack_on_disk(("a.rar", "a.r00", "e1.mkv"))
+        volume = on_disk["a.r00"]
+        volume_identity = _identity(volume)
+        self._extract_writes("v.mkv", before=lambda *_: os.remove(volume))
+
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+
+        self.assertFalse(os.path.exists(volume))
+        self.assertEqual(volume_identity, self._by_path(kwargs["sources"])[volume])
+
+    @pytest.mark.timeout(10)
+    def test_outputs_without_ownership_id_or_seq(self):
+        self._pack_on_disk()
+        self._extract_writes("v.mkv")
+
+        self.dispatch.extract(self._pack_model())
+        kwargs = self._completed_kwargs()
+
+        self.assertIsNone(kwargs["ownership_id"])
+        self.assertEqual(0, kwargs["seq"])
+
+    @pytest.mark.timeout(10)
+    def test_outputs_source_lstat_failure_listed_without_identity(self):
+        on_disk = self._pack_on_disk()
+        failing = on_disk["e1.mkv"]
+        self._extract_writes("v.mkv")
+        real_lstat = os.lstat
+
+        def _lstat(path, *args, **kwargs):
+            if os.fspath(path) == failing:
+                raise OSError("simulated lstat failure")
+            return real_lstat(path, *args, **kwargs)
+        lstat_patcher = patch("controller.extract.dispatch.os.lstat", side_effect=_lstat)
+        self.addCleanup(lstat_patcher.stop)
+        lstat_patcher.start()
+
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+        lstat_patcher.stop()
+
+        self.assertEqual({"path": failing}, self._by_path(kwargs["sources"])[failing])
+        self.assertTrue(os.path.isfile(os.path.join(self.out_pack, "v.mkv")))
+
+    @pytest.mark.timeout(10)
+    def test_outputs_source_symlink_listed_without_identity(self):
+        on_disk = self._pack_on_disk()
+        link = os.path.join(self.pack, "link.mkv")
+        os.symlink(on_disk["e1.mkv"], link)
+        self._extract_writes("v.mkv")
+
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+
+        self.assertEqual({"path": link}, self._by_path(kwargs["sources"])[link])
+
+    @pytest.mark.timeout(10)
+    def test_outputs_sources_incomplete_on_walk_error(self):
+        self._pack_on_disk()
+        self._extract_writes("v.mkv")
+        real_walk = os.walk
+        pack = self.pack
+
+        def _walk(top, *args, **kwargs):
+            if os.fspath(top) == pack:
+                onerror = kwargs.get("onerror")
+                if onerror is not None:
+                    onerror(OSError("simulated walk failure"))
+                return iter(())
+            return real_walk(top, *args, **kwargs)
+        walk_patcher = patch("controller.extract.dispatch.os.walk", side_effect=_walk)
+        self.addCleanup(walk_patcher.stop)
+        walk_patcher.start()
+
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+        walk_patcher.stop()
+
+        self.assertIs(False, kwargs["sources_complete"])
+
+    @pytest.mark.timeout(10)
+    def test_outputs_sources_incomplete_over_limit(self):
+        self._pack_on_disk(("a.rar", "a.r00", "e1.mkv"))
+        self._extract_writes("v.mkv")
+        limit_patcher = patch("controller.extract.dispatch._SOURCES_LIMIT", 2, create=True)
+        self.addCleanup(limit_patcher.stop)
+        limit_patcher.start()
+
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+
+        self.assertIs(False, kwargs["sources_complete"])
+        self.assertTrue(os.path.isfile(os.path.join(self.out_pack, "v.mkv")))
+
+    @pytest.mark.timeout(10)
+    def test_outputs_two_archives_one_call(self):
+        on_disk = self._pack_on_disk(("a.rar", "b.rar", "e1.mkv"))
+
+        def _extract(archive_path, out_dir_path):
+            stem = os.path.splitext(os.path.basename(archive_path))[0]
+            self._write(os.path.join(out_dir_path, "v_{}.mkv".format(stem)), b"v" * 32)
+        self.mock_extract_archive.side_effect = _extract
+
+        self.dispatch.extract(self._pack_model(("a.rar", "b.rar")), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+
+        outputs = self._by_path(kwargs["outputs"])
+        finals = {os.path.join(self.out_pack, "v_a.mkv"), os.path.join(self.out_pack, "v_b.mkv")}
+        self.assertEqual(finals, set(outputs))
+        source_paths = [entry["path"] for entry in kwargs["sources"]]
+        for path in on_disk.values():
+            self.assertEqual(1, source_paths.count(path), path)
+        first_archive = self.mock_extract_archive.call_args_list[0].kwargs["archive_path"]
+        first_stem = os.path.splitext(os.path.basename(first_archive))[0]
+        first_output = os.path.join(self.out_pack, "v_{}.mkv".format(first_stem))
+        self.assertEqual(outputs[first_output], self._by_path(kwargs["sources"])[first_output])
+
+    @pytest.mark.timeout(10)
+    def test_outputs_rewritten_source_listed_twice(self):
+        on_disk = self._pack_on_disk(("a.rar", "b.rar", "e1.mkv"))
+        e1 = on_disk["e1.mkv"]
+        calls = []
+
+        def _extract(archive_path, out_dir_path):
+            calls.append(archive_path)
+            stem = os.path.splitext(os.path.basename(archive_path))[0]
+            self._write(os.path.join(out_dir_path, "v_{}.mkv".format(stem)), b"v" * 32)
+            if len(calls) == 1:
+                self._write(e1, b"rewritten" * 10)
+        self.mock_extract_archive.side_effect = _extract
+
+        self.dispatch.extract(self._pack_model(("a.rar", "b.rar")), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+
+        listed = [entry for entry in kwargs["sources"] if entry["path"] == e1]
+        self.assertEqual(2, len(listed))
+        self.assertNotEqual(listed[0]["size"], listed[1]["size"])
+        self.assertEqual(_identity(e1), listed[1])
+
+    @pytest.mark.timeout(10)
+    def test_outputs_single_file_task_sources_are_the_archive(self):
+        archive = self._write(os.path.join(self.local, "a.rar"))
+        expected = _identity(archive)
+        self._write(os.path.join(self.local, "unrelated.mkv"))
+        self._extract_writes("single.mkv")
+        model = ModelFile("a.rar", False)
+        model.local_size = 4
+
+        self.dispatch.extract(model, ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+
+        self.assertEqual([expected], kwargs["sources"])
+        self.assertIs(True, kwargs["sources_complete"])
+
+    @pytest.mark.timeout(10)
+    def test_outputs_whole_directory_move_lists_every_file(self):
+        self._pack_on_disk()
+        self._extract_writes("sub/x1.mkv", "sub/x2.mkv")
+
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+
+        finals = [os.path.join(self.out_pack, "sub", "x1.mkv"), os.path.join(self.out_pack, "sub", "x2.mkv")]
+        self.assertEqual({path: _identity(path) for path in finals}, self._by_path(kwargs["outputs"]))
+        self.assertEqual(2, len(kwargs["outputs"]))
+
+    @pytest.mark.timeout(10)
+    def test_outputs_merge_lists_only_new_files(self):
+        self._pack_on_disk()
+        old = self._write(os.path.join(self.out_pack, "sub", "old.mkv"))
+        self._extract_writes("sub/new.mkv")
+
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+
+        new = os.path.join(self.out_pack, "sub", "new.mkv")
+        self.assertEqual([_identity(new)], kwargs["outputs"])
+        self.assertTrue(os.path.isfile(old))
+
+    @pytest.mark.timeout(10)
+    def test_outputs_replace_lists_new_identity(self):
+        self._pack_on_disk()
+        final = self._write(os.path.join(self.out_pack, "v.mkv"), b"old")
+        self._extract_writes("v.mkv", data=b"n" * 64)
+
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+
+        self.assertEqual([_identity(final)], kwargs["outputs"])
+        self.assertEqual(64, kwargs["outputs"][0]["size"])
+
+    @pytest.mark.timeout(10)
+    def test_outputs_not_reported_on_extraction_error(self):
+        self._pack_on_disk()
+
+        def _extract(archive_path, out_dir_path):
+            raise ExtractError("CRC failed")
+        self.mock_extract_archive.side_effect = _extract
+
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=3)
+        self._wait_done()
+
+        self.listener.extract_failed.assert_called_once_with("Pack", True)
+        self.listener.extract_completed.assert_not_called()
+
+    @pytest.mark.timeout(10)
+    def test_outputs_published_lstat_failure_does_not_fail_extraction(self):
+        self._pack_on_disk()
+        failing = os.path.join(self.out_pack, "v1.mkv")
+        kept = os.path.join(self.out_pack, "v2.mkv")
+        self._extract_writes("v1.mkv", "v2.mkv")
+        real_lstat = os.lstat
+
+        def _lstat(path, *args, **kwargs):
+            if os.fspath(path) == failing:
+                raise OSError("simulated lstat failure")
+            return real_lstat(path, *args, **kwargs)
+        lstat_patcher = patch("controller.extract.dispatch.os.lstat", side_effect=_lstat)
+        self.addCleanup(lstat_patcher.stop)
+        lstat_patcher.start()
+
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=3)
+        kwargs = self._completed_kwargs()
+        lstat_patcher.stop()
+
+        outputs = self._by_path(kwargs["outputs"])
+        self.assertNotIn(failing, outputs)
+        self.assertEqual(_identity(kept), outputs[kept])
+        self.assertTrue(os.path.isfile(failing))
+        self.assertEqual(1, len([w for w in self._warnings() if "v1.mkv" in w]))
+
+
+class TestExtractDispatchRequestOutcome(_OutputsDispatchCase):
+    """Every numbered extract request ends in exactly one outcome: a completion or a closure."""
+
+    @pytest.mark.timeout(10)
+    def test_request_outcome_accepted_completes_under_its_number(self):
+        self._pack_on_disk()
+        self._extract_writes("v.mkv")
+
+        accepted = self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=11)
+        kwargs = self._completed_kwargs()
+
+        self.assertIs(True, accepted)
+        self.assertEqual(11, kwargs["seq"])
+        self.listener.extract_request_closed.assert_not_called()
+
+    @pytest.mark.timeout(10)
+    def test_request_outcome_rejected_request_closed(self):
+        empty = ModelFile("Empty", True)
+        empty.local_size = 0
+        with self.assertRaises(ExtractDispatchError):
+            self.dispatch.extract(empty, ownership_id="rid-1", seq=12)
+        self.listener.extract_request_closed.assert_called_once_with(12)
+        self.listener.extract_completed.assert_not_called()
+
+    @pytest.mark.timeout(10)
+    def test_request_outcome_duplicate_request_closed(self):
+        self._pack_on_disk()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def _extract(archive_path, out_dir_path):
+            release.wait(5)
+            self._write(os.path.join(out_dir_path, "v.mkv"), b"v" * 32)
+        self.mock_extract_archive.side_effect = _extract
+
+        first = self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=21)
+        second = self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=22)
+        self.listener.extract_request_closed.assert_called_once_with(22)
+        release.set()
+        kwargs = self._completed_kwargs()
+
+        self.assertIs(True, first)
+        self.assertIs(False, second)
+        self.assertEqual(21, kwargs["seq"])
+        self.listener.extract_request_closed.assert_called_once_with(22)
+
+    @pytest.mark.timeout(10)
+    def test_request_outcome_failed_request_closed_after_failure(self):
+        self._pack_on_disk()
+
+        def _extract(archive_path, out_dir_path):
+            raise ExtractError("CRC failed")
+        self.mock_extract_archive.side_effect = _extract
+
+        self.dispatch.extract(self._pack_model(), ownership_id="rid-1", seq=31)
+        self._wait_for(lambda: self.listener.extract_request_closed.called)
+
+        self.listener.extract_request_closed.assert_called_once_with(31)
+        names = [c[0] for c in self.listener.mock_calls]
+        self.assertLess(names.index("extract_failed"), names.index("extract_request_closed"))
+        self.listener.extract_completed.assert_not_called()
+
+
+class TestExtractDispatchDestinationContainment(_OutputsDispatchCase):
+    """
+    D-26: the extractor writes only inside the configured extraction folder.
+    A staging or output directory that resolves outside it (a symlink placed
+    before extraction or while the archive tool runs) refuses the task before
+    anything is read or published; cleanup never removes anything through
+    such a path.
+    """
+
+    SEPARATE_OUT = True
+
+    def setUp(self):
+        super().setUp()
+        self.outside = tempfile.mkdtemp(prefix="test_dispatch_outside_")
+        self.addCleanup(shutil.rmtree, self.outside, True)
+        self._pack_on_disk()
+
+    def _wait_closed(self, timeout=2.0):
+        """Give the closure (sent right after the failure) time to arrive; the assertions judge it."""
+        deadline = time.monotonic() + timeout
+        while not (self.listener.extract_request_closed.called or self.listener.extract_completed.called):
+            if time.monotonic() > deadline:
+                return
+            time.sleep(0.02)
+
+    def _assert_failed_and_closed(self):
+        self.listener.extract_completed.assert_not_called()
+        self.listener.extract_failed.assert_called_once_with("Pack", True)
+        self.listener.extract_request_closed.assert_called_once_with(0)
+
+    def _refusals(self, dispatch=None):
+        return [w for w in self._warnings(dispatch) if "outside the extraction folder" in w]
+
+    @pytest.mark.timeout(10)
+    def test_destination_escape_output_dir_before_extraction(self):
+        os.symlink(self.outside, self.out_pack)
+        self._extract_writes("v.mkv")
+
+        self.dispatch.extract(self._pack_model())
+        self._wait_done()
+        self._wait_closed()
+
+        self.assertEqual([], os.listdir(self.outside))
+        self.mock_extract_archive.assert_not_called()
+        self._assert_failed_and_closed()
+        self.assertEqual(1, len(self._refusals()))
+
+    @pytest.mark.timeout(10)
+    def test_destination_escape_staging_before_extraction(self):
+        keep = self._write(os.path.join(self.outside, "Pack", "keep.txt"))
+        # Created after start(), so the startup hygiene never saw it
+        os.symlink(self.outside, self.staging_root)
+        self._extract_writes("v.mkv")
+
+        self.dispatch.extract(self._pack_model())
+        self._wait_done()
+        self._wait_closed()
+
+        self.assertTrue(os.path.isfile(keep))
+        self.assertEqual(["Pack"], os.listdir(self.outside))
+        self.assertEqual(["keep.txt"], os.listdir(os.path.join(self.outside, "Pack")))
+        self.mock_extract_archive.assert_not_called()
+        self._assert_failed_and_closed()
+        self.assertGreaterEqual(len(self._refusals()), 1)
+
+    @pytest.mark.timeout(10)
+    def test_destination_escape_output_dir_before_publish(self):
+        self.assertFalse(os.path.lexists(self.out_pack))
+        self._extract_writes("v.mkv", after=lambda *_: os.symlink(self.outside, self.out_pack))
+
+        self.dispatch.extract(self._pack_model())
+        self._wait_done()
+        self._wait_closed()
+
+        self.assertEqual([], os.listdir(self.outside))
+        self._assert_failed_and_closed()
+        self.assertEqual(1, len(self._refusals()))
+
+    @pytest.mark.timeout(10)
+    def test_destination_escape_staging_before_publish(self):
+        keep = self._write(os.path.join(self.outside, "keep.txt"))
+
+        def _swap(archive_path, out_dir_path):
+            os.rename(out_dir_path, out_dir_path + ".moved")
+            os.symlink(self.outside, out_dir_path)
+        self._extract_writes("v.mkv", after=_swap)
+
+        self.dispatch.extract(self._pack_model())
+        self._wait_done()
+        self._wait_closed()
+
+        self.assertTrue(os.path.isfile(keep))
+        self.assertEqual(["keep.txt"], os.listdir(self.outside))
+        self.assertFalse(os.path.lexists(os.path.join(self.out_pack, "keep.txt")))
+        self._assert_failed_and_closed()
+        self.assertGreaterEqual(len(self._refusals()), 1)
+
+    @pytest.mark.timeout(10)
+    def test_destination_escape_configured_symlink_allowed(self):
+        linked_out = os.path.join(self.root, "out-link")
+        os.symlink(self.out, linked_out)
+        dispatch = self._make_dispatch(linked_out)
+        self._extract_writes("v.mkv")
+
+        dispatch.extract(self._pack_model())
+        self._wait_done()
+
+        self.listener.extract_failed.assert_not_called()
+        self.listener.extract_completed.assert_called_once()
+        self.assertTrue(os.path.isfile(os.path.join(self.out, "Pack", "v.mkv")))
+        self.assertEqual([], self._refusals(dispatch))
