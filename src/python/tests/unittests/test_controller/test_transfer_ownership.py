@@ -8,6 +8,8 @@ tests run it against a real temporary downloads folder and a real
 ControllerPersist.
 """
 
+import collections
+import contextlib
 import copy
 import itertools
 import os
@@ -44,6 +46,82 @@ CAUSE_LEFTOVER = getattr(transfer_ownership, "_CAUSE_LEFTOVER", "leftover lftp f
 # the segment-status file of a transfer without a temp file.
 LEFTOVER_SUFFIXES = (".lftp", ".lftp.lftp-pget-status", ".lftp-pget-status")
 LEFTOVER_SIZES = (("empty", b""), ("partial", b"x" * 4))
+
+# Names lftp gives the leftovers of a file it writes inside a release folder.
+FOLDER_LEFTOVER_NAMES = ("e1.mkv.lftp", "e1.mkv.lftp.lftp-pget-status", "e1.mkv.lftp-pget-status")
+
+# The real functions, captured before any test patches them.
+_REAL_OPEN = os.open
+_REAL_CLOSE = os.close
+_REAL_SCANDIR = os.scandir
+
+
+def _entry_limit(value):
+    """Patch the folder walk's entry limit (referenced through the module)."""
+    return patch.object(transfer_ownership, "_EMPTY_PROBE_MAX_ENTRIES", value, create=True)
+
+
+def _depth_limit(value):
+    """Patch the folder walk's depth limit (referenced through the module)."""
+    return patch.object(transfer_ownership, "_EMPTY_PROBE_MAX_DEPTH", value, create=True)
+
+
+def _open_refusing(name):
+    """os.open side effect: permission denied for name, the real open otherwise."""
+    def fake(path, flags, *args, **kwargs):
+        if path == name:
+            raise PermissionError(13, "Permission denied", path)
+        return _REAL_OPEN(path, flags, *args, **kwargs)
+    return fake
+
+
+def _open_swapping(sub_path, target_path):
+    """
+    os.open side effect that swaps a sub-folder for a link while the walk runs.
+
+    The first time "sub" is opened relative to a parent descriptor, the real
+    folder at sub_path is removed and a symbolic link to target_path is put in
+    its place; then the real open runs with the same arguments.
+    """
+    state = {"swapped": False}
+
+    def fake(path, flags, *args, **kwargs):
+        if not state["swapped"] and path == "sub" and kwargs.get("dir_fd") is not None:
+            state["swapped"] = True
+            os.rmdir(sub_path)
+            os.symlink(target_path, sub_path)
+        return _REAL_OPEN(path, flags, *args, **kwargs)
+    return fake
+
+
+def _scandir_failing_after_first():
+    """os.scandir side effect: the first listing is real, every later one raises."""
+    calls = {"n": 0}
+
+    def fake(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise OSError("sub-folder listing failed")
+        return _REAL_SCANDIR(*args, **kwargs)
+    return fake
+
+
+class _DescriptorLog:
+    """Notes every descriptor opened through os.open and closed through os.close."""
+
+    def __init__(self, open_fn=None):
+        self.opened = []
+        self.closed = []
+        self._open_fn = open_fn or _REAL_OPEN
+
+    def open(self, *args, **kwargs):
+        fd = self._open_fn(*args, **kwargs)
+        self.opened.append(fd)
+        return fd
+
+    def close(self, fd):
+        self.closed.append(fd)
+        return _REAL_CLOSE(fd)
 
 
 class BaseTransferOwnershipTestCase(unittest.TestCase):
@@ -114,6 +192,33 @@ class BaseTransferOwnershipTestCase(unittest.TestCase):
 
     def _absent_since(self, name="Pack"):
         return self.persist.ownership_get(name)["absent_since"]
+
+    def _fresh_own(self):
+        """A second instance over its own empty persist, sharing context and logger."""
+        persist = ControllerPersist(max_tracked_files=100)
+        return TransferOwnership(self.context, persist, self.logger, persist_callback=MagicMock())
+
+    def _not_empty_warnings(self):
+        return [m for m in self._messages("warning") if "treating it as not empty" in m]
+
+    def _symlink_outside(self, rel, kind):
+        """A symbolic link at rel to a target outside the downloads folder (or none)."""
+        path = self._path(rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        target = os.path.join(self.parent, "target-" + uuid.uuid4().hex)
+        if kind == "file":
+            with open(target, "wb"):
+                pass
+        elif kind == "folder":
+            os.mkdir(target)
+        os.symlink(target, path)
+        return path
+
+    def _fifo(self, rel):
+        path = self._path(rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.mkfifo(path)
+        return path
 
 
 class TestTransferOwnershipClaim(BaseTransferOwnershipTestCase):
@@ -344,6 +449,108 @@ class TestTransferOwnershipClaim(BaseTransferOwnershipTestCase):
         own2 = TransferOwnership(self.context, p2, self.logger, persist_callback=MagicMock())
         self.assertEqual(ClaimResult.RESUMED, own2.claim("Pack", True))
         self.assertEqual(self.own.record_id("Pack"), own2.record_id("Pack"))
+
+    # A release folder that holds no bytes (owner decision 2026-11-30)
+
+    def test_claim_empty_folder_sub_folders_fresh(self):
+        os.makedirs(self._path("Pack/a/b/c"))
+        os.makedirs(self._path("Pack/d"))
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
+        self.assertTrue(self.own.has_record("Pack"))
+
+    def test_claim_empty_folder_empty_leftovers_fresh(self):
+        i = 0
+        for leftover in FOLDER_LEFTOVER_NAMES:
+            for where in ("top", "sub"):
+                root = "Pack{}".format(i)
+                i += 1
+                rel = root + "/" + leftover if where == "top" else root + "/sub/" + leftover
+                with self.subTest(leftover=leftover, where=where):
+                    self._write(rel, data=b"")
+                    self.assertEqual(ClaimResult.FRESH, self.own.claim(root, True))
+                    self.assertTrue(self.own.has_record(root))
+
+    def test_claim_empty_folder_bytes_unowned(self):
+        cases = (
+            ("Deep", "Deep/a/b/c/x.bin", b"x"),
+            ("PartialTemp", "PartialTemp/e1.mkv.lftp", b"x" * 4),
+            ("PartialStatus", "PartialStatus/e1.mkv.lftp-pget-status", b"x" * 4),
+        )
+        for root, rel, data in cases:
+            with self.subTest(rel=rel):
+                self._write(rel, data=data)
+                self.assertEqual(ClaimResult.UNOWNED, self.own.claim(root, True))
+                self.assertFalse(self.own.has_record(root))
+
+    def test_claim_empty_folder_ordinary_empty_file_unowned(self):
+        """A zero-byte file under an ordinary name is still a file (owner ruling 2026-11-30)."""
+        cases = (
+            ("Top", "Top/e1.mkv"),
+            ("Nested", "Nested/sub/note.txt"),
+            ("BareTemp", "BareTemp/.lftp"),
+            ("BareStatus", "BareStatus/.lftp-pget-status"),
+        )
+        for root, rel in cases:
+            with self.subTest(rel=rel):
+                self._write(rel, data=b"")
+                self.assertEqual(ClaimResult.UNOWNED, self.own.claim(root, True))
+                self.assertFalse(self.own.has_record(root))
+
+    def test_claim_empty_folder_not_regular_unowned(self):
+        kinds = ("dangling", "file", "folder", "fifo")
+        names = ("x.mkv", "x.mkv.lftp")
+        places = ("", "sub/")
+        for i, (kind, name, place) in enumerate(itertools.product(kinds, names, places)):
+            root = "Odd{}".format(i)
+            rel = root + "/" + place + name
+            with self.subTest(kind=kind, name=name, place=place):
+                if kind == "fifo":
+                    self._fifo(rel)
+                else:
+                    self._symlink_outside(rel, kind)
+                self.assertEqual(ClaimResult.UNOWNED, self.own.claim(root, True))
+                self.assertFalse(self.own.has_record(root))
+
+    def test_claim_empty_folder_probe_error_unowned(self):
+        os.makedirs(self._path("Pack/sub"))
+        with patch("controller.transfer_ownership.os.open", side_effect=_open_refusing("sub")):
+            self.assertEqual(ClaimResult.UNOWNED, self.own.claim("Pack", True))
+        self.assertFalse(self.own.has_record("Pack"))
+        self.assertEqual(1, len(self._not_empty_warnings()))
+
+    def test_claim_empty_folder_entry_limit(self):
+        for sub in ("a", "b", "c"):
+            os.makedirs(self._path("Three/" + sub))
+        for sub in ("a", "b", "c", "d"):
+            os.makedirs(self._path("Four/" + sub))
+        with _entry_limit(3):
+            self.assertEqual(ClaimResult.FRESH, self.own.claim("Three", True))
+            # A fresh claim is refused when the walk could not finish.
+            self.assertEqual(ClaimResult.UNOWNED, self.own.claim("Four", True))
+        self.assertTrue(self.own.has_record("Three"))
+        self.assertFalse(self.own.has_record("Four"))
+
+    def test_claim_empty_folder_depth_limit(self):
+        os.makedirs(self._path("Within/a/b"))
+        os.makedirs(self._path("Over/a/b/c"))
+        with _depth_limit(2):
+            self.assertEqual(ClaimResult.FRESH, self.own.claim("Within", True))
+            self.assertEqual(ClaimResult.UNOWNED, self.own.claim("Over", True))
+        self.assertTrue(self.own.has_record("Within"))
+        self.assertFalse(self.own.has_record("Over"))
+
+    def test_claim_empty_folder_symlink_swap_unowned(self):
+        """A link swapped in for a sub-folder while the walk runs is refused,
+        not followed: following it would find an empty folder and claim."""
+        sub = self._path("Pack/sub")
+        os.makedirs(sub)
+        target = os.path.join(self.parent, "target")
+        os.mkdir(target)
+        with patch("controller.transfer_ownership.os.open", side_effect=_open_swapping(sub, target)):
+            self.assertEqual(ClaimResult.UNOWNED, self.own.claim("Pack", True))
+        self.assertFalse(self.own.has_record("Pack"))
+        self.assertEqual(1, len(self._not_empty_warnings()))
+        self.assertTrue(os.path.islink(sub))
 
 
 class TestTransferOwnershipCompletion(BaseTransferOwnershipTestCase):
@@ -1016,14 +1223,238 @@ class TestTransferOwnershipRetirement(BaseTransferOwnershipTestCase):
         self.assertFalse(self.own.has_record("e.mkv"))
         self.assertTrue(self.own.has_record("p.mkv"))
 
-    def test_reconcile_leftover_temp_dir_empty_folder_kept(self):
-        """The size-0 allowance is for single-file records only: a claim on an
-        existing empty folder is kept as before."""
+    def test_reconcile_empty_folder_dir_claim_voided(self):
+        """An empty folder left by an abandoned folder transfer holds nothing
+        SeedSyncarr wrote, so the claim is voided (owner decision of
+        2026-11-30; before that this claim was kept until restart)."""
         self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
         os.mkdir(self._path("Pack"))
+        self.assertEqual([], self._reconcile({"Pack": 0}, 1000.0))
+        self.assertEqual([("Pack", CAUSE_ABANDONED)], self._reconcile({"Pack": 0}, 1001.0))
+        self.assertFalse(self.own.has_record("Pack"))
+
+    # Folder claims on a folder that holds no bytes (owner decision 2026-11-30)
+
+    def _empty_folder_claim(self, name="Pack", own=None):
+        """A FRESH claim of name, made before its folder exists, as lftp's queueing does."""
+        self.assertEqual(ClaimResult.FRESH, (own or self.own).claim(name, True))
+
+    def _assert_voided_at_second_call(self, name="Pack", present_size=0, own=None):
+        own = own or self.own
+        self.assertEqual([], self._reconcile({name: present_size}, 1000.0, own=own))
+        self.assertTrue(own.has_record(name))
+        self.assertEqual([(name, CAUSE_ABANDONED)], self._reconcile({name: present_size}, 1001.0, own=own))
+        self.assertFalse(own.has_record(name))
+
+    def _assert_kept_three_calls(self, name="Pack", own=None, **overrides):
+        own = own or self.own
+        record_id = own.record_id(name)
+        for k in range(3):
+            self.assertEqual([], self._reconcile({name: 0}, 1000.0 + k, own=own, **overrides))
+        self.assertEqual(record_id, own.record_id(name))
+
+    def test_reconcile_empty_folder_sub_folders_and_leftovers_voided(self):
+        self._empty_folder_claim()
+        os.makedirs(self._path("Pack/a/b"))
+        self._write("Pack/e1.mkv.lftp", data=b"")
+        self._assert_voided_at_second_call()
+
+    def test_reconcile_empty_folder_model_shows_no_local_copy_voided(self):
+        self._empty_folder_claim()
+        os.makedirs(self._path("Pack/a"))
+        self._assert_voided_at_second_call(present_size=None)
+
+    def test_reconcile_empty_folder_disk_is_authority_kept(self):
+        """The model's size 0 only decides whether the disk is looked at."""
+        self._empty_folder_claim()
+        self._write("Pack/e1.mkv", data=b"x" * 4)
+        self._assert_kept_three_calls()
+
+    def test_reconcile_empty_folder_content_kept(self):
+        cases = ("partial_leftover", "empty_ordinary_file", "symlink", "fifo")
+        for kind in cases:
+            with self.subTest(kind=kind):
+                own = self._fresh_own()
+                root = "Pack_" + kind
+                self._empty_folder_claim(root, own=own)
+                if kind == "partial_leftover":
+                    self._write(root + "/e1.mkv.lftp", data=b"x" * 4)
+                elif kind == "empty_ordinary_file":
+                    self._write(root + "/e1.mkv", data=b"")
+                elif kind == "symlink":
+                    self._symlink_outside(root + "/link", "folder")
+                else:
+                    self._fifo(root + "/pipe")
+                self._assert_kept_three_calls(root, own=own)
+
+    def test_reconcile_empty_folder_over_limits_voided(self):
+        """A claim kept because the folder was too wide or too deep to check
+        to the end could later be completed over a hand copy; voiding only
+        removes delete permission, so the walk running out counts as empty."""
+        cases = (
+            ("entries", lambda: _entry_limit(3), ("Wide/a", "Wide/b", "Wide/c", "Wide/d"), "Wide"),
+            ("depth", lambda: _depth_limit(2), ("Deep/a/b/c",), "Deep"),
+        )
+        for label, limit, folders, root in cases:
+            with self.subTest(limit=label):
+                own = self._fresh_own()
+                self._empty_folder_claim(root, own=own)
+                for rel in folders:
+                    os.makedirs(self._path(rel))
+                with limit():
+                    self._assert_voided_at_second_call(root, own=own)
+
+    def test_reconcile_empty_folder_over_limit_content_seen_kept(self):
+        """Content in a folder's own listing is seen before the walk goes deeper."""
+        self._empty_folder_claim()
+        self._write("Pack/x.bin", data=b"x" * 4)
+        os.makedirs(self._path("Pack/a/b/c"))
+        with _depth_limit(2):
+            self._assert_kept_three_calls()
+
+    def test_reconcile_empty_folder_probe_error_kept(self):
+        self._empty_folder_claim()
+        os.mkdir(self._path("Pack"))
+        with patch("controller.transfer_ownership.os.scandir", side_effect=OSError("boom")):
+            self._assert_kept_three_calls()
+
+    def test_reconcile_empty_folder_symlink_swap_kept(self):
+        """A walk that followed the swapped-in link would count an empty folder
+        twice in a row and void the claim."""
+        self._empty_folder_claim()
+        sub = self._path("Pack/sub")
+        target = os.path.join(self.parent, "target")
+        os.mkdir(target)
+        record_id = self.own.record_id("Pack")
+        for k in range(3):
+            if os.path.islink(sub):
+                os.remove(sub)
+            os.makedirs(sub, exist_ok=True)
+            with patch("controller.transfer_ownership.os.open", side_effect=_open_swapping(sub, target)):
+                self.assertEqual([], self._reconcile({"Pack": 0}, 1000.0 + k))
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+
+    def test_reconcile_empty_folder_in_flight_kept(self):
+        self._empty_folder_claim()
+        os.mkdir(self._path("Pack"))
+        self._assert_kept_three_calls(in_flight={"Pack"})
+
+    def test_reconcile_empty_folder_no_lftp_status_kept(self):
+        self._empty_folder_claim()
+        os.mkdir(self._path("Pack"))
+        self._assert_kept_three_calls(in_flight=None)
+
+    def test_reconcile_empty_folder_local_scan_failed_kept(self):
+        self._empty_folder_claim()
+        os.mkdir(self._path("Pack"))
+        self._assert_kept_three_calls(local_scan_ok=False)
+
+    def test_reconcile_empty_folder_checks_must_be_consecutive(self):
+        self._empty_folder_claim()
+        os.mkdir(self._path("Pack"))
+        self.assertEqual([], self._reconcile({"Pack": 0}, 1000.0))
+        self.assertEqual([], self._reconcile({"Pack": 0}, 1001.0, in_flight={"Pack"}))
+        self.assertEqual([], self._reconcile({"Pack": 0}, 1002.0))
+        self.assertTrue(self.own.has_record("Pack"))
+        self.assertEqual([("Pack", CAUSE_ABANDONED)], self._reconcile({"Pack": 0}, 1003.0))
+        self.assertFalse(self.own.has_record("Pack"))
+
+    def test_reconcile_empty_folder_bytes_arrive_between_checks_kept(self):
+        """The model still says size 0; the disk probe is what keeps the claim."""
+        self._empty_folder_claim()
+        os.mkdir(self._path("Pack"))
+        record_id = self.own.record_id("Pack")
+        self.assertEqual([], self._reconcile({"Pack": 0}, 1000.0))
+        self._write("Pack/x.bin", data=b"x")
+        self.assertEqual([], self._reconcile({"Pack": 0}, 1001.0))
+        self.assertEqual([], self._reconcile({"Pack": 0}, 1002.0))
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+
+    def test_reconcile_empty_folder_complete_record_untouched(self):
+        self._owned_pack("Pack")
+        os.remove(self._path("Pack/e1.mkv"))
         for k in range(3):
             self.assertEqual([], self._reconcile({"Pack": 0}, 1000.0 + k))
         self.assertTrue(self.own.has_record("Pack"))
+        self.assertTrue(self.persist.ownership_get("Pack")["complete"])
+
+    def test_void_at_startup_empty_folder(self):
+        for name in ("Empty", "Partial", "Linked"):
+            self._empty_folder_claim(name)
+        os.makedirs(self._path("Empty/a/b"))
+        self._write("Empty/e1.mkv.lftp", data=b"")
+        self._write("Partial/sub/e1.mkv.lftp", data=b"x" * 4)
+        self._symlink_outside("Linked/link", "folder")
+        self.assertEqual(["Empty"], self.own.void_abandoned_at_startup())
+        self.assertFalse(self.own.has_record("Empty"))
+        self.assertTrue(self.own.has_record("Partial"))
+        self.assertTrue(self.own.has_record("Linked"))
+
+    def test_void_at_startup_empty_folder_over_limit_voided(self):
+        self._empty_folder_claim()
+        for sub in ("a", "b", "c", "d"):
+            os.makedirs(self._path("Pack/" + sub))
+        with _entry_limit(3):
+            self.assertEqual(["Pack"], self.own.void_abandoned_at_startup())
+        self.assertFalse(self.own.has_record("Pack"))
+
+    def test_empty_folder_probe_closes_descriptors(self):
+        """Every descriptor the walk opens is closed once, whatever the outcome."""
+        target = os.path.join(self.parent, "swap-target")
+        os.mkdir(target)
+
+        def empty_tree(root):
+            os.makedirs(self._path(root + "/a/b"))
+
+        def bytes_deep(root):
+            self._write(root + "/a/x.bin", data=b"x")
+
+        def symlink_deep(root):
+            self._symlink_outside(root + "/a/link", "file")
+
+        def wide(root):
+            for sub in ("a", "b", "c", "d"):
+                os.makedirs(self._path(root + "/" + sub))
+
+        def deep(root):
+            os.makedirs(self._path(root + "/a/b/c"))
+
+        def nested(root):
+            os.makedirs(self._path(root + "/sub"))
+
+        cases = (
+            ("empty_tree", empty_tree, None, None),
+            ("bytes_at_depth_2", bytes_deep, None, None),
+            ("symlink_at_depth_2", symlink_deep, None, None),
+            ("entry_limit", wide, "entries", None),
+            ("depth_limit", deep, "depth", None),
+            ("scandir_raises_for_sub_folder", nested, None, "scandir"),
+            ("symlink_swap", nested, None, "swap"),
+        )
+        for label, build, limit, fault in cases:
+            with self.subTest(case=label):
+                root = "Fd_" + label
+                build(root)
+                log = _DescriptorLog(
+                    _open_swapping(self._path(root + "/sub"), target) if fault == "swap" else None)
+                patches = [patch("controller.transfer_ownership.os.open", side_effect=log.open),
+                           patch("controller.transfer_ownership.os.close", side_effect=log.close)]
+                if fault == "scandir":
+                    patches.append(patch("controller.transfer_ownership.os.scandir",
+                                         side_effect=_scandir_failing_after_first()))
+                if limit == "entries":
+                    patches.append(_entry_limit(3))
+                elif limit == "depth":
+                    patches.append(_depth_limit(2))
+                with contextlib.ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    self.own.claim(root, True)
+                if label == "empty_tree":
+                    self.assertGreaterEqual(len(log.opened), 2)
+                opened = collections.Counter(log.opened)
+                closed = collections.Counter(fd for fd in log.closed if fd in opened)
+                self.assertEqual(opened, closed)
 
     # A leftover next to the final file while lftp has no job (owner decision 2026-11-30)
 
