@@ -648,3 +648,289 @@ class TestControllerPersistOwnership(unittest.TestCase):
             self.assertFalse(p.ownership_add_extracted("done", entries))
             self.assertEqual(before_a, p.ownership_get("a"))
             self.assertEqual(before_done, p.ownership_get("done"))
+
+
+def _staged_record(phase="transferring", pending=None, held_reason=None, complete=False, files=None):
+    """Build one valid ownership record carrying the staging fields."""
+    return _record(
+        id="0123456789abcdef0123456789abcdef",
+        phase=phase,
+        pending_files={} if pending is None else pending,
+        held_reason=held_reason,
+        complete=complete,
+        files={} if files is None else files,
+    )
+
+
+class TestControllerPersistStagingFields(unittest.TestCase):
+    def _content(self, ownership):
+        return json.dumps({"downloaded": [], "extracted": [], "ownership": ownership})
+
+    def _invalid_records(self):
+        cap = ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT
+        no_ino = _ident()
+        del no_ino["ino"]
+        too_many = _staged_record(
+            phase="publishing",
+            pending={"p{}".format(i): _ident(ino=i + 1) for i in range(cap)},
+        )
+        too_many["extracted"] = {"e": _ident()}
+        return {
+            "unknown_phase": _staged_record(phase="moving"),
+            "unknown_reason": _staged_record(held_reason="busy"),
+            "display_only_reason": _staged_record(held_reason="safe_publish_unavailable"),
+            "complete_transferring": _staged_record(phase="transferring", complete=True),
+            "published_not_complete": _staged_record(phase="published", complete=False),
+            "pending_in_transferring": _staged_record(phase="transferring", pending={"x": _ident()}),
+            "pending_not_dict": _staged_record(phase="publishing", pending=[]),
+            "pending_bad_identity": _staged_record(phase="publishing", pending={"x": no_ino}),
+            "unverified_no_reason": _staged_record(phase="unverified", held_reason=None),
+            "reason_unverified_transferring": _staged_record(phase="transferring", held_reason="unverified"),
+            "only_phase": _record(phase="transferring"),
+            "too_many": too_many,
+        }
+
+    def _valid_records(self):
+        return {
+            "transferring": _staged_record(),
+            "collision": _staged_record(held_reason="collision"),
+            "source_gone": _staged_record(held_reason="source_gone"),
+            "publish_failed": _staged_record(held_reason="publish_failed"),
+            "staged_invalid": _staged_record(held_reason="staged_invalid"),
+            "publishing": _staged_record(phase="publishing", pending={"ep01.mkv": _ident()}),
+            "published": _staged_record(phase="published", complete=True, files={"ep01.mkv": _ident()}),
+            "unverified": _staged_record(phase="unverified", held_reason="unverified"),
+            "legacy": _record(),
+        }
+
+    # --- validation ---
+
+    def test_invalid_records_refused_on_put(self):
+        p = ControllerPersist()
+        for name, record in self._invalid_records().items():
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    p.ownership_put(name, record)
+        self.assertEqual([], p.ownership_roots())
+
+    def test_invalid_records_skipped_on_load(self):
+        ownership = {"good": _staged_record()}
+        ownership.update(self._invalid_records())
+        persist = ControllerPersist.from_str(self._content(ownership))
+        self.assertEqual(["good"], persist.ownership_roots())
+
+    def test_valid_records_accepted(self):
+        p = ControllerPersist()
+        for name, record in self._valid_records().items():
+            with self.subTest(name=name):
+                p.ownership_put(name, record)
+        self.assertEqual(list(self._valid_records()), p.ownership_roots())
+
+    def test_round_trip_keeps_staging_fields(self):
+        p = ControllerPersist()
+        records = self._valid_records()
+        for name, record in records.items():
+            p.ownership_put(name, record)
+        loaded = ControllerPersist.from_str(p.to_str())
+        for name, record in records.items():
+            with self.subTest(name=name):
+                self.assertEqual(record, loaded.ownership_get(name))
+        self.assertEqual({"ep01.mkv": _ident()}, loaded.ownership_get("publishing")["pending_files"])
+        self.assertEqual("publishing", loaded.ownership_phase("publishing"))
+        self.assertEqual("collision", loaded.ownership_get("collision")["held_reason"])
+
+    # --- accessors and mutators ---
+
+    def test_ownership_phase(self):
+        p = ControllerPersist()
+        p.ownership_put("legacy", _record())
+        p.ownership_put("t", _staged_record())
+        p.ownership_put("u", _staged_record(phase="unverified", held_reason="unverified"))
+        self.assertIsNone(p.ownership_phase("missing"))
+        self.assertEqual("legacy", p.ownership_phase("legacy"))
+        self.assertEqual("transferring", p.ownership_phase("t"))
+        self.assertEqual("unverified", p.ownership_phase("u"))
+
+    def test_set_phase_publishing_stores_copy(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record())
+        pending = {"ep01.mkv": _ident()}
+        self.assertTrue(p.ownership_set_phase("a", "publishing", pending_files=pending))
+        pending["ep01.mkv"]["size"] = 999
+        pending["ep02.mkv"] = _ident()
+        rec = p.ownership_get("a")
+        self.assertEqual("publishing", rec["phase"])
+        self.assertEqual({"ep01.mkv": _ident()}, rec["pending_files"])
+        self.assertEqual(1, p.get_eviction_stats()["ownership_file_count"])
+
+    def test_set_phase_invalid_identity_changes_nothing(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record())
+        before = p.ownership_get("a")
+        no_ino = _ident()
+        del no_ino["ino"]
+        self.assertFalse(p.ownership_set_phase("a", "publishing", pending_files={"x": no_ino}))
+        self.assertEqual(before, p.ownership_get("a"))
+
+    def test_set_phase_refusals(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record())
+        p.ownership_put("legacy", _record())
+        before = p.ownership_get("a")
+        self.assertFalse(p.ownership_set_phase("a", "published"))
+        self.assertFalse(p.ownership_set_phase("a", "moving"))
+        self.assertFalse(p.ownership_set_phase("a", "transferring", held_reason="busy"))
+        self.assertFalse(p.ownership_set_phase("missing", "transferring"))
+        self.assertFalse(p.ownership_set_phase("legacy", "transferring"))
+        self.assertEqual(before, p.ownership_get("a"))
+        self.assertEqual(_record(), p.ownership_get("legacy"))
+
+    def test_set_phase_transferring_clears_pending(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record(phase="publishing", pending={"x": _ident()}))
+        self.assertTrue(p.ownership_set_phase("a", "transferring", held_reason="collision"))
+        rec = p.ownership_get("a")
+        self.assertEqual("transferring", rec["phase"])
+        self.assertEqual({}, rec["pending_files"])
+        self.assertEqual("collision", rec["held_reason"])
+        self.assertEqual(0, p.get_eviction_stats()["ownership_file_count"])
+
+    def test_set_phase_unverified_clears_pending_and_files(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record(phase="publishing", pending={"x": _ident()}))
+        self.assertTrue(p.ownership_set_phase("a", "unverified", held_reason="unverified"))
+        rec = p.ownership_get("a")
+        self.assertEqual("unverified", rec["phase"])
+        self.assertEqual({}, rec["pending_files"])
+        self.assertEqual({}, rec["files"])
+        self.assertFalse(rec["complete"])
+        self.assertEqual("unverified", rec["held_reason"])
+        p.ownership_put("b", _staged_record(phase="published", complete=True, files={"f": _ident()}))
+        self.assertTrue(p.ownership_set_phase("b", "unverified", held_reason="unverified"))
+        rec = p.ownership_get("b")
+        self.assertEqual({}, rec["files"])
+        self.assertFalse(rec["complete"])
+        self.assertEqual(0, p.get_eviction_stats()["ownership_file_count"])
+        p.ownership_put("c", _staged_record())
+        self.assertFalse(p.ownership_set_phase("c", "unverified", held_reason=None))
+        self.assertEqual("transferring", p.ownership_phase("c"))
+
+    def test_set_held_reason(self):
+        p = ControllerPersist()
+        p.ownership_put("t", _staged_record())
+        p.ownership_put("pub", _staged_record(phase="published", complete=True))
+        p.ownership_put("legacy", _record())
+        self.assertTrue(p.ownership_set_held_reason("t", "source_gone"))
+        self.assertEqual("source_gone", p.ownership_get("t")["held_reason"])
+        self.assertTrue(p.ownership_set_held_reason("t", None))
+        self.assertIsNone(p.ownership_get("t")["held_reason"])
+        self.assertFalse(p.ownership_set_held_reason("t", "unverified"))
+        self.assertFalse(p.ownership_set_held_reason("t", "busy"))
+        self.assertFalse(p.ownership_set_held_reason("t", "safe_publish_unavailable"))
+        self.assertIsNone(p.ownership_get("t")["held_reason"])
+        self.assertFalse(p.ownership_set_held_reason("pub", "collision"))
+        self.assertFalse(p.ownership_set_held_reason("legacy", "collision"))
+        self.assertFalse(p.ownership_set_held_reason("missing", "collision"))
+        self.assertNotIn("held_reason", p.ownership_get("legacy"))
+
+    def test_mark_complete_publishes(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record(phase="publishing", pending={"x": _ident()},
+                                            held_reason="publish_failed"))
+        self.assertTrue(p.ownership_mark_complete("a", {"x": _ident()}))
+        rec = p.ownership_get("a")
+        self.assertTrue(rec["complete"])
+        self.assertEqual("published", rec["phase"])
+        self.assertEqual({}, rec["pending_files"])
+        self.assertIsNone(rec["held_reason"])
+        self.assertEqual({"x": _ident()}, rec["files"])
+        self.assertEqual(1, p.get_eviction_stats()["ownership_file_count"])
+        self.assertEqual(rec, ControllerPersist.from_str(p.to_str()).ownership_get("a"))
+
+    def test_mark_complete_legacy_adds_no_keys(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _record())
+        self.assertTrue(p.ownership_mark_complete("a", {"x": _ident()}))
+        rec = p.ownership_get("a")
+        self.assertTrue(rec["complete"])
+        for key in ("phase", "pending_files", "held_reason"):
+            self.assertNotIn(key, rec)
+        self.assertEqual("legacy", p.ownership_phase("a"))
+
+    def test_ownership_staged(self):
+        p = ControllerPersist()
+        p.ownership_put("legacy", _record())
+        p.ownership_put("t", _staged_record(held_reason="collision"))
+        p.ownership_put("pub", _staged_record(phase="publishing", pending={"x": _ident()}))
+        p.ownership_put("done", _staged_record(phase="published", complete=True))
+        p.ownership_put("u", _staged_record(phase="unverified", held_reason="unverified"))
+        staged = p.ownership_staged()
+        self.assertEqual(["t", "pub", "u"], list(staged))
+        self.assertEqual(
+            {"id": "0123456789abcdef0123456789abcdef", "is_dir": True,
+             "phase": "transferring", "held_reason": "collision"},
+            staged["t"],
+        )
+        self.assertEqual({"id", "is_dir", "phase", "held_reason"}, set(staged["pub"]))
+        staged["t"]["phase"] = "published"
+        staged["zz"] = {}
+        self.assertEqual("transferring", p.ownership_staged()["t"]["phase"])
+        self.assertNotIn("zz", p.ownership_staged())
+
+    # --- eviction (D-36) ---
+
+    def test_staged_record_not_evicted_at_cap(self):
+        p = ControllerPersist(max_tracked_files=2)
+        p.ownership_put("staged", _staged_record())
+        p.ownership_put("done", _staged_record(phase="published", complete=True))
+        self.assertEqual("done", p.ownership_put("new", _staged_record()))
+        self.assertEqual(["staged", "new"], p.ownership_roots())
+
+    def test_put_refused_when_only_staged_records_remain(self):
+        p = ControllerPersist(max_tracked_files=2)
+        p.ownership_put("a", _staged_record())
+        p.ownership_put("b", _staged_record())
+        with self.assertRaises(ValueError):
+            p.ownership_put("c", _staged_record())
+        with self.assertRaises(ValueError):
+            p.ownership_put("d", _record())
+        self.assertEqual(["a", "b"], p.ownership_roots())
+        self.assertEqual(0, p.get_eviction_stats()["ownership_evictions"])
+        # Replacing an existing root at the cap is still allowed
+        p.ownership_put("a", _staged_record(held_reason="collision"))
+        self.assertEqual(["b", "a"], p.ownership_roots())
+
+    def test_file_budget_skips_staged_records(self):
+        two = {"f1": _ident(ino=1), "f2": _ident(ino=2)}
+        with patch.object(ControllerPersist, "OWNERSHIP_MAX_TOTAL_FILES", 4):
+            p = ControllerPersist()
+            p.ownership_put("pub1", _staged_record(phase="published", complete=True, files=two))
+            p.ownership_put("pend", _staged_record(phase="publishing", pending=two))
+            self.assertEqual(4, p.get_eviction_stats()["ownership_file_count"])
+            self.assertEqual("pub1", p.ownership_put(
+                "pub2", _staged_record(phase="published", complete=True, files=two)))
+            self.assertEqual(["pend", "pub2"], p.ownership_roots())
+            self.assertEqual(4, p.get_eviction_stats()["ownership_file_count"])
+            self.assertEqual("pub2", p.ownership_put(
+                "c", _staged_record(phase="published", complete=True, files=two)))
+            self.assertEqual(["pend", "c"], p.ownership_roots())
+            # c is the only evictable record left besides the one just written
+            self.assertEqual("c", p.ownership_put("d", _staged_record(phase="publishing", pending=two)))
+            self.assertEqual(["pend", "d"], p.ownership_roots())
+            # Nothing evictable remains: the budget pass stops instead of evicting staged data
+            self.assertIsNone(p.ownership_put("e", _staged_record(phase="publishing", pending=two)))
+            self.assertEqual(["pend", "d", "e"], p.ownership_roots())
+
+    def test_unverified_record_not_evicted(self):
+        p = ControllerPersist(max_tracked_files=2)
+        p.ownership_put("u", _staged_record(phase="unverified", held_reason="unverified"))
+        p.ownership_put("legacy", _record())
+        self.assertEqual("legacy", p.ownership_put("new", _record()))
+        self.assertEqual(["u", "new"], p.ownership_roots())
+        two = {"a": _ident(), "b": _ident(ino=2)}
+        with patch.object(ControllerPersist, "OWNERSHIP_MAX_TOTAL_FILES", 1):
+            q = ControllerPersist()
+            q.ownership_put("u", _staged_record(phase="unverified", held_reason="unverified"))
+            q.ownership_put("big", _record(complete=True, files=two))
+            q.ownership_put("big2", _record(complete=True, files=two))
+            self.assertEqual(["u", "big2"], q.ownership_roots())
