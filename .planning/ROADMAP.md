@@ -115,7 +115,7 @@ Plans:
 
 **Wave 9** *(blocked on Wave 8 completion)*
 
-- [ ] 131-07-PLAN.md — Switch both auto-delete gates to ownership, the owner's regression list in its own test module, import events older than the current claim rejected; controller suite green at the switch
+- [x] 131-07-PLAN.md — Switch both auto-delete gates to ownership, the owner's regression list in its own test module, import events older than the current claim rejected; controller suite green at the switch
 
 **Wave 10** *(blocked on Wave 9 completion)*
 
@@ -169,7 +169,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 9/11 | In Progress|  |
+| 131. Prune Only Transferred Files | 10/11 | In Progress|  |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
