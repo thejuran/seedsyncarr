@@ -125,11 +125,11 @@ Plans:
 
 - [ ] 131-12-PLAN.md — A leftover lftp temp file never lets a hand-placed single file be pruned: an empty leftover counts as nothing written (claim voided), and a single-file transfer is not verified complete while a leftover is on disk (review SA-01, blocking)
 - [ ] 131-14-PLAN.md — Extract worker closes the request as failed on any error, so one unexpected error cannot pause pruning until restart (review WR-02)
-- [ ] 131-15-PLAN.md — A refused automatic extraction (busy or too many pending) is retried on a later cycle instead of being lost (review WR-03)
+- [ ] 131-15-PLAN.md — A refused automatic extraction (busy or too many pending) is retried on later cycles with growing spacing and quiet repeats instead of being lost (review WR-03)
 
 **Wave 12** *(gap closure; blocked on Wave 11 completion)*
 
-- [ ] 131-13-PLAN.md — Completion is verified only after lftp has let go of the release; nothing is completed in a cycle without lftp status (review WR-01)
+- [ ] 131-13-PLAN.md — Completion is verified only after lftp has let go of the release and fresh scans have arrived; nothing is completed in a cycle without lftp status (review WR-01)
 
 **Wave 13** *(gap closure; blocked on Wave 12 completion)*
 
