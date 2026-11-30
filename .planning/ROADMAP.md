@@ -157,8 +157,8 @@ Plans:
 
 **Goal**: Completion records only files SeedSyncarr itself wrote: lftp transfers into a private staging folder and SeedSyncarr moves finished files into the downloads folder, recording each file's identity at that move, so keeping a claim never authorizes deleting files added later (owner decisions D-29, D-30)
 **Depends on**: Phase 131 (ownership records, folder-claim voiding, completion after lftp release)
-**Requirements**: PRUNE-02 (completes the "never pruned" guarantee left open by Phase 131 under D-30); further requirement IDs to be set at discuss-phase
-**Success Criteria** (draft, owner-scoped 2026-11-30; refined at /bm:discuss-phase 131.1):
+**Requirements**: PRUNE-02 (completes the "never pruned" guarantee left open by Phase 131 under D-30), PRUNE-07 (regression guard), STAGE-01, STAGE-02, STAGE-03, STAGE-04, STAGE-05, STAGE-06 (set at discuss-phase 2026-11-30; decisions D-31..D-48 in 131.1-CONTEXT.md)
+**Success Criteria** (owner-scoped 2026-11-30; refined at /bm:discuss-phase 131.1, criteria 8–9 added):
 
   1. A file placed by hand or by another tool in the downloads folder, at any time (before, during or after a transfer, while SeedSyncarr is stopped, or into a release folder SeedSyncarr has claimed), is never recorded as transferred and never pruned
   2. Interrupted transfers: a transfer stopped, failed or killed mid-way resumes from staging (no re-download of finished data where lftp can resume) and nothing partial is published into the downloads folder
@@ -167,11 +167,13 @@ Plans:
   5. Ownership persistence during publication: a file's ownership is recorded durably as part of moving it into place, so no window exists in which a published file is unrecorded-but-claimed or recorded-but-not-SeedSyncarr's
   6. Regression guard (PRUNE-07): normal, resumed and extracted releases are still pruned after import and the safety delay; Sonarr/Radarr still import from the downloads folder
   7. SECURITY.md residual 1 open issue is closed and the text says what the code does, no more
+  8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
+  9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
 **Plans:** 0 plans
 
 Plans:
-- [ ] TBD (run /bm:discuss-phase 131.1, then /bm:plan-phase 131.1)
+- [ ] TBD (context captured; run /bm:plan-phase 131.1)
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
