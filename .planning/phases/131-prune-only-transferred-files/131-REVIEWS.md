@@ -2,7 +2,7 @@
 phase: 131
 reviewers: [codex]
 reviewed_at: 2026-11-29T21:57:37Z
-plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md]
+plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md, 131-12-PLAN.md, 131-13-PLAN.md, 131-14-PLAN.md, 131-15-PLAN.md, 131-16-PLAN.md]
 round: 6
 ---
 
@@ -412,3 +412,69 @@ New issues from this diff:
 ## Final Status
 
 Codex: no new issues, risk LOW. bm-plan-checker: VERIFICATION PASSED (0 blockers, 0 warnings, 3 info). Owner decisions D-17..D-26 recorded in 131-CONTEXT.md.
+
+
+---
+
+# Gap-Closure Plan Review (plans 131-12..131-16)
+
+Reviewer: Codex (codex-cli 0.153.4, `codex exec --skip-git-repo-check --sandbox read-only`), run in parallel with bm-plan-checker per CLAUDE.local.md. Reviewed 2026-11-30.
+
+## Gap Codex Review — Round 1
+
+## Summary
+
+**Revise before execution.** The plans address all owner-routed gaps, and I found no concrete new path that authorizes pruning unowned content. However, WR-01’s stale-scan failure remains possible, WR-03 still produces indefinite log spam, and the real-lftp resume proof is insufficient.
+
+This is a source-and-plan review; proposed RED/GREEN tests have not been executed.
+
+## Strengths
+
+- **131-12 addresses both reproduced SA-01 sequences.** Voiding empty leftovers alone would miss immediate hand-placement and partial leftovers. Blocking single-file completion while a leftover exists covers both.
+- **131-13’s in-flight guard is necessary and fail-safe.** It includes submitted-but-unobserved transfers and treats unavailable status conservatively.
+- **131-14 closes the reported worker exception path** without recording failed extraction outputs as owned.
+- **131-15 preserves the extraction/pruning exclusion.** Retried commands still acquire reservations and register requests through the existing processor. Accepted parked requests return success, so they should not be retried.
+- **131-16 follows the owner’s scope:** document SA-02 and SA-03 rather than introducing new ownership authority. Its distinction between local verification and pending Linux CI is appropriate.
+
+## Concerns
+
+- **HIGH — 131-13: “No job now” does not establish that the completion candidate came from a sufficiently recent scan.**  
+  [131-13-PLAN.md:151](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-13-PLAN.md:151) only moves the in-flight guard; line 154 explicitly preserves candidate collection. Production collects scanner results **before** polling lftp (`model_pipeline.py:118`), permits completion using retained model data (`model_pipeline.py:474`), and includes only children currently represented on both sides (`model_pipeline.py:558`). A stale DOWNLOADED model containing only `e1` can therefore survive until lftp finishes writing `e1` and `e2`; the next empty job list permits permanently recording only `e1`. Later `e2` blocks pruning under D-22. The planned tests cover active jobs and an empty disk, but not this post-job stale-scan sequence. WR-01’s PRUNE-07 failure is narrowed, not fully closed.
+
+- **MEDIUM — 131-15: Retry logging remains unbounded outside AutoQueue.**  
+  [131-15-PLAN.md:160](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-15-PLAN.md:160) prohibits controller/manager changes and leaves origin unset; lines 164–167 deduplicate only AutoQueue messages. Every retry still emits “Received command” at INFO and “Command failed” at WARNING (`controller.py:1796`, `:1802`). A full request table adds another WARNING (`file_operation_manager.py:313`). With no attempt limit and five-second spacing, persistent refusal produces indefinite noise, multiplied by pending releases. The AutoQueue-only logging test cannot detect this.
+
+- **MEDIUM — 131-12 / 131-16: The cited integration test does not prove segmented stop/resume behavior.**  
+  [131-12-PLAN.md:48](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-12-PLAN.md:48) relies on `test_command_queue_file`, but that test transfers only **10 KiB** (`tests/integration/test_controller/test_controller.py:802`) and performs no stop/resume. Upstream lftp defaults to a 1 MiB minimum chunk size. Its source constructs the status filename from the local destination plus `.lftp-pget-status`; the destination is changed to the temporary name during initialization. This supports **`name.lftp.lftp-pget-status`** for the ordinary temporary-file path. The exact deployed version still needs verification. [lftp pget source](https://github.com/lavv17/lftp/blob/master/src/pgetJob.cc), [destination initialization](https://github.com/lavv17/lftp/blob/master/src/FileCopy.cc).  
+  The simulated guards remove the temp and write the final file themselves, so they assume the crucial cleanup behavior. Also, an unrelated or stale extra sidecar can block a genuinely completed transfer indefinitely under the proposed check; “probing one name too many” is deletion-safe but not availability-neutral.
+
+- **MEDIUM — 131-14: The manager test does not reproduce the global pruning stall.**  
+  [131-14-PLAN.md:104](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-14-PLAN.md:104) uses `manager.extract(dir_item)`. The referenced harness defaults to SAME scope (`test_file_operation_manager.py:769`), where directory extraction sets `outside=False` (`file_operation_manager.py:305`). Consequently, `is_extraction_pending("Other")` is already false before the failure. Its final false assertion proves nothing about restoring pruning elsewhere. The worker fix looks correct for the reported exception, but this test misses its principal phase-wide consequence.
+
+- **LOW — 131-12 / 131-14 / 131-16: Several verification instructions overstate or contradict their evidence.**  
+  [131-12-PLAN.md:152](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-12-PLAN.md:152) says the PRUNE-07 guards already pass, but the empty-temp requeue guard at line 114 requires voiding that current code cannot perform. The RED shell wrappers return **0** when pytest returns the expected 1, contrary to their acceptance wording. In 131-14, four three-second subtests can exceed the enclosing five-second timeout (`131-14-PLAN.md:128`), causing precisely the timeout failure it forbids. Finally, commit ordering alone does not prove tests failed before the fix (`131-16-PLAN.md:143`).
+
+## Suggestions
+
+1. Add a WR-01 regression where the transfer finishes **before a fresh scan arrives**, with an additional transferred child absent from the retained model. Require fresh, generation-appropriate scan evidence before sealing the record; do not expand an already completed record.
+2. Exercise WR-03 through the real command-processing path, covering repeated 409/503, eventual acceptance, and accepted-but-parked extraction. Deduplicate expected retry logs across all emitting components while retaining retries.
+3. Add a Linux segmented-transfer test that observes the actual sidecar, stops, resumes, confirms sidecar cleanup, verifies durable ownership, and reaches pruning after import.
+4. For WR-02, use a single-file archive in SAME scope or an overlapping extraction destination. Assert another root is blocked **before** failure and that its parked prune resumes afterward.
+5. Parameterize worker exception cases individually and retain actual RED failure output.
+
+The scanner-name uncertainty is resolved locally: `system/scanner.py:142–145` strips `.lftp`, and `controller/scan/local_scanner.py:20–21` enables that behavior. However, size is not always the temp file’s `stat` size: lines 136–139 substitute parsed pget progress when a sidecar exists. Include that case in the scanner-backed regression.
+
+## Risk Assessment
+
+**MEDIUM overall.** The changes predominantly remove deletion permission and preserve existing exclusion checks. The main remaining risks are incomplete gap closure, lost pruning eligibility, and retry noise. Resolve the HIGH stale-scan concern and obtain segmented-transfer evidence before claiming PRUNE-07 is protected.
+
+
+### Gap round 1 concerns carried into revision
+
+- HIGH 131-13: stale-scan completion after lftp finishes (record sealed with a subset of children).
+- MEDIUM 131-15: retry log noise from controller/file-operation-manager lines, unbounded.
+- MEDIUM 131-12/131-16: integration test does not prove segmented sidecar cleanup; sidecar name is name.lftp.lftp-pget-status per lftp source; stale sidecar availability cost.
+- MEDIUM 131-14: manager test uses SAME-scope directory extraction so it does not reproduce the global stall.
+- LOW: RED wrapper exit wording, 131-14 subtest timeout budget, commit order is not RED proof.
+
+Plan-checker round 1: 0 blockers, 3 warnings (131-12 directory reconcile change; 131-12 probe overclaim; 131-15 controller WARNING per retry), 1 info (131-12 _log_changed subTest dedup).
