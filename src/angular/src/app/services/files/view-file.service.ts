@@ -359,7 +359,12 @@ export class ViewFileService implements OnDestroy {
         let status = null;
         switch (modelFile.state) {
             case ModelFile.State.DEFAULT: {
-                if (localSize > 0 && remoteSize > 0) {
+                // The server says whether a staged partial was stopped by the user.
+                // `=== false` on purpose: a restart-interrupted partial is Pending,
+                // while null (no staging record) keeps the size rule below.
+                if (modelFile.staged_stopped === false) {
+                    status = ViewFile.Status.DEFAULT;
+                } else if (localSize > 0 && remoteSize > 0) {
                     status = ViewFile.Status.STOPPED;
                 } else {
                     status = ViewFile.Status.DEFAULT;
@@ -390,8 +395,16 @@ export class ViewFileService implements OnDestroy {
                 status = ViewFile.Status.EXTRACTED;
                 break;
             }
+            case ModelFile.State.HELD: {
+                status = ViewFile.Status.HELD;
+                break;
+            }
         }
 
+        // Whether a staged copy exists comes from the ownership record on the
+        // server; the staged size is only a measurement and may be missing.
+        const hasStagedCopy: boolean = modelFile.has_staged_copy === true;
+        const stagedReason: string | null = modelFile.staged_reason ?? null;
         const isQueueable: boolean = status === ViewFile.Status.DELETED
                                     || ([ViewFile.Status.DEFAULT,
                                          ViewFile.Status.STOPPED].includes(status)
@@ -402,18 +415,27 @@ export class ViewFileService implements OnDestroy {
                                     ViewFile.Status.STOPPED,
                                     ViewFile.Status.DOWNLOADED,
                                     ViewFile.Status.EXTRACTED].includes(status)
-                                    && localSize > 0;
+                                    && localSize > 0
+                                    && !hasStagedCopy;
         const isLocallyDeletable: boolean = [ViewFile.Status.DEFAULT,
                                     ViewFile.Status.STOPPED,
                                     ViewFile.Status.DOWNLOADED,
                                     ViewFile.Status.EXTRACTED].includes(status)
-                                    && localSize > 0;
+                                    && localSize > 0
+                                    && !hasStagedCopy;
         const isRemotelyDeletable: boolean = status === ViewFile.Status.DELETED
                                     || ([ViewFile.Status.DEFAULT,
                                          ViewFile.Status.STOPPED,
                                          ViewFile.Status.DOWNLOADED,
                                          ViewFile.Status.EXTRACTED].includes(status)
                                         && remoteSize > 0);
+        const isStagedDeletable: boolean = hasStagedCopy
+                                    && [ViewFile.Status.HELD,
+                                        ViewFile.Status.STOPPED,
+                                        ViewFile.Status.DEFAULT].includes(status)
+                                    && stagedReason !== "unverified";
+        const isNoticeDismissible: boolean = status === ViewFile.Status.HELD
+                                    && stagedReason === "unverified";
 
         return new ViewFile({
             name: modelFile.name,
@@ -437,7 +459,13 @@ export class ViewFileService implements OnDestroy {
             remoteCreatedTimestamp: modelFile.remote_created_timestamp,
             remoteModifiedTimestamp: modelFile.remote_modified_timestamp,
             importStatus: ViewFileService.mapImportStatus(modelFile.import_status),
-            holdReason: modelFile.hold_reason ?? null
+            holdReason: modelFile.hold_reason ?? null,
+            stagedReason: stagedReason,
+            stagedSize: modelFile.staged_size ?? null,
+            stagedStopped: modelFile.staged_stopped ?? null,
+            hasStagedCopy: hasStagedCopy,
+            isStagedDeletable: isStagedDeletable,
+            isNoticeDismissible: isNoticeDismissible
         });
     }
 
