@@ -56,7 +56,7 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
 
 **CI gate (every phase):** full Python suite green AND whole-tree `ruff check src/python/` clean (CI runs ruff as a separate gate from pytest, so build-verify must run it on the whole tree, not just touched files); Python `fail_under` ≥ 88 holds; every targeted regression shown to fail before its fix and pass after.
 
-- [ ] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion (17/21 plans executed; plans 01–11 executed 2026-11-29; gap-closure plans 12–17 executed 2026-11-30 after the owner rulings on review SA-01 and WR-01..03; re-verification 2026-11-30 gaps_found: folder form of SA-01; gap-closure plans 18 and 19 planned 2026-11-30 after owner decision D-28, not yet executed; plans 20 and 21 SUPERSEDED by owner decision D-30 and not executed, so the guarantee of owner decision D-29 stays open in this phase and is carried by a separate staging-based ownership phase that blocks the 1.8.2 tag; PR CI pending)
+- [x] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion (17/21 plans executed; plans 01–11 executed 2026-11-29; gap-closure plans 12–17 executed 2026-11-30 after the owner rulings on review SA-01 and WR-01..03; re-verification 2026-11-30 gaps_found: folder form of SA-01; gap-closure plans 18 and 19 planned 2026-11-30 after owner decision D-28, not yet executed; plans 20 and 21 SUPERSEDED by owner decision D-30 and not executed, so the guarantee of owner decision D-29 stays open in this phase and is carried by a separate staging-based ownership phase that blocks the 1.8.2 tag; PR CI pending) (completed 2026-11-30)
 - [ ] **Phase 131.1: Staging-based transfer ownership** (INSERTED) - Completion records only files SeedSyncarr wrote: transfers land in a private staging folder and SeedSyncarr publishes them into the downloads folder, recording identity at the move (owner decisions D-29, D-30); blocks the 1.8.2 tag
 - [ ] **Phase 132: Arr-Compatible Webhook Authentication** - Sonarr/Radarr can authenticate import webhooks with credentials they can send, alongside the existing body HMAC, with clear setup and rejection messages
 - [ ] **Phase 133: Startup Failure Visibility** - A web server that cannot start (for example port 8800 in use) says so in the app log and the app shuts down in an orderly way
@@ -146,7 +146,7 @@ Plans:
 
 **Wave 16** *(gap closure; blocked on Wave 15 completion)*
 
-- [ ] 131-19-PLAN.md — SECURITY.md states the folder rule and, as an open issue being fixed before 1.8.2 is released, that a copy placed in a claimed folder before the transfer is verified complete can be recorded as transferred and pruned; verification-map rows, gap-closure gate, the folder-stop NAS check recorded as a gate for the 1.8.2 tag
+- [x] 131-19-PLAN.md — SECURITY.md states the folder rule and, as an open issue being fixed before 1.8.2 is released, that a copy placed in a claimed folder before the transfer is verified complete can be recorded as transferred and pruned; verification-map rows, gap-closure gate, the folder-stop NAS check recorded as a gate for the 1.8.2 tag
 
 **Superseded** *(owner decision D-30, 2026-11-30; not executed and not to be executed; no wave)*
 
@@ -222,7 +222,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 20/21 | In Progress|  |
+| 131. Prune Only Transferred Files | 21/21 | Complete   | 2026-11-30 |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
