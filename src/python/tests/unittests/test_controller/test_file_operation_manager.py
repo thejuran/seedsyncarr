@@ -4,9 +4,12 @@ import shlex
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from controller import FileOperationManager
 from controller.command_processor import CommandProcessor
@@ -15,7 +18,8 @@ from controller.controller import Controller
 from controller.root_reservation import RootReservations
 from controller.transfer_ownership import ClaimResult
 from controller.delete.delete_process import DeleteRemoteProcess
-from controller.extract import ExtractCompletedResult, ExtractStatus, ExtractStatusResult
+from controller.extract import ExtractCompletedResult, ExtractDispatch, ExtractListener, ExtractStatus, \
+    ExtractStatusResult
 from model import ModelFile
 
 
@@ -846,6 +850,64 @@ class TestExtractionPending(unittest.TestCase):
         mock_extract.pop_closed.return_value = [1]
         manager.update_active_extracting_files(None)
         self.assertFalse(manager.is_extraction_pending("Pack"))
+
+    @pytest.mark.timeout(10)
+    def test_extraction_pending_cleared_after_unexpected_worker_error(self):
+        """An unexpected worker error (not an ExtractError) closes the request, so the
+        pause on every other item ends without a restart.
+
+        The single-file archive in the same-folder scope can publish into other
+        release folders, so its open request blocks every item. The process
+        boundary between the dispatch and the manager is replaced by a list here;
+        the real boundary is covered by test_extract_process.py in Linux PR CI.
+        """
+        manager, mock_extract = self._manager()
+        self.assertTrue(manager.extract(self.arch_item))
+        mock_extract.extract.assert_called_once_with(self.arch_item, ownership_id=None, seq=1)
+
+        # Before the failure: the open request blocks the item and every other item
+        self.assertTrue(manager.is_extraction_pending("bundle.rar"))
+        self.assertTrue(manager.is_extraction_pending("Other"))
+
+        out_dir = self._mkdtemp()
+        extract_patcher = patch('controller.extract.dispatch.Extract')
+        mock_extract_module = extract_patcher.start()
+        self.addCleanup(extract_patcher.stop)
+        mock_extract_module.is_archive.return_value = True
+        mock_extract_module.extract_archive.side_effect = PermissionError("denied")
+
+        closed = []
+
+        class _Listener(ExtractListener):
+            def extract_completed(self, name, is_dir, outputs=None, sources=None,
+                                  ownership_id=None, seq=0, sources_complete=False):
+                pass
+
+            def extract_failed(self, name, is_dir):
+                pass
+
+            def extract_request_closed(self, seq):
+                closed.append(seq)
+
+        dispatch = ExtractDispatch(out_dir_path=out_dir, local_path=self.local)
+        dispatch.add_listener(_Listener())
+        dispatch.start()
+        self.addCleanup(dispatch.stop)
+
+        archive = ModelFile("bundle.rar", False)
+        archive.local_size = 100
+        dispatch.extract(archive, seq=1)
+
+        deadline = time.monotonic() + 3.0
+        while 1 not in closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        mock_extract.pop_closed.return_value = list(closed)
+        manager.update_active_extracting_files(None)
+
+        # After: the closed number has been taken up, nothing is blocked
+        self.assertFalse(manager.is_extraction_pending("bundle.rar"))
+        self.assertFalse(manager.is_extraction_pending("Other"))
 
     def test_extraction_pending_two_requests_same_item(self):
         manager, mock_extract = self._manager()

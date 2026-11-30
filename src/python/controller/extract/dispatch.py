@@ -279,9 +279,12 @@ class ExtractDispatch:
                                 archive_path=archive_path,
                                 out_dir_path=staging_dir_path
                             )
-                        except ExtractError:
+                        except Exception:
                             # Leave nothing behind: the final out dir was never
-                            # touched, so only the staging output needs removing
+                            # touched, so only the staging output needs removing.
+                            # This also covers errors the archive tool did not
+                            # wrap, such as a permission error creating the
+                            # staging folder.
                             self.__discard_staged_output(archive_path, staging_dir_path)
                             raise
                         self.__publish_staged_output(archive_path, staging_dir_path, out_dir_path,
@@ -289,6 +292,14 @@ class ExtractDispatch:
 
                 except ExtractError:
                     self.logger.exception("Caught an extraction error")
+                    completed = False
+                # Any other error while extracting a task also ends that task
+                # as failed, so its request is always closed. A request that
+                # never closes keeps pruning paused (for an extraction that can
+                # write into other release folders, for every item) until the
+                # app restarts.
+                except Exception:
+                    self.logger.exception("Unexpected error during extraction")
                     completed = False
                 finally:
                     # Drop the task's (now empty) staging tree BEFORE popping so
