@@ -2,16 +2,16 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Phase 131 gap plans 18–19 planned and reviewed (D-28); 20–21 superseded (D-30); Phase 131.1 staging-based ownership inserted as 1.8.2 blocker; draft PR #159 open; not merged"
-stopped_at: "Phase 131 gap plans 18–19 planned, checker passed + Codex rounds 5–8; next /bm:execute-phase 131 --gaps-only"
-last_updated: "2026-11-30T18:02:49Z"
-last_activity: 2026-11-30 -- Phase 131 gap plans 18–19 planned (D-28); 20–21 superseded (D-30); Phase 131.1 inserted
+status: executing
+stopped_at: Phase 131 context gathered
+last_updated: "2026-11-30T18:27:22.449Z"
+last_activity: 2026-11-30 -- Phase 131 execution started
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 21
-  completed_plans: 17
-  percent: 81
+  completed_plans: 19
+  percent: 0
 ---
 
 # Project State
@@ -25,10 +25,10 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 131 (prune-only-transferred-files) — VERIFYING
-Plan: 17 of 21 executed; 131-18, 131-19 to execute; 131-20, 131-21 superseded (D-30, not executed)
-Status: Phase 131 re-verification found the folder form of SA-01 (PRUNE-02 reopened). Owner D-28: void abandoned folder claims holding no bytes (empty sub-folders and empty lftp leftovers count as empty; a 0-byte ordinary file is content). Owner D-29/D-30: completion must record only files SeedSyncarr wrote; timestamps cannot prove authorship, so plans 20–21 are superseded and Phase 131.1 (staging-based ownership) carries it and blocks 1.8.2. Gap plans 18–19 planned; checker passed; Codex rounds 5–8 recorded. Draft PR #159 open; not merged or deployed.
-Last activity: 2026-11-30 -- Phase 131 gap plans 18–19 planned; Phase 131.1 inserted
+Phase: 131 (prune-only-transferred-files) — EXECUTING
+Plan: 18 of 21
+Status: Executing Phase 131
+Last activity: 2026-11-30 -- Phase 131 execution started
 
 ## Accumulated Context
 
