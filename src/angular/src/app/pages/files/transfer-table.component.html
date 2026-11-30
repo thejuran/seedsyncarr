@@ -131,6 +131,14 @@
             }
             Deleted
           </button>
+          <button type="button" class="btn-sub"
+                  [class.active]="activeSubStatus === ViewFileStatus.HELD"
+                  (click)="onSubStatusChange(ViewFileStatus.HELD)">
+            @if (activeSubStatus === ViewFileStatus.HELD) {
+              <span class="accent-dot"></span>
+            }
+            Held
+          </button>
         }
 
       </div>
@@ -180,6 +188,8 @@
     (stopAction)="onBulkStop($event)"
     (extractAction)="onBulkExtract($event)"
     (deleteLocalAction)="onBulkDeleteLocal($event)"
+    (deleteStagedAction)="onBulkDeleteStaged($event)"
+    (dismissNoticeAction)="onBulkDismissNotice($event)"
     (deleteRemoteAction)="onBulkDeleteRemote($event)">
   </app-bulk-actions-bar>
 

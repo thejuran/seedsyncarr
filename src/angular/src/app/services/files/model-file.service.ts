@@ -113,6 +113,32 @@ export class ModelFileService extends BaseStreamService implements OnDestroy {
         return this._restService.delete(url);
     }
 
+    /**
+     * Delete the staged copy of a file. Never touches the downloads folder.
+     * @param {ModelFile} file
+     * @returns {Observable<WebReaction>}
+     */
+    public deleteStaged(file: ModelFile): Observable<WebReaction> {
+        this._logger.debug("Delete staged copy of model file: " + file.name);
+        // Double-encode the value
+        const fileNameEncoded = encodeURIComponent(encodeURIComponent(file.name));
+        const url: string = "/server/command/delete_staged/" + fileNameEncoded;
+        return this._restService.delete(url);
+    }
+
+    /**
+     * Dismiss the unverified-ownership notice of a file. Deletes nothing.
+     * @param {ModelFile} file
+     * @returns {Observable<WebReaction>}
+     */
+    public dismissNotice(file: ModelFile): Observable<WebReaction> {
+        this._logger.debug("Dismiss notice of model file: " + file.name);
+        // Double-encode the value
+        const fileNameEncoded = encodeURIComponent(encodeURIComponent(file.name));
+        const url: string = "/server/command/dismiss_notice/" + fileNameEncoded;
+        return this._restService.post(url);
+    }
+
     protected onEvent(eventName: string, data: string): void {
         this.parseEvent(eventName, data);
     }

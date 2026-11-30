@@ -8,7 +8,8 @@ import {LoggerService} from "../utils/logger.service";
 /**
  * Bulk action types supported by the API.
  */
-export type BulkAction = "queue" | "stop" | "extract" | "delete_local" | "delete_remote";
+export type BulkAction =
+    "queue" | "stop" | "extract" | "delete_local" | "delete_remote" | "delete_staged" | "dismiss_notice";
 
 /**
  * Optional flags for a bulk action request.

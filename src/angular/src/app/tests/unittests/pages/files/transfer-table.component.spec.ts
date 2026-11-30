@@ -4,7 +4,10 @@ import {BehaviorSubject, Observable, of} from "rxjs";
 
 import * as Immutable from "immutable";
 
-import {TransferTableComponent} from "../../../../pages/files/transfer-table.component";
+import {By} from "@angular/platform-browser";
+
+import {SEGMENT_STATUSES, TransferTableComponent} from "../../../../pages/files/transfer-table.component";
+import {BulkActionsBarComponent} from "../../../../pages/files/bulk-actions-bar.component";
 import {ViewFileService} from "../../../../services/files/view-file.service";
 import {ViewFileOptionsService} from "../../../../services/files/view-file-options.service";
 import {ViewFile} from "../../../../services/files/view-file";
@@ -879,6 +882,116 @@ describe("TransferTableComponent", () => {
 
             expect(selectionService.getSelectedCount()).toBe(0);
         }));
+
+        it("onBulkDeleteStaged confirms with the selected count, then sends delete_staged", async () => {
+            selectionService.setSelection(["a", "b", "c"]);
+            spyOn(dispatcher, "confirmAndDispatchDeleteStaged").and.callThrough();
+
+            await component.onBulkDeleteStaged(["a", "b"]);
+
+            expect(dispatcher.confirmAndDispatchDeleteStaged).toHaveBeenCalledWith(["a", "b"], 3);
+            expect(bulkCommandMock.executeBulkAction).toHaveBeenCalledWith("delete_staged", ["a", "b"]);
+        });
+
+        it("onBulkDismissNotice dispatches dismiss_notice without a confirm", () => {
+            spyOn(dispatcher, "dispatchDismissNotice").and.callThrough();
+
+            component.onBulkDismissNotice(["a"]);
+
+            expect(dispatcher.dispatchDismissNotice).toHaveBeenCalledWith(["a"]);
+            expect(confirmModalMock.confirm).not.toHaveBeenCalled();
+            expect(bulkCommandMock.executeBulkAction).toHaveBeenCalledWith("dismiss_notice", ["a"]);
+        });
+    });
+
+    // --- Held rows under the Errors segment ---
+
+    describe("Held sub-filter", () => {
+        it("SEGMENT_STATUSES.errors is STOPPED, DELETED and HELD", () => {
+            expect(SEGMENT_STATUSES.errors).toEqual([
+                ViewFile.Status.STOPPED, ViewFile.Status.DELETED, ViewFile.Status.HELD
+            ]);
+            expect(SEGMENT_STATUSES.active).not.toContain(ViewFile.Status.HELD);
+            expect(SEGMENT_STATUSES.done).not.toContain(ViewFile.Status.HELD);
+        });
+
+        function pagedNames(): string[] {
+            let paged: ViewFile[] = [];
+            const sub = component.pagedFiles$.subscribe(f => paged = f);
+            tick();
+            sub.unsubscribe();
+            return paged.map(f => f.name ?? "");
+        }
+
+        it("lists a HELD file under Errors and not under Active or Done", fakeAsync(() => {
+            mockFileService.pushFiles([
+                makeFile("held-1", ViewFile.Status.HELD),
+                makeFile("stopped-1", ViewFile.Status.STOPPED),
+                makeFile("dl-1", ViewFile.Status.DOWNLOADING),
+                makeFile("done-1", ViewFile.Status.DOWNLOADED),
+            ]);
+            tick();
+
+            component.onSegmentChange("errors");
+            tick();
+            expect(pagedNames()).toEqual(jasmine.arrayWithExactContents(["held-1", "stopped-1"]));
+
+            component.onSegmentChange("active");
+            tick();
+            expect(pagedNames()).not.toContain("held-1");
+
+            component.onSegmentChange("done");
+            tick();
+            expect(pagedNames()).not.toContain("held-1");
+        }));
+
+        it("filters to HELD only when the Held sub-status is selected", fakeAsync(() => {
+            mockFileService.pushFiles([
+                makeFile("held-1", ViewFile.Status.HELD),
+                makeFile("stopped-1", ViewFile.Status.STOPPED),
+                makeFile("deleted-1", ViewFile.Status.DELETED),
+            ]);
+            tick();
+
+            component.onSegmentChange("errors");
+            component.onSubStatusChange(ViewFile.Status.HELD);
+            tick();
+
+            expect(component.activeSubStatus).toBe(ViewFile.Status.HELD);
+            expect(pagedNames()).toEqual(["held-1"]);
+        }));
+
+        it("writes segment=errors&sub=held when Held is selected", () => {
+            component.onSegmentChange("errors");
+            mockRouter.navigate.calls.reset();
+            component.onSubStatusChange(ViewFile.Status.HELD);
+            const [, extras] = mockRouter.navigate.calls.mostRecent().args;
+            expect(extras.queryParams).toEqual({segment: "errors", sub: "held"});
+        });
+
+        function createWithQuery(params: { [k: string]: string | null }): void {
+            for (const k of Object.keys(mockQueryParamMap)) { delete mockQueryParamMap[k]; }
+            Object.assign(mockQueryParamMap, params);
+            mockRouter.navigate.calls.reset();
+            fixture = TestBed.createComponent(TransferTableComponent);
+            component = fixture.componentInstance;
+            fixture.detectChanges();
+        }
+
+        it("selects Held from ?segment=errors&sub=held without rewriting the URL", () => {
+            createWithQuery({segment: "errors", sub: "held"});
+            expect(component.activeSegment).toBe("errors");
+            expect(component.activeSubStatus).toBe(ViewFile.Status.HELD);
+            expect(mockRouter.navigate).not.toHaveBeenCalled();
+        });
+
+        it("rejects the display label ?sub=Held like any other invalid sub value", () => {
+            createWithQuery({segment: "errors", sub: "Held"});
+            expect(component.activeSegment).toBe("errors");
+            expect(component.activeSubStatus).toBeNull();
+            const [, extras] = mockRouter.navigate.calls.mostRecent().args;
+            expect(extras.queryParams).toEqual({segment: "errors", sub: null});
+        });
     });
 
     // --- New: dispatcher concurrency gate + transient error handling ---
@@ -1092,5 +1205,99 @@ describe("TransferTableComponent", () => {
             tick(300);
             expect(mockRouter.navigate).not.toHaveBeenCalled();
         }));
+    });
+});
+
+
+describe("TransferTableComponent production template: Held sub-filter and bulk bar wiring", () => {
+    let component: TransferTableComponent;
+    let fixture: ComponentFixture<TransferTableComponent>;
+    let mockFileService: MockViewFileService;
+
+    beforeEach(async () => {
+        mockFileService = new MockViewFileService();
+        const defaultResult = new BulkActionResult(true, {
+            results: [],
+            summary: {total: 0, succeeded: 0, failed: 0}
+        } as BulkActionResponse, null);
+
+        await TestBed.configureTestingModule({
+            imports: [TransferTableComponent],
+            providers: [
+                {provide: ViewFileService, useValue: mockFileService},
+                {provide: ViewFileOptionsService, useValue: new MockViewFileOptionsService()},
+                {provide: BulkCommandService, useValue: {
+                    executeBulkAction: jasmine.createSpy("executeBulkAction").and.returnValue(of(defaultResult))
+                }},
+                {provide: ConfirmModalService, useValue: {
+                    confirm: jasmine.createSpy("confirm").and.returnValue(Promise.resolve(false))
+                }},
+                {provide: NotificationService, useValue: {show: jasmine.createSpy("show"), hide: jasmine.createSpy("hide")}},
+                {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: {get: (): string | null => null}}}},
+                {provide: Router, useValue: {navigate: jasmine.createSpy("navigate").and.returnValue(Promise.resolve(true))}}
+            ]
+        }).compileComponents();
+
+        fixture = TestBed.createComponent(TransferTableComponent);
+        component = fixture.componentInstance;
+        TestBed.inject(FileSelectionService).clearSelection();
+        fixture.detectChanges();
+    });
+
+    function subButtons(): HTMLButtonElement[] {
+        return Array.from(fixture.nativeElement.querySelectorAll("button.btn-sub") as NodeListOf<HTMLButtonElement>);
+    }
+
+    function label(btn: HTMLElement): string {
+        return btn.textContent!.replace(/\s+/g, " ").trim();
+    }
+
+    it("shows a third Errors sub-button Held after Deleted", () => {
+        component.onSegmentChange("errors");
+        fixture.detectChanges();
+        expect(subButtons().map(label)).toEqual(["Failed", "Deleted", "Held"]);
+    });
+
+    it("selects HELD and shows the accent dot when Held is clicked", () => {
+        component.onSegmentChange("errors");
+        fixture.detectChanges();
+        const held = subButtons().find(b => label(b) === "Held")!;
+        expect(held.querySelector(".accent-dot")).toBeNull();
+
+        held.click();
+        fixture.detectChanges();
+
+        expect(component.activeSubStatus).toBe(ViewFile.Status.HELD);
+        const heldAfter = subButtons().find(b => label(b) === "Held")!;
+        expect(heldAfter.classList.contains("active")).toBe(true);
+        expect(heldAfter.querySelector(".accent-dot")).not.toBeNull();
+    });
+
+    it("shows the existing empty row text when no file is Held", fakeAsync(() => {
+        mockFileService.pushFiles([makeFile("stopped-1", ViewFile.Status.STOPPED)]);
+        tick();
+        component.onSegmentChange("errors");
+        component.onSubStatusChange(ViewFile.Status.HELD);
+        tick();
+        fixture.detectChanges();
+        tick();
+        fixture.detectChanges();
+
+        const empty = fixture.nativeElement.querySelector("tr.empty-row");
+        expect(empty).not.toBeNull();
+        expect(label(empty)).toBe("No files match the current filter");
+    }));
+
+    it("binds the bulk bar's deleteStagedAction and dismissNoticeAction to the table handlers", () => {
+        spyOn(component, "onBulkDeleteStaged").and.returnValue(Promise.resolve());
+        spyOn(component, "onBulkDismissNotice");
+        const bar = fixture.debugElement.query(By.directive(BulkActionsBarComponent))
+            .componentInstance as BulkActionsBarComponent;
+
+        bar.deleteStagedAction.emit(["a"]);
+        bar.dismissNoticeAction.emit(["b"]);
+
+        expect(component.onBulkDeleteStaged).toHaveBeenCalledWith(["a"]);
+        expect(component.onBulkDismissNotice).toHaveBeenCalledWith(["b"]);
     });
 });
