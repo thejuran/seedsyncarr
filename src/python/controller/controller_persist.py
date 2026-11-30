@@ -1,9 +1,11 @@
 import collections
+import copy
 import json
 import logging
-from typing import Optional
+import threading
+from typing import Any, Dict, List, Optional
 
-from common import overrides, Constants, Persist, PersistError, BoundedOrderedSet
+from common import overrides, Constants, Persist, PersistError, BoundedOrderedSet, sanitize_log_value
 
 class ControllerPersist(Persist):
     """
@@ -21,6 +23,10 @@ class ControllerPersist(Persist):
     __KEY_IMPORTED_FILE_NAMES = "imported"
     __KEY_IMPORTED_CHILDREN = "imported_children"
     __KEY_ABSENT_SINCE = "absent_since"
+    __KEY_OWNERSHIP = "ownership"
+
+    # Exact key set of one per-file identity inside an ownership record
+    _OWNERSHIP_IDENTITY_KEYS = frozenset(("size", "mtime_ns", "ino", "dev", "run"))
 
     # Default maximum tracked files (shared between downloaded and extracted)
     DEFAULT_MAX_TRACKED_FILES = 10000
@@ -30,6 +36,18 @@ class ControllerPersist(Persist):
     # prevents one noisy multi-season release from evicting another pack's
     # still-needed entries.
     DEFAULT_MAX_CHILDREN_PER_ROOT = 500
+
+    # Maximum file identities (files plus extracted) in one ownership record.
+    # Equals the auto-delete BFS node limit, so a record can never describe
+    # more files than the prune-time check will walk.
+    OWNERSHIP_MAX_FILES_PER_ROOT = 10_000
+
+    # Maximum file identities across all ownership records. One identity is
+    # roughly 170 bytes of JSON including its run identifier, so the ownership
+    # section stays near 17 MB at the very worst and a few hundred kB for a
+    # normal library; the nominal product of the other two caps (10 000
+    # records times 10 000 files) is never reachable.
+    OWNERSHIP_MAX_TOTAL_FILES = 100_000
 
     def __init__(self, max_tracked_files: Optional[int] = None):
         """
@@ -69,6 +87,25 @@ class ControllerPersist(Persist):
         # stale downloaded/imported tracking. Keys are a subset of
         # downloaded_file_names, so size is bounded by max_tracked_files.
         self.absent_since: dict = {}
+        # Transfer ownership records: root name -> record (see
+        # _valid_ownership_record for the shape), oldest first. The only
+        # writer is the transfer-start claim (TransferOwnership); the legacy
+        # downloaded list, import evidence and Delete Local never write it.
+        # Callers go through the ownership_* methods and never mutate this
+        # dict directly. Guarded by _ownership_lock, a leaf lock: no logging,
+        # callback or other lock is taken while it is held, because the
+        # controller thread, the auto-delete Timer thread and the main-thread
+        # save all touch it.
+        self.ownership: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
+        self._ownership_lock = threading.Lock()
+        # Number of ownership records evicted by the record cap or file budget
+        self._ownership_evictions = 0
+        # File identities (files plus extracted) across all ownership records,
+        # maintained under _ownership_lock by every mutator
+        self._ownership_file_count = 0
+        # True when the loaded state file predates the ownership section, so
+        # the app can show the one-time upgrade notice. Set by from_str.
+        self.legacy_upgrade = False
 
     def add_imported_child(self, root: str, child: str) -> None:
         """
@@ -105,6 +142,262 @@ class ControllerPersist(Persist):
                 )
             )
 
+    @staticmethod
+    def _is_number(value: Any) -> bool:
+        """True for an int or float that is not a bool."""
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+    @staticmethod
+    def _is_int(value: Any) -> bool:
+        """True for an int that is not a bool."""
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    @staticmethod
+    def _valid_ownership_entry(key: Any, identity: Any) -> bool:
+        """
+        Check one file entry of an ownership record: its relative path and identity.
+
+        The path must be a non-empty str that is relative (no leading "/"),
+        holds no NUL and has no "", "." or ".." segment when split on "/".
+        The identity must be a dict with exactly the keys size, mtime_ns, ino,
+        dev and run: the first four ints (not bools) with size >= 0 and
+        ino > 0, and run a non-empty str naming the process run that captured
+        it. An identity missing any field is invalid, never "partly known",
+        so a missing field can never later be read as a match.
+        """
+        if not isinstance(key, str) or not key:
+            return False
+        if key.startswith("/") or "\x00" in key:
+            return False
+        if any(segment in ("", ".", "..") for segment in key.split("/")):
+            return False
+        if not isinstance(identity, dict):
+            return False
+        if set(identity.keys()) != ControllerPersist._OWNERSHIP_IDENTITY_KEYS:
+            return False
+        for field in ("size", "mtime_ns", "ino", "dev"):
+            if not ControllerPersist._is_int(identity[field]):
+                return False
+        if identity["size"] < 0 or identity["ino"] <= 0:
+            return False
+        run = identity["run"]
+        return isinstance(run, str) and bool(run)
+
+    @staticmethod
+    def _valid_ownership_entries(entries: Any) -> bool:
+        """True when entries is a dict whose every item passes _valid_ownership_entry."""
+        if not isinstance(entries, dict):
+            return False
+        return all(ControllerPersist._valid_ownership_entry(key, identity)
+                   for key, identity in entries.items())
+
+    @staticmethod
+    def _valid_ownership_record(record: Any) -> bool:
+        """
+        Check the shape of one ownership record.
+
+        Used by from_str (records that fail are skipped) and by ownership_put
+        (records that fail raise), so runtime and load accept exactly the
+        same data and nothing stored in memory can vanish on reload.
+        """
+        if not isinstance(record, dict):
+            return False
+        record_id = record.get("id")
+        if not isinstance(record_id, str) or not record_id:
+            return False
+        if not ControllerPersist._is_number(record.get("claimed_at")):
+            return False
+        if not isinstance(record.get("is_dir"), bool):
+            return False
+        if not isinstance(record.get("complete"), bool):
+            return False
+        files = record.get("files")
+        extracted = record.get("extracted")
+        if not ControllerPersist._valid_ownership_entries(files):
+            return False
+        if not ControllerPersist._valid_ownership_entries(extracted):
+            return False
+        if len(files) + len(extracted) > ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT:
+            return False
+        if "absent_since" not in record:
+            return False
+        absent_since = record["absent_since"]
+        if absent_since is not None and not ControllerPersist._is_number(absent_since):
+            return False
+        return True
+
+    @staticmethod
+    def _ownership_record_file_count(record: dict) -> int:
+        """Number of file identities (files plus extracted) in one record."""
+        return len(record["files"]) + len(record["extracted"])
+
+    def _enforce_file_budget(self, keep_root: str) -> List[str]:
+        """
+        Evict the oldest records until the total file budget holds.
+
+        Must be called with _ownership_lock held. The record named keep_root
+        (the one just written) is never evicted, and at least one record is
+        always kept. Returns the evicted root names for the caller to log
+        after releasing the lock.
+        """
+        evicted = []
+        while (self._ownership_file_count > self.OWNERSHIP_MAX_TOTAL_FILES
+               and len(self.ownership) > 1):
+            victim = next((root for root in self.ownership if root != keep_root), None)
+            if victim is None:
+                break
+            record = self.ownership.pop(victim)
+            self._ownership_file_count -= self._ownership_record_file_count(record)
+            self._ownership_evictions += 1
+            evicted.append(victim)
+        return evicted
+
+    def _log_ownership_evictions(self, cap_evicted: Optional[str], budget_evicted: List[str]) -> None:
+        """Log one WARNING per evicted ownership record. Never called under the lock."""
+        if cap_evicted is not None:
+            self._logger.warning(
+                "Evicted ownership record for '{}' (limit: {}); it will not be pruned "
+                "automatically".format(sanitize_log_value(cap_evicted), self._max_tracked_files)
+            )
+        for root in budget_evicted:
+            self._logger.warning(
+                "Evicted ownership record for '{}' (file budget: {}); it will not be pruned "
+                "automatically".format(sanitize_log_value(root), self.OWNERSHIP_MAX_TOTAL_FILES)
+            )
+
+    def ownership_get(self, root: str) -> Optional[dict]:
+        """Return a deep copy of the ownership record for root, or None."""
+        with self._ownership_lock:
+            record = self.ownership.get(root)
+            return copy.deepcopy(record) if record is not None else None
+
+    def ownership_put(self, root: str, record: dict) -> Optional[str]:
+        """
+        Insert or replace the ownership record for root.
+
+        The root moves to the newest position. A replacement never evicts; a
+        new root at the record cap (max_tracked_files) evicts the oldest
+        record, and the total file budget may evict further old records. Each
+        eviction is logged at WARNING.
+
+        :return: The name of the evicted root (the record-cap eviction first,
+                 else the first file-budget eviction), or None
+        :raises ValueError: root is not a str or record fails the loader's shape check
+        """
+        if not isinstance(root, str):
+            raise ValueError("ownership root must be a str, got {}".format(type(root).__name__))
+        if not self._valid_ownership_record(record):
+            raise ValueError("invalid ownership record")
+        stored = copy.deepcopy(record)
+        cap_evicted = None
+        with self._ownership_lock:
+            existing = self.ownership.pop(root, None)
+            if existing is not None:
+                self._ownership_file_count -= self._ownership_record_file_count(existing)
+            elif len(self.ownership) >= self._max_tracked_files:
+                cap_evicted, old = self.ownership.popitem(last=False)
+                self._ownership_file_count -= self._ownership_record_file_count(old)
+                self._ownership_evictions += 1
+            self.ownership[root] = stored
+            self._ownership_file_count += self._ownership_record_file_count(stored)
+            budget_evicted = self._enforce_file_budget(root)
+        self._log_ownership_evictions(cap_evicted, budget_evicted)
+        if cap_evicted is not None:
+            return cap_evicted
+        return budget_evicted[0] if budget_evicted else None
+
+    def ownership_mark_complete(self, root: str, files: dict) -> bool:
+        """
+        Store the completion file list for root and mark the record complete.
+
+        :return: False (nothing stored) when root has no record, it is already
+                 complete, any entry fails validation, or files plus the
+                 record's extracted entries would exceed
+                 OWNERSHIP_MAX_FILES_PER_ROOT; otherwise True
+        """
+        if not self._valid_ownership_entries(files):
+            return False
+        stored = copy.deepcopy(files)
+        with self._ownership_lock:
+            record = self.ownership.get(root)
+            if record is None or record["complete"]:
+                return False
+            if len(stored) + len(record["extracted"]) > self.OWNERSHIP_MAX_FILES_PER_ROOT:
+                return False
+            self._ownership_file_count += len(stored) - len(record["files"])
+            record["files"] = stored
+            record["complete"] = True
+            budget_evicted = self._enforce_file_budget(root)
+        self._log_ownership_evictions(None, budget_evicted)
+        return True
+
+    def ownership_add_extracted(self, root: str, outputs: dict) -> bool:
+        """
+        Merge extraction outputs into the record's extracted entries (later value wins).
+
+        :return: False (nothing stored) when root has no record, it is not
+                 complete, any entry fails validation, or the merged files
+                 plus extracted would exceed OWNERSHIP_MAX_FILES_PER_ROOT;
+                 otherwise True
+        """
+        if not self._valid_ownership_entries(outputs):
+            return False
+        additions = copy.deepcopy(outputs)
+        with self._ownership_lock:
+            record = self.ownership.get(root)
+            if record is None or not record["complete"]:
+                return False
+            merged = dict(record["extracted"])
+            merged.update(additions)
+            if len(record["files"]) + len(merged) > self.OWNERSHIP_MAX_FILES_PER_ROOT:
+                return False
+            self._ownership_file_count += len(merged) - len(record["extracted"])
+            record["extracted"] = merged
+            budget_evicted = self._enforce_file_budget(root)
+        self._log_ownership_evictions(None, budget_evicted)
+        return True
+
+    def ownership_set_absent_since(self, root: str, timestamp: Optional[float]) -> bool:
+        """
+        Set (or clear with None) the absent_since timestamp of root's record.
+
+        :return: False when root has no record or timestamp is neither None
+                 nor a number; otherwise True
+        """
+        if timestamp is not None and not self._is_number(timestamp):
+            return False
+        with self._ownership_lock:
+            record = self.ownership.get(root)
+            if record is None:
+                return False
+            record["absent_since"] = None if timestamp is None else float(timestamp)
+            return True
+
+    def ownership_remove(self, root: str) -> bool:
+        """Remove root's ownership record. Returns False when there was none."""
+        with self._ownership_lock:
+            record = self.ownership.pop(root, None)
+            if record is None:
+                return False
+            self._ownership_file_count -= self._ownership_record_file_count(record)
+            return True
+
+    def ownership_roots(self) -> List[str]:
+        """Snapshot list of root names that have an ownership record, oldest first."""
+        with self._ownership_lock:
+            return list(self.ownership.keys())
+
+    def ownership_states(self) -> Dict[str, bool]:
+        """Root name to record `complete` flag, oldest first; copies no file lists."""
+        with self._ownership_lock:
+            return {root: record["complete"] for root, record in self.ownership.items()}
+
+    def ownership_id(self, root: str) -> Optional[str]:
+        """The id of root's ownership record, or None."""
+        with self._ownership_lock:
+            record = self.ownership.get(root)
+            return record["id"] if record is not None else None
+
     def set_base_logger(self, base_logger: logging.Logger):
         """Set the base logger for this persist instance."""
         self._logger = base_logger.getChild("ControllerPersist")
@@ -120,7 +413,14 @@ class ControllerPersist(Persist):
 
         :return: Dict with eviction counts for each collection
         """
+        with self._ownership_lock:
+            ownership_evictions = self._ownership_evictions
+            ownership_root_count = len(self.ownership)
+            ownership_file_count = self._ownership_file_count
         return {
+            'ownership_evictions': ownership_evictions,
+            'ownership_root_count': ownership_root_count,
+            'ownership_file_count': ownership_file_count,
             'downloaded_evictions': self.downloaded_file_names.total_evictions,
             'extracted_evictions': self.extracted_file_names.total_evictions,
             'stopped_evictions': self.stopped_file_names.total_evictions,
@@ -229,6 +529,24 @@ class ControllerPersist(Persist):
                     continue
                 persist.absent_since[file_name] = float(timestamp)
 
+            # ownership is absent in every state file written before it existed;
+            # its absence marks a legacy upgrade (one-time upgrade notice)
+            ownership_dct = dct.get(ControllerPersist.__KEY_OWNERSHIP, None)
+            persist.legacy_upgrade = ownership_dct is None
+            if ownership_dct is not None and not isinstance(ownership_dct, dict):
+                raise PersistError(
+                    "Error parsing ControllerPersist: 'ownership' must be a dict, "
+                    "got {}".format(type(ownership_dct).__name__)
+                )
+            for root_name, record in (ownership_dct or {}).items():
+                if not isinstance(root_name, str) or not ControllerPersist._valid_ownership_record(record):
+                    # Skip malformed records: the item is then unowned, which is
+                    # the safe direction (it will not be pruned automatically)
+                    continue
+                # ownership_put applies the record cap and the file budget, with
+                # their WARNINGs, on load as at runtime
+                persist.ownership_put(root_name, record)
+
             return persist
         except (json.decoder.JSONDecodeError, KeyError, TypeError, AttributeError) as e:
             raise PersistError("Error parsing ControllerPersist - {}: {}".format(
@@ -251,6 +569,16 @@ class ControllerPersist(Persist):
             root: bset.as_list() for root, bset in self.imported_children.items()
         }
         dct[ControllerPersist.__KEY_ABSENT_SINCE] = dict(self.absent_since)
+        # Serialize ownership from a deep-copied snapshot so the leaf lock is
+        # not held during JSON encoding. The copy is paid only when the state
+        # file is written, never per controller cycle, and the file budget
+        # bounds it. Always written, also when empty: its presence marks that
+        # the upgrade notice has had its chance.
+        with self._ownership_lock:
+            ownership_snapshot = {
+                root: copy.deepcopy(record) for root, record in self.ownership.items()
+            }
+        dct[ControllerPersist.__KEY_OWNERSHIP] = ownership_snapshot
         return json.dumps(dct, indent=Constants.JSON_PRETTY_PRINT_INDENT)
 
     @classmethod
