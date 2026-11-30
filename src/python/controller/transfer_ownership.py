@@ -23,7 +23,9 @@ lock -> auto-delete lock -> ownership locks. The ownership locks (the persist
 store's ownership lock and this class's own lock) are leaves: neither is ever
 held while calling out (persist, callbacks, disk or logging). persist_now()
 must be called with no ownership lock held, because the persist callback
-takes the state-file lock and then serializes the ownership store.
+takes the state-file lock and then serializes the ownership store. The root
+reservation holders "publish" and "delete_staged" come before every lock
+named here.
 
 Manifest paths (the relative paths stored in a record) are only ever
 compared with what is on disk. This module never builds a path that is
@@ -37,11 +39,13 @@ import stat
 import threading
 import time
 import uuid
-from typing import Dict, List, Mapping, Optional, Set, Tuple
+from typing import Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
 
 from common import sanitize_log_value, Constants
+from . import staged_publish
 from .auto_delete_manager import _AUTO_DELETE_BFS_NODE_LIMIT
 from .controller_persist import ControllerPersist
+from .staged_publish import StagingTrustError
 
 
 # Reasons a prune is skipped. The text is fixed and holds no external value;
@@ -79,6 +83,27 @@ _CAUSE_ABSENT = "gone from seedbox and local folder"
 _CAUSE_ABANDONED = "transfer abandoned before writing anything"
 _CAUSE_ABANDONED_STARTUP = "transfer abandoned before writing anything (found at startup)"
 _CAUSE_LEFTOVER = "leftover lftp file next to the finished file"
+_CAUSE_NOTICE_DISMISSED = "unverified notice dismissed"
+_CAUSE_STAGED_DELETED = "staged copy deleted"
+
+# Reasons a staged transfer can be held in phase transferring, each with the
+# fixed text logged when it is set (no path, no errno).
+_HELD_REASONS = ("collision", "source_gone", "publish_failed", "staged_invalid")
+_HELD_TEXTS = {
+    "collision": "'{}' is held: something already exists under its name in the downloads folder; "
+                 "the staged copy is kept",
+    "source_gone": "'{}' is held: it was removed from the seedbox before it finished; the staged copy is kept",
+    "publish_failed": "'{}' is held: it could not be moved into the downloads folder; the staged copy is kept",
+    "staged_invalid": "'{}' is held: the staged copy did not match the seedbox; the staged copy is kept",
+}
+
+# Bound of the in-memory pre-start collision markers (name -> is_dir).
+_COLLISION_MARKER_MAX = 1000
+
+# Values of the safe-publication status.
+_SAFE_PUBLISH_UNKNOWN = "unknown"
+_SAFE_PUBLISH_AVAILABLE = "available"
+_SAFE_PUBLISH_UNAVAILABLE = "unavailable"
 
 # Consecutive qualifying checks before an abandoned claim is voided.
 _ABANDONED_STRIKES = 2
@@ -101,6 +126,14 @@ _PROBE_EXHAUSTED = "exhausted"
 def _is_int(value) -> bool:
     """True for an int that is not a bool."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+class StagedRecord(NamedTuple):
+    """A record with staged data or an unverified notice, as the model feed reads it."""
+    id: str
+    is_dir: bool
+    phase: str
+    held_reason: Optional[str]
 
 
 class ClaimResult(enum.Enum):
@@ -127,15 +160,23 @@ class TransferOwnership:
     - _absence_run: record ids whose absence count started in this process
       run; intersected with the live record ids on every reconcile() call.
     - _last_logged: (name, topic) -> last text, capped at _LOG_DEDUP_MAX.
+    - _unconfirmed: name -> copy of the record as it was before
+      complete_publication, kept until confirm_completion or
+      reopen_publication; one per name, dropped with the name's other state.
+    - _collision_markers: name -> is_dir of destinations found occupied
+      before a transfer could start; capped at _COLLISION_MARKER_MAX, never
+      saved.
+    - _safe_publish_status: "unknown", "available" or "unavailable".
     """
 
-    def __init__(self, context, persist, logger, persist_callback=None):
+    def __init__(self, context, persist, logger, persist_callback=None, strict_persist_callback=None):
         # Single-underscore storage for injected collaborators, as in
         # AutoDeleteManager; the caller's logger is used directly so log
         # assertions on the controller's logger see these lines.
         self._context = context
         self._persist = persist
         self._persist_callback = persist_callback
+        self._strict_persist_callback = strict_persist_callback
         self.logger = logger
         # A fresh run identifier on every process start. Whether the device
         # number of an identity is compared is decided only by the run value
@@ -147,6 +188,9 @@ class TransferOwnership:
         self._void_strikes: Dict[str, int] = {}
         self._absence_run: Set[str] = set()
         self._last_logged = collections.OrderedDict()
+        self._unconfirmed: Dict[str, dict] = {}
+        self._collision_markers = collections.OrderedDict()
+        self._safe_publish_status = _SAFE_PUBLISH_UNKNOWN
 
     # Paths and disk probes
 
@@ -411,6 +455,7 @@ class TransferOwnership:
         """Drop in-memory state for name and record_id. Caller holds self._lock."""
         self._fresh_claims.pop(name, None)
         self._pending_extractions.pop(name, None)
+        self._unconfirmed.pop(name, None)
         if record_id is not None:
             self._void_strikes.pop(record_id, None)
             self._absence_run.discard(record_id)
@@ -512,7 +557,7 @@ class TransferOwnership:
             self._fresh_claims.clear()
         return claims
 
-    def persist_now(self) -> bool:
+    def persist_now(self, strict: bool = False) -> bool:
         """
         Save the state file now through the persist callback.
 
@@ -521,8 +566,27 @@ class TransferOwnership:
         callback was given. Never raises. A failure is logged here with the
         exception type and its sanitized message (server-side detail); the
         caller gets only the bool and writes any user-facing text itself.
+
+        strict=True is for the two saves that gate a publication: the save
+        of the publishing record before the move into the downloads folder,
+        and the save of its completion after it. It goes through the strict
+        callback only, which writes the state file with a required sync of
+        the state folder, so a True answer means the record survives a power
+        loss. There is no fallback to the ordinary callback, and without a
+        strict callback the answer is always False: an ownership object that
+        cannot save durably can never complete a publication.
         """
-        callback = self._persist_callback
+        if strict:
+            callback = self._strict_persist_callback
+            if callback is None:
+                self._log_changed(
+                    "", "strict-save",
+                    "Durable save of ownership records is not configured; publication into the downloads "
+                    "folder is not possible",
+                    level="warning")
+                return False
+        else:
+            callback = self._persist_callback
         if callback is None:
             return False
         try:
@@ -550,6 +614,511 @@ class TransferOwnership:
     def record_id(self, name: str) -> Optional[str]:
         """The id of name's record, or None."""
         return self._persist.ownership_id(name)
+
+    # Staging
+
+    @staticmethod
+    def valid_record_id(value) -> bool:
+        """True for a str of exactly 32 characters, each in 0-9 or a-f (a uuid4 hex)."""
+        return staged_publish.is_record_id(value)
+
+    def downloads_dir(self) -> Optional[str]:
+        """The configured downloads folder, or None when it is not configured."""
+        return self._local_path()
+
+    def staging_root(self) -> Optional[str]:
+        """<downloads>/<Constants.TRANSFER_STAGING_DIR_NAME>, or None without a downloads folder."""
+        local_path = self._local_path()
+        if local_path is None:
+            return None
+        return os.path.join(local_path, Constants.TRANSFER_STAGING_DIR_NAME)
+
+    def _staging_id(self, name) -> Optional[str]:
+        """The id of name's record when the name is safe and the id may name a folder, else None."""
+        if not self._safe_name(name):
+            return None
+        record_id = self._persist.ownership_id(name)
+        return record_id if self.valid_record_id(record_id) else None
+
+    def staging_dir(self, name: str) -> Optional[str]:
+        """
+        <staging root>/<record id> for name's current record.
+
+        Derived on demand and never stored: every fresh claim has a new id,
+        so the folder is unique per transfer (D-31, D-32). None when there is
+        no record, the name is unsafe, the id is not 32 lower-case hex
+        characters or no downloads folder is configured.
+        """
+        root = self.staging_root()
+        record_id = self._staging_id(name)
+        if root is None or record_id is None:
+            return None
+        return os.path.join(root, record_id)
+
+    def _close_all(self, *fds: Optional[int]) -> None:
+        """Close every descriptor that was opened; a close failure is logged at DEBUG only."""
+        for fd in fds:
+            if fd is not None:
+                self._close_after_error(fd)
+
+    def _log_staging_refusal(self, name: str, problem: str) -> None:
+        self._log_changed(
+            name, "staging",
+            "Staging folder of '{}' cannot be used ({}); the transfer is not started".format(
+                sanitize_log_value(name), problem),
+            level="warning")
+
+    def ensure_staging_dir(self, name: str) -> Optional[str]:
+        """
+        Create (when absent) and verify name's staging folder; return its path, or None.
+
+        Called before every queue, fresh or resumed. The folders are opened
+        as a chain of descriptors from the downloads folder: the staging root
+        and the record folder are opened without following links, made with
+        mode 0700 when absent, and must be real directories owned by the app
+        user with mode 0700 (an existing record folder is never adjusted; an
+        existing app-owned staging root is tightened to 0700) (D-53).
+
+        lftp writes by path name, so the last step checks the path itself:
+        the folder the path resolves to now, following links as lftp will,
+        must be the very folder (device and inode) that was verified by
+        descriptor. Mode 0700 keeps other accounts out of the folders'
+        contents, and this check refuses a path that does not lead to the
+        verified folder at the moment of the check. A process running as the
+        app user can still swap the path afterwards and redirect lftp's
+        writes: that is outside what SeedSyncarr protects against (D-54, the
+        owner-accepted app-user trust boundary; not D-53), because such a
+        process can already change anything in the downloads folder. The
+        publisher verifies the chain again by descriptor before anything is
+        moved, and holds the item when it was swapped.
+
+        Never raises. A refusal is logged at WARNING with the release name
+        and a problem code or exception type, never a path.
+        """
+        path = self.staging_dir(name)
+        downloads = self._local_path()
+        if path is None or downloads is None:
+            return None
+        record_id = os.path.basename(path)
+        problem: Optional[str] = None
+        dl_fd = root_fd = rec_fd = None
+        try:
+            dl_fd = staged_publish.open_downloads_dir(downloads)
+            root_fd = staged_publish.open_staging_root(dl_fd, create=True)
+            rec_fd = staged_publish.open_record_dir(root_fd, record_id, create=True)
+            verified = os.fstat(rec_fd)
+            current = os.stat(path)
+            if (current.st_dev, current.st_ino) != (verified.st_dev, verified.st_ino):
+                problem = "swapped"
+        except StagingTrustError as e:
+            problem = e.problem
+        except (OSError, ValueError) as e:
+            problem = type(e).__name__
+        finally:
+            self._close_all(rec_fd, root_fd, dl_fd)
+        if problem is not None:
+            self._log_staging_refusal(name, problem)
+            return None
+        return path
+
+    def _open_staging_root_quietly(self) -> Tuple[Optional[int], Optional[int], Optional[str]]:
+        """
+        (downloads fd, staging root fd, problem) without creating anything.
+
+        problem is None when both descriptors are open, "missing" when only
+        the staging root is absent (the downloads folder descriptor is then
+        open), and any other code when the chain cannot be trusted (no
+        descriptor is left open).
+        """
+        downloads = self._local_path()
+        if downloads is None:
+            return None, None, "unconfigured"
+        try:
+            dl_fd = staged_publish.open_downloads_dir(downloads)
+        except StagingTrustError as e:
+            return None, None, "downloads_" + e.problem
+        try:
+            root_fd = staged_publish.open_staging_root(dl_fd)
+        except StagingTrustError as e:
+            if e.problem == "missing":
+                return dl_fd, None, "missing"
+            self._close_all(dl_fd)
+            return None, None, e.problem
+        except BaseException:
+            self._close_all(dl_fd)
+            raise
+        return dl_fd, root_fd, None
+
+    def staging_is_vacant(self, name: str) -> bool:
+        """
+        True when name's staging folder is absent or is a real directory with no entries.
+
+        False when anything is in it, when it is not a trusted directory (a
+        link, another type, other bits or owner), when the staging root
+        exists but cannot be opened as a trusted folder, on any probe error,
+        and when the name has no record whose id can name a folder. Works by
+        descriptor relative to the verified staging root; never creates.
+        """
+        record_id = self._staging_id(name)
+        if record_id is None:
+            return False
+        dl_fd, root_fd, problem = self._open_staging_root_quietly()
+        rec_fd = None
+        try:
+            if problem == "missing":
+                return True
+            if problem is not None:
+                self.logger.debug("Staging folder of '{}' not checked: {}".format(
+                    sanitize_log_value(name), problem))
+                return False
+            try:
+                st = os.lstat(record_id, dir_fd=root_fd)
+            except FileNotFoundError:
+                return True
+            if not stat.S_ISDIR(st.st_mode):
+                return False
+            rec_fd = staged_publish.open_record_dir(root_fd, record_id)
+            with os.scandir(rec_fd) as entries:
+                return next(entries, None) is None
+        except StagingTrustError as e:
+            self.logger.debug("Staging folder of '{}' not vacant: {}".format(sanitize_log_value(name), e.problem))
+            return False
+        except (OSError, ValueError) as e:
+            self.logger.debug("Staging folder of '{}' not vacant: {}".format(
+                sanitize_log_value(name), type(e).__name__))
+            return False
+        finally:
+            self._close_all(rec_fd, root_fd, dl_fd)
+
+    def remove_vacant_staging_dir(self, name: str) -> bool:
+        """
+        Remove name's staging folder when it is empty; True when it is gone afterwards.
+
+        Only the record folder is removed, by id relative to the verified
+        staging-root descriptor and with rmdir, which refuses a folder that
+        holds anything. The staging root is never removed. False when the
+        folder holds anything, is not a directory, or the staging root cannot
+        be trusted.
+        """
+        record_id = self._staging_id(name)
+        if record_id is None:
+            return False
+        dl_fd, root_fd, problem = self._open_staging_root_quietly()
+        try:
+            if problem == "missing":
+                return True
+            if problem is not None:
+                self.logger.debug("Staging folder of '{}' not removed: {}".format(
+                    sanitize_log_value(name), problem))
+                return False
+            try:
+                st = os.lstat(record_id, dir_fd=root_fd)
+            except FileNotFoundError:
+                return True
+            if not stat.S_ISDIR(st.st_mode):
+                return False
+            os.rmdir(record_id, dir_fd=root_fd)
+            return True
+        except (OSError, ValueError) as e:
+            self.logger.debug("Staging folder of '{}' not removed: {}".format(
+                sanitize_log_value(name), type(e).__name__))
+            return False
+        finally:
+            self._close_all(root_fd, dl_fd)
+
+    def destination_collision(self, name: str) -> bool:
+        """
+        True when anything occupies name in the downloads folder (D-41).
+
+        Any entry at <downloads>/<name> counts (file, empty file, folder,
+        empty folder, symbolic link, dangling link), and so does an lftp temp
+        or status file beside that name (a pre-upgrade single-file partial).
+        An unsafe name, no configured downloads folder and any probe error
+        are collisions too (fail closed). A copy inside the staging folder is
+        not looked at.
+        """
+        path = self._root_path(name)
+        if path is None:
+            return True
+        try:
+            if self._lexists(path):
+                return True
+            return any(self._lexists(leftover) for leftover in self._file_leftover_paths(path))
+        except (OSError, ValueError) as e:
+            self.logger.debug("Destination check of '{}' failed: {}".format(
+                sanitize_log_value(name), type(e).__name__))
+            return True
+
+    def phase(self, name: str) -> Optional[str]:
+        """The staging phase of name's record, "legacy" for a pre-staging record, None without one."""
+        return self._persist.ownership_phase(name)
+
+    def held_reason(self, name: str) -> Optional[str]:
+        """The held reason of name's record, or None."""
+        record = self._persist.ownership_get(name)
+        if record is None:
+            return None
+        return record.get("held_reason")
+
+    # Publication transitions. None of them saves: the caller saves with
+    # persist_now() afterwards, and persist_now() must never be called while
+    # an ownership lock is held.
+
+    def begin_publication(self, name: str, pending_files: Dict[str, dict]) -> bool:
+        """
+        Move a transferring record to publishing with the identities captured in staging.
+
+        Each identity must have exactly the keys size, mtime_ns, ino and dev;
+        it is copied and stamped with this run's identifier. A held reason is
+        cleared. False, with nothing changed, for a record that is not in
+        phase transferring, an unsafe name, an empty or malformed identity
+        map, or more identities than one record may hold.
+        """
+        if not self._safe_name(name) or not isinstance(pending_files, dict) or not pending_files:
+            return False
+        if len(pending_files) > ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT:
+            return False
+        stamped = {}
+        for rel, identity in pending_files.items():
+            if not self._clean_rel(rel) or not isinstance(identity, dict):
+                return False
+            if set(identity.keys()) != set(_IDENTITY_FIELDS):
+                return False
+            entry = {field: identity[field] for field in _IDENTITY_FIELDS}
+            entry["run"] = self._run_id
+            stamped[rel] = entry
+        if self._persist.ownership_phase(name) != "transferring":
+            return False
+        return self._persist.ownership_set_phase(name, "publishing", pending_files=stamped)
+
+    def abort_publication(self, name: str, held_reason: Optional[str]) -> bool:
+        """
+        Return a publishing record to transferring, with held_reason (one of
+        the held reasons) or none. False, with nothing changed, otherwise.
+        """
+        if held_reason is not None and held_reason not in _HELD_REASONS:
+            return False
+        if self._persist.ownership_phase(name) != "publishing":
+            return False
+        return self._persist.ownership_set_phase(name, "transferring", held_reason=held_reason)
+
+    def complete_publication(self, name: str) -> bool:
+        """
+        Mark a publishing record complete; its owned files are exactly its pending identities.
+
+        The completion is provisional until the caller's save is confirmed
+        (D-39): the record as it was before is kept in memory, and the caller
+        calls confirm_completion after its save succeeded or
+        reopen_publication when it failed. Extraction outputs kept for the
+        record are applied by confirm_completion, not here.
+        """
+        record = self._persist.ownership_get(name)
+        if record is None or record.get("phase") != "publishing" or not record.get("pending_files"):
+            return False
+        with self._lock:
+            self._unconfirmed[name] = record
+        if not self._persist.ownership_mark_complete(name, record["pending_files"]):
+            with self._lock:
+                if self._unconfirmed.get(name) is record:
+                    del self._unconfirmed[name]
+            return False
+        self.logger.info("Transfer of '{}' verified complete; eligible for pruning after import".format(
+            sanitize_log_value(name)))
+        return True
+
+    def confirm_completion(self, name: str) -> bool:
+        """
+        Make name's completion final after the caller's save of it succeeded.
+
+        Drops the kept pre-completion record and applies the extraction
+        outputs that were waiting for the record. Returns True when outputs
+        were recorded (the caller then saves once more); False when nothing
+        was waiting to be confirmed or nothing was recorded.
+        """
+        with self._lock:
+            kept = self._unconfirmed.pop(name, None)
+        if kept is None:
+            return False
+        before = self._persist.ownership_get(name)
+        if before is None or before["id"] != kept["id"]:
+            return False
+        self._apply_pending_extraction(name, kept["id"])
+        after = self._persist.ownership_get(name)
+        return after is not None and after["extracted"] != before["extracted"]
+
+    def reopen_publication(self, name: str) -> bool:
+        """
+        Undo name's completion after the caller's save of it failed.
+
+        Puts back the record kept by complete_publication: phase publishing,
+        the same id and pending identities, not complete. False, with nothing
+        changed on the record, when no completion is waiting for
+        confirmation or the record's id changed meanwhile.
+        """
+        with self._lock:
+            kept = self._unconfirmed.pop(name, None)
+        if kept is None or self._persist.ownership_id(name) != kept["id"]:
+            return False
+        try:
+            self._persist.ownership_put(name, kept)
+        except ValueError as e:
+            self.logger.warning("Completion of '{}' could not be undone: {}".format(
+                sanitize_log_value(name), type(e).__name__))
+            return False
+        self.logger.warning("Completion of '{}' was not saved; it stays pending".format(sanitize_log_value(name)))
+        return True
+
+    # Held and unverified
+
+    def set_held(self, name: str, reason: str) -> bool:
+        """Hold a transferring record for one of the held reasons; logged once per reason."""
+        if not isinstance(reason, str) or reason not in _HELD_REASONS:
+            return False
+        if not self._persist.ownership_set_held_reason(name, reason):
+            return False
+        self._log_changed(name, "held", _HELD_TEXTS[reason].format(sanitize_log_value(name)))
+        return True
+
+    def clear_held(self, name: str) -> bool:
+        """Clear the held reason of a transferring record; False when there was none."""
+        if self.held_reason(name) is None:
+            return False
+        if not self._persist.ownership_set_held_reason(name, None):
+            return False
+        self._log_changed(name, "held", "'{}' is no longer held".format(sanitize_log_value(name)))
+        return True
+
+    def mark_unverified(self, name: str) -> bool:
+        """
+        Turn a transferring or publishing record into an unverified notice (D-51).
+
+        The notice holds no files, no pending identities and no delete
+        authority; it can only be dismissed. Touches no file.
+        """
+        if self._persist.ownership_phase(name) not in ("transferring", "publishing"):
+            return False
+        record_id = self._persist.ownership_id(name)
+        if not self._persist.ownership_set_phase(name, "unverified", held_reason="unverified"):
+            return False
+        with self._lock:
+            self._forget_locked(name, record_id, keep_logs=True)
+        self.logger.warning(
+            "The copy of '{}' in the downloads folder could not be confirmed as written by SeedSyncarr; "
+            "it will not be auto-deleted".format(sanitize_log_value(name)))
+        return True
+
+    def dismiss_notice(self, name: str) -> bool:
+        """Remove an unverified notice. Removes only the record; touches no file."""
+        if self._persist.ownership_phase(name) != "unverified":
+            return False
+        return self.retire(name, _CAUSE_NOTICE_DISMISSED)
+
+    def finish_staged_delete(self, name: str, record_id: str) -> bool:
+        """
+        Retire a transferring record after its staged copy was deleted.
+
+        Called once the staged-delete child has exited. Retires the record
+        only when it still has record_id, is in phase transferring and its
+        staging folder no longer exists; otherwise changes nothing, logs a
+        WARNING and returns False. Deletes nothing itself.
+        """
+        if not isinstance(record_id, str) or self._persist.ownership_id(name) != record_id:
+            self._log_changed(
+                name, "staged-delete",
+                "Staged copy of '{}' could not be deleted: the transfer changed meanwhile".format(
+                    sanitize_log_value(name)),
+                level="warning")
+            return False
+        if self._persist.ownership_phase(name) != "transferring":
+            self._log_changed(
+                name, "staged-delete",
+                "Staged copy of '{}' could not be deleted: it is being published".format(sanitize_log_value(name)),
+                level="warning")
+            return False
+        path = self.staging_dir(name)
+        gone = False
+        if path is not None:
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                gone = True
+            except (OSError, ValueError) as e:
+                self.logger.debug("Staged copy check of '{}' failed: {}".format(
+                    sanitize_log_value(name), type(e).__name__))
+        if not gone:
+            self._log_changed(
+                name, "staged-delete",
+                "Staged copy of '{}' could not be deleted; it is kept".format(sanitize_log_value(name)),
+                level="warning")
+            return False
+        return self.retire(name, _CAUSE_STAGED_DELETED)
+
+    def staged_view(self) -> Dict[str, StagedRecord]:
+        """Records in phase transferring, publishing or unverified, oldest first."""
+        return {
+            name: StagedRecord(entry["id"], entry["is_dir"], entry["phase"], entry["held_reason"])
+            for name, entry in self._persist.ownership_staged().items()
+        }
+
+    # Safe-publication status (D-50)
+
+    @property
+    def safe_publish_status(self) -> str:
+        """"unknown" until checked, then "available" or "unavailable"."""
+        with self._lock:
+            return self._safe_publish_status
+
+    @property
+    def safe_publish_available(self) -> bool:
+        """True only after a support check passed; an unchecked downloads folder is never safe."""
+        return self.safe_publish_status == _SAFE_PUBLISH_AVAILABLE
+
+    def set_safe_publish_available(self, available: bool) -> None:
+        """Record the outcome of a support check or of a move; nothing sets the status back to unknown."""
+        new = _SAFE_PUBLISH_AVAILABLE if available else _SAFE_PUBLISH_UNAVAILABLE
+        with self._lock:
+            old = self._safe_publish_status
+            self._safe_publish_status = new
+        if old == new:
+            return
+        if new == _SAFE_PUBLISH_UNAVAILABLE:
+            self.logger.error(
+                "Safe move into the downloads folder is not available; new transfers are refused and staged "
+                "copies are kept")
+        elif old == _SAFE_PUBLISH_UNAVAILABLE:
+            self.logger.info("Safe move into the downloads folder is available again")
+        else:
+            self.logger.debug("Safe move into the downloads folder is available")
+
+    # Collision markers (D-41): in memory only, never saved
+
+    def note_collision(self, name: str, is_dir: bool) -> None:
+        """Remember that name could not start because its destination is occupied."""
+        with self._lock:
+            self._collision_markers[name] = bool(is_dir)
+            self._collision_markers.move_to_end(name)
+            while len(self._collision_markers) > _COLLISION_MARKER_MAX:
+                self._collision_markers.popitem(last=False)
+
+    def collision_markers(self) -> Dict[str, bool]:
+        """Name to is_dir for every collision marker, oldest first."""
+        with self._lock:
+            return dict(self._collision_markers)
+
+    def refresh_collision_markers(self) -> None:
+        """Drop markers whose destination is clear or whose name now has a record (disk read outside the lock)."""
+        snapshot = self.collision_markers()
+        stale = [name for name in snapshot
+                 if self._persist.ownership_id(name) is not None or not self.destination_collision(name)]
+        if not stale:
+            return
+        with self._lock:
+            for name in stale:
+                self._collision_markers.pop(name, None)
+
+    def log_once(self, name: str, topic: str, text: str, level: str = "info") -> None:
+        """Log text at level the first time and at DEBUG while it repeats; names in text must be sanitized."""
+        self._log_changed(name, topic, text, level=level)
 
     # Identity
 
@@ -930,13 +1499,17 @@ class TransferOwnership:
 
     def record_reason(self, name: str) -> Optional[str]:
         """
-        None when name has an ownership record, else REASON_NO_RECORD.
+        None when name has an ownership record with delete authority, else REASON_NO_RECORD.
 
         No disk access; safe to call under the Controller model lock. Every
         pre-upgrade item gets REASON_NO_RECORD too, whatever the legacy lists
-        say (D-12).
+        say (D-12). An unverified notice is a record without delete authority
+        (D-51): it answers like a name with no record at all.
         """
-        return REASON_NO_RECORD if self._persist.ownership_get(name) is None else None
+        phase = self._persist.ownership_phase(name)
+        if phase is None or phase == "unverified":
+            return REASON_NO_RECORD
+        return None
 
     def _scan_disk(self, name: str, is_dir: bool) -> Tuple[str, Dict[str, Optional[dict]]]:
         """
