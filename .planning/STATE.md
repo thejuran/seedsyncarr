@@ -2,16 +2,16 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Phase 131 re-verification human_needed (Linux PR CI at HEAD + two carried owner rulings); Phase 131.1 context gathered (1.8.2 blocker), ready to plan; draft PR #159 not yet updated"
-stopped_at: "Phase 131.1 context gathered (D-31..D-48, STAGE-01..06); next: /bm:plan-phase 131.1; Phase 131 still human_needed (PR CI + owner rulings)"
-last_updated: "2026-11-30T19:13:26.671Z"
-last_activity: 2026-11-30 -- Phase 131.1 context gathered (staging-based transfer ownership)
+status: "Phase 131.1 planned, ready to execute (24 plans, 12 waves); Phase 131 verifying (human_needed)"
+stopped_at: "Phase 131.1 planned — checker passed and Codex review closed (4 rounds); next /bm:execute-phase 131.1"
+last_updated: "2026-11-30T23:25:45Z"
+last_activity: 2026-11-30 -- Phase 131.1 planned (24 plans), owner decisions D-49..D-54 recorded
 progress:
   total_phases: 6
-  completed_phases: 0
-  total_plans: 21
+  completed_phases: 1
+  total_plans: 69
   completed_plans: 21
-  percent: 100
+  percent: 17
 ---
 
 # Project State
@@ -21,18 +21,20 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** Reliable file sync from seedbox to local with automated media library integration
-**Current focus:** Phase 131: prune-only-transferred-files
+**Current focus:** Phase 131.1: staging-based-transfer-ownership (planned); Phase 131 verification human_needed
 
 ## Current Position
 
-Phase: 131 (prune-only-transferred-files) — VERIFYING
-Plan: 21 of 21 accounted for (19 executed; 131-20, 131-21 superseded by D-30, not executed)
-Status: Gap plans 18–19 executed 2026-11-30. 131-18 closes the folder form of SA-01 (abandoned folder claims holding no bytes are voided after two idle checks and at startup; bounded no-follow walk); 131-19 brings SECURITY.md in line and states the completion-authority gap as an open issue. Local gates: 2575 passed, ruff clean; code review 131-18-REVIEW.md 0 critical / 0 warning / 3 info. Re-verification human_needed (16/18): Linux PR CI at HEAD pending (PR #159 head is behind local), owner rulings pending on WR-01 routing (scan interval vs prune delay docs) and wall-clock scan stamps. PRUNE-02 stays open until Phase 131.1 (D-29). Not merged or deployed.
-Last activity: 2026-11-30 -- Phase 131 gap plans 18–19 executed and re-verified (human_needed)
+Phase: 131.1 (staging-based-transfer-ownership) — READY TO EXECUTE
+Plan: 0 of 24 executed (12 waves)
+Status: Phase 131.1 planned 2026-11-30. Research (renameat2 NOREPLACE verified in the NAS container; Sonarr/Radarr ignore the hidden staging folder), UI-SPEC approved, 24 plans. bm-plan-checker passed (iteration 3 + confirmation); Codex plan review 4 rounds, final risk MEDIUM with no open concerns (131.1-REVIEWS.md). Owner decisions D-49..D-54 added at planning. Nothing implemented. Phase 131 remains VERIFYING (human_needed: Linux PR CI at HEAD, two carried owner rulings); one PR per phase.
+Last activity: 2026-11-30 -- Phase 131.1 planned (24 plans), owner decisions D-49..D-54 recorded
 
 ## Accumulated Context
 
 ### Roadmap Evolution
+
+- 2026-11-30: Phase 131.1 planned: 24 plans in 12 waves (no-replace publish primitive, staged ownership records, Held state + Delete staged copy / Dismiss notice, crash recovery, the switch at wave 6, Phase 131 test rebase via a skip ledger closed in plan 23, docs, phase gate). Owner decisions at planning: D-49 (Failed/Pending lifecycle kept), D-50 (refuse transfers without safe publication), D-51 (unverified Held notice), D-52 (Held wording), D-53 (accepted same-name/same-size staging substitution, 0700 + unexpected-file block), D-54 (app-user and downloads-writable-account trust boundary). bm-plan-checker + Codex in parallel each round (3 revisions + targeted fix), final 0 blockers, Codex MEDIUM no open concerns. Nothing implemented.
 
 - 2026-11-30: Phase 131 gap closure planned: plans 131-12..131-17 in waves 11–14 (12 SA-01 leftover/void rule; 13 WR-01 in-flight gate; 17 WR-01 seal only on scans started after lftp release; 14 WR-02 worker closes request on any error; 15 WR-03 auto-extract retry with backoff and log dedupe; 16 SECURITY.md residuals SA-02/SA-03 + gate). bm-plan-checker and Codex ran in parallel each round (3 rounds + owner-authorized scoped fix-up), final 0 blockers. Owner decision D-27: void a single-file claim when an lftp leftover and the final file coexist with no job. New 1.8.2 tag gate (segmented single-file stop/resume sidecar cleanup) added to Phase 134 criterion 5. Nothing implemented.
 
@@ -227,8 +229,8 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 
 ## Session Continuity
 
-Last session: 2026-11-30T19:13:26.657Z
-Stopped at: Phase 131.1 context gathered (D-31..D-48, STAGE-01..06); Phase 131 still human_needed (PR CI + owner rulings)
+Last session: 2026-11-30T19:40:31.637Z
+Stopped at: Phase 131.1 UI-SPEC approved
 Next action: `/bm:plan-phase 131.1` (Codex plan review alongside the plan checker). Phase 131 still needs Linux PR CI at HEAD and owner rulings on WR-01 routing and wall-clock stamps.
 
 **Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
@@ -246,13 +248,12 @@ Earlier context: Reliability follows at Phase 121. Owner rotates credentials on 
 
 ## Operator Next Steps
 
-- Execute Phase 131 gap plans 18–19: /bm:execute-phase 131 --gaps-only, then re-verify
-- Then Phase 131.1 (staging-based transfer ownership, 1.8.2 blocker): /bm:discuss-phase 131.1
+- /clear, then /bm:execute-phase 131.1 (24 plans, 12 waves; full Python suite is intentionally red after waves 6–7 — use plan 16's transition safety suite at those gates)
+- Phase 131 re-verification still needs Linux PR CI at HEAD and the two carried owner rulings (WR-01 routing, wall-clock scan stamps)
+- Before the 1.8.2 tag: NAS walkthrough of Phase 131.1 — stop/resume of a folder and a single-file transfer resumes from staging with no re-download of finished data; a hand-placed copy is never pruned (131.1-VALIDATION.md manual checks; joins Phase 134 gates)
 - Before the 1.8.2 tag: NAS check that a folder transfer stopped before writing leaves only empty folders and empty lftp temp/status files, and its claim is dropped (Phase 134 criterion 5)
 - Before the 1.8.2 tag: NAS walkthrough of a large, segmented single-file transfer with stop and resume must pass (no lftp temporary or status file left next to the finished file, the transfer verified complete, the item pruned after import, the claim not dropped). Source: 131-VALIDATION.md, gap-closure walkthrough list.
-- Review and approve the v1.8.2 roadmap (Phases 131–134)
-- Then start Phase 131 (Prune Only Transferred Files) with /bm:discuss-phase 131
-- Owner decides when to push the local planning commits on `main` (pushing `main` publishes `:dev`)
+- Owner decides when to push the local planning commits (pushing `main` publishes `:dev`)
 
 ## Deferred Items
 
