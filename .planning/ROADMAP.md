@@ -142,7 +142,7 @@ Plans:
 
 **Wave 15** *(gap closure; blocked on Wave 14 completion)*
 
-- [ ] 131-18-PLAN.md — An abandoned folder transfer that left a folder holding no bytes (empty, only empty sub-folders, or only empty lftp temp or status files) loses its claim after two idle checks and at startup, also when the folder is too deep or too wide to check to the end, so files copied into it by hand are never pruned; a fresh claim needs a folder checked to the end; the check refuses symbolic links (owner decision D-28, re-verification gap)
+- [x] 131-18-PLAN.md — An abandoned folder transfer that left a folder holding no bytes (empty, only empty sub-folders, or only empty lftp temp or status files) loses its claim after two idle checks and at startup, also when the folder is too deep or too wide to check to the end, so files copied into it by hand are never pruned; a fresh claim needs a folder checked to the end; the check refuses symbolic links (owner decision D-28, re-verification gap)
 
 **Wave 16** *(gap closure; blocked on Wave 15 completion)*
 
@@ -150,8 +150,8 @@ Plans:
 
 **Superseded** *(owner decision D-30, 2026-11-30; not executed and not to be executed; no wave)*
 
-- [ ] 131-20-PLAN.md — SUPERSEDED (D-30, not executed): periods in which SeedSyncarr was transferring a release, stored on ownership records as write evidence. Timestamps cannot establish who wrote a file
-- [ ] 131-21-PLAN.md — SUPERSEDED (D-30, not executed): completion records a file only with change-time evidence. The guarantee it aimed at (owner decision D-29: keeping a claim never authorizes deleting files added later) is not delivered in this phase
+- [x] 131-20-PLAN.md — SUPERSEDED (D-30, not executed): periods in which SeedSyncarr was transferring a release, stored on ownership records as write evidence. Timestamps cannot establish who wrote a file
+- [x] 131-21-PLAN.md — SUPERSEDED (D-30, not executed): completion records a file only with change-time evidence. The guarantee it aimed at (owner decision D-29: keeping a claim never authorizes deleting files added later) is not delivered in this phase
 
 ### Phase 131.1: Staging-based transfer ownership (INSERTED)
 
@@ -222,7 +222,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 17/21 | Gaps found (re-verification) | - |
+| 131. Prune Only Transferred Files | 20/21 | In Progress|  |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
