@@ -2,10 +2,10 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Phase 131 gap closure executed (17/17 plans); code review + re-verification next; draft PR #159 open; not merged"
-stopped_at: "Phase 131 all gap waves merged (12–17), local gates green; running code review, regression gate and re-verification"
-last_updated: "2026-11-30T16:40:59Z"
-last_activity: 2026-11-30 -- Phase 131 gap closure executed (plans 12–17, waves 11–14)
+status: "Phase 131 re-verified: gaps_found (1 blocking: folder form of SA-01); awaiting owner fix-or-accept; draft PR #159 open; not merged"
+stopped_at: "Phase 131 gap closure executed and re-verified (gaps_found); next /bm:plan-phase 131 --gaps or owner accepts as residual"
+last_updated: "2026-11-30T16:56:38Z"
+last_activity: 2026-11-30 -- Phase 131 gap closure executed; code review (0 critical, 1 warning) and re-verification (gaps_found)
 progress:
   total_phases: 5
   completed_phases: 0
@@ -27,8 +27,8 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 Phase: 131 (prune-only-transferred-files) — VERIFYING
 Plan: 17 of 17 complete
-Status: Phase 131 gap closure executed — SA-01, WR-01 (in-flight + fresh-scan sealing), WR-02, WR-03, SECURITY.md residuals; full local suite 2532 pass / 62 skip (macOS exclusions), ruff clean; Linux-only tests pending PR #159 CI. Not merged or deployed.
-Last activity: 2026-11-30 -- Phase 131 gap closure executed (plans 12–17)
+Status: Phase 131 gap closure executed (12–17); SA-01 single-file, WR-01..03 closed. Re-verification gaps_found: an empty release folder left by an abandoned folder transfer keeps the claim, so hand-placed files later copied into it can be pruned (PRUNE-02 reopened). New review WR-01 (prune retry budget vs long remote scan interval; no wrong deletion). Local suite 2532 pass / 62 skip, ruff clean; PR #159 CI not yet run at HEAD. Not merged or deployed.
+Last activity: 2026-11-30 -- Phase 131 gap closure executed and re-verified (gaps_found)
 
 ## Accumulated Context
 
@@ -245,6 +245,8 @@ Earlier context: Reliability follows at Phase 121. Owner rotates credentials on 
 
 ## Operator Next Steps
 
+- Decide Phase 131 re-verification gap (folder form of SA-01): fix via /bm:plan-phase 131 --gaps, or accept as a documented residual
+- Before the 1.8.2 tag: NAS walkthrough of a large, segmented single-file transfer with stop and resume must pass (no lftp temporary or status file left next to the finished file, the transfer verified complete, the item pruned after import, the claim not dropped). Source: 131-VALIDATION.md, gap-closure walkthrough list.
 - Review and approve the v1.8.2 roadmap (Phases 131–134)
 - Then start Phase 131 (Prune Only Transferred Files) with /bm:discuss-phase 131
 - Owner decides when to push the local planning commits on `main` (pushing `main` publishes `:dev`)
@@ -253,6 +255,7 @@ Earlier context: Reliability follows at Phase 121. Owner rotates credentials on 
 
 | Kind | Item | Status |
 |------|------|--------|
+| Release gate (Phase 131 → 134) | NAS walkthrough: large segmented single-file stop/resume leaves no lftp temp/status file, completes, is pruned after import (131-VALIDATION.md) | Open; Phase 134 criterion 5 |
 | Operator follow-up | Confirm 1.7.6 credential rotation | Completion unconfirmed |
 | Operator follow-up | Confirm one-time Done-group cleanup | Confirmed 2026-10-23 (owner, Phase 122-09, verbatim "All confirmed") |
 | Operator follow-up | Remove Hacks.S04E01 test torrent from sandbox Deluge (`~/v5test` on seedbox, label tv-v5test) once TorrentDay seed time is met | Seeding; owner to remove |
