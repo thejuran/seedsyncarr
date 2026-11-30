@@ -122,7 +122,7 @@ export namespace ViewFile {
         DELETED         = "deleted",
         EXTRACTING      = "extracting",
         EXTRACTED       = "extracted",
-        HELD            = "held"
+        HELD = "held"
     }
 
     export enum ImportStatus {
