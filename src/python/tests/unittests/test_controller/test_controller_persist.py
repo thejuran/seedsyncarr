@@ -900,6 +900,14 @@ class TestControllerPersistStagingFields(unittest.TestCase):
         p.ownership_put("a", _staged_record(held_reason="collision"))
         self.assertEqual(["b", "a"], p.ownership_roots())
 
+    def test_load_skips_record_refused_at_cap(self):
+        ownership = {"a": _staged_record(), "b": _staged_record(), "c": _record()}
+        with self.assertLogs("ControllerPersist", level="WARNING") as logs:
+            persist = ControllerPersist.from_str(self._content(ownership), max_tracked_files=2)
+        self.assertEqual(["a", "b"], persist.ownership_roots())
+        self.assertEqual(1, len(logs.records))
+        self.assertIn("'c'", logs.records[0].getMessage())
+
     def test_file_budget_skips_staged_records(self):
         two = {"f1": _ident(ino=1), "f2": _ident(ino=2)}
         with patch.object(ControllerPersist, "OWNERSHIP_MAX_TOTAL_FILES", 4):

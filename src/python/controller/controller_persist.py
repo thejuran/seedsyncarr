@@ -28,6 +28,21 @@ class ControllerPersist(Persist):
     # Exact key set of one per-file identity inside an ownership record
     _OWNERSHIP_IDENTITY_KEYS = frozenset(("size", "mtime_ns", "ino", "dev", "run"))
 
+    # Staging phases of an ownership record. A record without the staging
+    # keys is the legacy shape and is reported as phase "legacy".
+    OWNERSHIP_PHASES = ("transferring", "publishing", "published", "unverified")
+
+    # Reasons a staged record is held. "unverified" pairs only with phase
+    # "unverified"; reasons shown in the UI but never stored are not listed.
+    OWNERSHIP_HELD_REASONS = ("collision", "source_gone", "publish_failed", "staged_invalid", "unverified")
+
+    # Phases whose record still describes staged data or an unverified
+    # notice; such a record is never evicted by the record cap or file budget
+    _OWNERSHIP_STAGED_PHASES = frozenset(("transferring", "publishing", "unverified"))
+
+    # Staging keys: a record holds all three or none of them
+    _OWNERSHIP_STAGING_KEYS = ("phase", "pending_files", "held_reason")
+
     # Default maximum tracked files (shared between downloaded and extracted)
     DEFAULT_MAX_TRACKED_FILES = 10000
 
@@ -199,6 +214,14 @@ class ControllerPersist(Persist):
         Used by from_str (records that fail are skipped) and by ownership_put
         (records that fail raise), so runtime and load accept exactly the
         same data and nothing stored in memory can vanish on reload.
+
+        The staging keys phase, pending_files and held_reason are all present
+        or all absent (legacy shape). When present: phase is one of
+        OWNERSHIP_PHASES; held_reason is None or one of OWNERSHIP_HELD_REASONS;
+        complete is True exactly when phase is "published"; pending_files is a
+        valid entries dict that is non-empty only in phase "publishing";
+        phase "unverified" and reason "unverified" occur only together; and
+        pending_files counts toward OWNERSHIP_MAX_FILES_PER_ROOT.
         """
         if not isinstance(record, dict):
             return False
@@ -217,33 +240,70 @@ class ControllerPersist(Persist):
             return False
         if not ControllerPersist._valid_ownership_entries(extracted):
             return False
-        if len(files) + len(extracted) > ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT:
-            return False
         if "absent_since" not in record:
             return False
         absent_since = record["absent_since"]
         if absent_since is not None and not ControllerPersist._is_number(absent_since):
             return False
-        return True
+        present = [key in record for key in ControllerPersist._OWNERSHIP_STAGING_KEYS]
+        if not any(present):
+            return len(files) + len(extracted) <= ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT
+        if not all(present):
+            return False
+        phase = record["phase"]
+        pending = record["pending_files"]
+        held_reason = record["held_reason"]
+        if not isinstance(phase, str) or phase not in ControllerPersist.OWNERSHIP_PHASES:
+            return False
+        if held_reason is not None and (
+                not isinstance(held_reason, str)
+                or held_reason not in ControllerPersist.OWNERSHIP_HELD_REASONS):
+            return False
+        if record["complete"] != (phase == "published"):
+            return False
+        if not ControllerPersist._valid_ownership_entries(pending):
+            return False
+        if pending and phase != "publishing":
+            return False
+        if (phase == "unverified") != (held_reason == "unverified"):
+            return False
+        total = len(files) + len(extracted) + len(pending)
+        return total <= ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT
 
     @staticmethod
     def _ownership_record_file_count(record: dict) -> int:
-        """Number of file identities (files plus extracted) in one record."""
-        return len(record["files"]) + len(record["extracted"])
+        """Number of file identities (files, extracted and pending_files) in one record."""
+        return len(record["files"]) + len(record["extracted"]) + len(record.get("pending_files", ()))
+
+    @classmethod
+    def _ownership_evictable(cls, record: dict) -> bool:
+        """True unless the record still describes staged data or an unverified notice."""
+        return record.get("phase") not in cls._OWNERSHIP_STAGED_PHASES
+
+    def _oldest_evictable(self, keep_root: Optional[str]) -> Optional[str]:
+        """
+        Oldest root whose record may be evicted, skipping keep_root, or None.
+
+        Must be called with _ownership_lock held.
+        """
+        return next((root for root, record in self.ownership.items()
+                     if root != keep_root and self._ownership_evictable(record)), None)
 
     def _enforce_file_budget(self, keep_root: str) -> List[str]:
         """
         Evict the oldest records until the total file budget holds.
 
         Must be called with _ownership_lock held. The record named keep_root
-        (the one just written) is never evicted, and at least one record is
+        (the one just written) is never evicted, nor is a record with staged
+        data or an unverified notice; the pass stops when no evictable record
+        is left, so the budget may then stay exceeded. At least one record is
         always kept. Returns the evicted root names for the caller to log
         after releasing the lock.
         """
         evicted = []
         while (self._ownership_file_count > self.OWNERSHIP_MAX_TOTAL_FILES
                and len(self.ownership) > 1):
-            victim = next((root for root in self.ownership if root != keep_root), None)
+            victim = self._oldest_evictable(keep_root)
             if victim is None:
                 break
             record = self.ownership.pop(victim)
@@ -277,12 +337,15 @@ class ControllerPersist(Persist):
 
         The root moves to the newest position. A replacement never evicts; a
         new root at the record cap (max_tracked_files) evicts the oldest
-        record, and the total file budget may evict further old records. Each
-        eviction is logged at WARNING.
+        record without staged data, and the total file budget may evict
+        further such records. A record in phase transferring, publishing or
+        unverified is never evicted. Each eviction is logged at WARNING.
 
         :return: The name of the evicted root (the record-cap eviction first,
                  else the first file-budget eviction), or None
-        :raises ValueError: root is not a str or record fails the loader's shape check
+        :raises ValueError: root is not a str, record fails the loader's shape
+                            check, or the record cap is reached and every
+                            record has staged data (nothing is stored)
         """
         if not isinstance(root, str):
             raise ValueError("ownership root must be a str, got {}".format(type(root).__name__))
@@ -291,11 +354,15 @@ class ControllerPersist(Persist):
         stored = copy.deepcopy(record)
         cap_evicted = None
         with self._ownership_lock:
+            if root not in self.ownership and len(self.ownership) >= self._max_tracked_files:
+                cap_evicted = self._oldest_evictable(None)
+                if cap_evicted is None:
+                    raise ValueError("ownership record cap reached and every record has staged data")
             existing = self.ownership.pop(root, None)
             if existing is not None:
                 self._ownership_file_count -= self._ownership_record_file_count(existing)
-            elif len(self.ownership) >= self._max_tracked_files:
-                cap_evicted, old = self.ownership.popitem(last=False)
+            elif cap_evicted is not None:
+                old = self.ownership.pop(cap_evicted)
                 self._ownership_file_count -= self._ownership_record_file_count(old)
                 self._ownership_evictions += 1
             self.ownership[root] = stored
@@ -309,6 +376,10 @@ class ControllerPersist(Persist):
     def ownership_mark_complete(self, root: str, files: dict) -> bool:
         """
         Store the completion file list for root and mark the record complete.
+
+        A record with the staging keys also moves to phase "published" with
+        pending_files and held_reason cleared in the same step; a legacy
+        record gains no keys.
 
         :return: False (nothing stored) when root has no record, it is already
                  complete, any entry fails validation, or files plus the
@@ -324,9 +395,14 @@ class ControllerPersist(Persist):
                 return False
             if len(stored) + len(record["extracted"]) > self.OWNERSHIP_MAX_FILES_PER_ROOT:
                 return False
-            self._ownership_file_count += len(stored) - len(record["files"])
+            self._ownership_file_count -= self._ownership_record_file_count(record)
             record["files"] = stored
             record["complete"] = True
+            if "phase" in record:
+                record["phase"] = "published"
+                record["pending_files"] = {}
+                record["held_reason"] = None
+            self._ownership_file_count += self._ownership_record_file_count(record)
             budget_evicted = self._enforce_file_budget(root)
         self._log_ownership_evictions(None, budget_evicted)
         return True
@@ -372,6 +448,93 @@ class ControllerPersist(Persist):
                 return False
             record["absent_since"] = None if timestamp is None else float(timestamp)
             return True
+
+    def ownership_phase(self, root: str) -> Optional[str]:
+        """The staging phase of root's record, "legacy" without the staging keys, or None without a record."""
+        with self._ownership_lock:
+            record = self.ownership.get(root)
+            if record is None:
+                return None
+            return record.get("phase", "legacy")
+
+    def ownership_set_phase(self, root: str, phase: str, pending_files: Optional[dict] = None,
+                            held_reason: Optional[str] = None) -> bool:
+        """
+        Move root's record to phase transferring, publishing or unverified.
+
+        Phase "published" is reached only through ownership_mark_complete.
+        pending_files is stored (as a deep copy) only for phase "publishing"
+        and emptied otherwise; phase "unverified" also empties files and
+        clears complete. held_reason replaces the stored reason.
+
+        :return: False (nothing changed) when root has no record, the record
+                 is legacy-shaped, the phase is not one of the three, any
+                 pending entry fails validation, or the resulting record
+                 would fail the loader's shape check; otherwise True
+        """
+        if not isinstance(phase, str) or phase not in self._OWNERSHIP_STAGED_PHASES:
+            return False
+        if phase == "publishing":
+            if not self._valid_ownership_entries(pending_files):
+                return False
+            pending = copy.deepcopy(pending_files)
+        else:
+            pending = {}
+        with self._ownership_lock:
+            record = self.ownership.get(root)
+            if record is None or "phase" not in record:
+                return False
+            candidate = dict(record)
+            candidate["phase"] = phase
+            candidate["pending_files"] = pending
+            candidate["held_reason"] = held_reason
+            if phase == "unverified":
+                candidate["files"] = {}
+                candidate["complete"] = False
+            if not self._valid_ownership_record(candidate):
+                return False
+            self._ownership_file_count += (self._ownership_record_file_count(candidate)
+                                           - self._ownership_record_file_count(record))
+            record.update(candidate)
+            budget_evicted = self._enforce_file_budget(root)
+        self._log_ownership_evictions(None, budget_evicted)
+        return True
+
+    def ownership_set_held_reason(self, root: str, held_reason: Optional[str]) -> bool:
+        """
+        Set (or clear with None) the held reason of root's record in phase transferring.
+
+        :return: False when root has no record, the record is not in phase
+                 "transferring", or held_reason is "unverified" or not one of
+                 OWNERSHIP_HELD_REASONS; otherwise True
+        """
+        if held_reason is not None and (held_reason == "unverified"
+                                        or held_reason not in self.OWNERSHIP_HELD_REASONS):
+            return False
+        with self._ownership_lock:
+            record = self.ownership.get(root)
+            if record is None or record.get("phase") != "transferring":
+                return False
+            record["held_reason"] = held_reason
+            return True
+
+    def ownership_staged(self) -> Dict[str, dict]:
+        """
+        Snapshot of records with staged data or an unverified notice, oldest first.
+
+        Each value is a new dict with the keys id, is_dir, phase and held_reason.
+        """
+        with self._ownership_lock:
+            return {
+                root: {
+                    "id": record["id"],
+                    "is_dir": record["is_dir"],
+                    "phase": record["phase"],
+                    "held_reason": record["held_reason"],
+                }
+                for root, record in self.ownership.items()
+                if record.get("phase") in self._OWNERSHIP_STAGED_PHASES
+            }
 
     def ownership_remove(self, root: str) -> bool:
         """Remove root's ownership record. Returns False when there was none."""
@@ -544,8 +707,16 @@ class ControllerPersist(Persist):
                     # the safe direction (it will not be pruned automatically)
                     continue
                 # ownership_put applies the record cap and the file budget, with
-                # their WARNINGs, on load as at runtime
-                persist.ownership_put(root_name, record)
+                # their WARNINGs, on load as at runtime. At the cap with only
+                # staged records left it refuses the record, which then stays
+                # unowned like a malformed one.
+                try:
+                    persist.ownership_put(root_name, record)
+                except ValueError:
+                    persist._logger.warning(
+                        "Skipped ownership record for '{}' on load (limit: {}); every kept record "
+                        "has staged data".format(sanitize_log_value(root_name), persist._max_tracked_files)
+                    )
 
             return persist
         except (json.decoder.JSONDecodeError, KeyError, TypeError, AttributeError) as e:
