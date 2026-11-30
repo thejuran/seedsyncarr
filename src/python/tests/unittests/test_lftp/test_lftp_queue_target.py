@@ -34,7 +34,9 @@ class TestLftpQueueTarget(unittest.TestCase):
 
     def _sent_command(self) -> str:
         self.assertEqual(1, self.run_command.call_count)
-        return self.run_command.call_args.args[0]
+        # A folder job leaves an empty slot where a file job has "-o", so the
+        # raw command holds a double space; compare whitespace-normalized.
+        return " ".join(self.run_command.call_args.args[0].split())
 
     def test_file_job_targets_local_dir(self):
         self.lftp.queue("Movie.mkv", False, _STAGING)
@@ -51,7 +53,7 @@ class TestLftpQueueTarget(unittest.TestCase):
             'mirror -c "/remote/Pack" "/downloads/.seedsyncarr-transferring/abc/"',
             command
         )
-        self.assertNotIn("-o", command)
+        self.assertNotIn(" -o ", command)
 
     def test_base_local_dir_not_used(self):
         self.lftp.queue("Movie.mkv", False, _STAGING)
