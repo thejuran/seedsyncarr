@@ -62,11 +62,24 @@ test.describe('Testing dashboard page', () => {
     test('should have all the action buttons', async () => {
         await dashboardPage.selectFileByName(TEST_FILE);
 
-        await expect(dashboardPage.getActionBar().locator('button.action-btn')).toHaveCount(5);
+        const order = [
+            'Queue', 'Stop', 'Extract', 'Dismiss notice', 'Delete Local', 'Delete staged copy', 'Delete Remote',
+        ] as const;
+        await expect(dashboardPage.getActionBar().locator('button.action-btn')).toHaveCount(order.length);
+        await expect(dashboardPage.getActionBar().locator('button.action-btn')).toHaveText([...order]);
 
-        for (const name of ['Queue', 'Stop', 'Extract', 'Delete Local', 'Delete Remote'] as const) {
+        for (const name of order) {
             await expect(dashboardPage.getActionButton(name)).toBeVisible();
         }
+    });
+
+    test('should have Delete staged copy and Dismiss notice disabled for Default state', async () => {
+        await dashboardPage.selectFileByName(TEST_FILE);
+        // A Default row has no staged copy and no notice; never click these here.
+        await expect(dashboardPage.getActionButton('Delete staged copy')).toBeVisible();
+        await expect(dashboardPage.getActionButton('Dismiss notice')).toBeVisible();
+        await expect(dashboardPage.getActionButton('Delete staged copy')).toBeDisabled();
+        await expect(dashboardPage.getActionButton('Dismiss notice')).toBeDisabled();
     });
 
     test('should have Queue action enabled for Default state', async () => {
@@ -476,6 +489,22 @@ test.describe.serial('UAT-02: status filter and URL', () => {
 
         await expect(dashboardPage.getStatusBadge(DELETED_FILE)).toContainText('Skipped (remote)');
         await expect(dashboardPage.getEmptyRow()).not.toBeVisible();
+    });
+
+    test('UAT-02: status filter held — Errors → Held writes sub=held (no Held seed on harness)', async ({ page }) => {
+        await dashboardPage.getSegmentButton('Errors').click();
+        await dashboardPage.getSubButton('Held').click();
+
+        // The sub-filter key is the enum value "held", not the UI label.
+        await expect(page).toHaveURL(/[?&]segment=errors(&|$)/);
+        await expect(page).toHaveURL(/[?&]sub=held(&|$)/);
+        await expect(dashboardPage.getSubButton('Held')).toHaveClass(/(^|\s)active(\s|$)/);
+
+        // The harness cannot place a file in the container's downloads folder, so no row is
+        // Held here; the filter shows the empty-filter row. Held rows are covered by Angular unit tests.
+        await expect(page.locator('.transfer-table tbody app-transfer-row')).toHaveCount(0);
+        await expect(dashboardPage.getEmptyRow()).toBeVisible();
+        await expect(dashboardPage.getEmptyRow()).toContainText('No files match the current filter');
     });
 
     // === 4 empty-state filter specs (Task 2) ===
