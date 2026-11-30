@@ -326,6 +326,174 @@ describe("BulkActionDispatcher", () => {
         }));
     });
 
+    describe("delete staged copy", () => {
+        const NOTE = "Files already in your downloads folder are not touched.";
+
+        it("asks with the single-item text and no preview list for one name", async () => {
+            await dispatcher.confirmAndDispatchDeleteStaged(["Pack"], 1);
+
+            expect(confirmModal.confirm).toHaveBeenCalledTimes(1);
+            const arg = confirmModal.confirm.calls.mostRecent().args[0];
+            expect(arg.title).toBe("Delete staged copy");
+            expect(arg.body).toBe(`Delete the staged copy of Pack? ${NOTE}`);
+            expect(arg.okBtn).toBe("Delete staged copy");
+            expect(arg.okBtnClass).toBe("btn btn-outline-danger");
+            expect(arg.skipCount).toBeUndefined();
+        });
+
+        it("asks with the plural text and the same preview as Delete Local for several names", async () => {
+            await dispatcher.confirmAndDispatchDeleteLocal(["A", "B", "C"], 4);
+            const localBody: string = confirmModal.confirm.calls.mostRecent().args[0].body;
+            const preview = localBody.substring(localBody.indexOf("\n\n"));
+            confirmModal.confirm.calls.reset();
+
+            await dispatcher.confirmAndDispatchDeleteStaged(["A", "B", "C"], 4);
+
+            const arg = confirmModal.confirm.calls.mostRecent().args[0];
+            expect(arg.title).toBe("Delete staged copies");
+            expect(arg.okBtn).toBe("Delete staged copies");
+            expect(arg.okBtnClass).toBe("btn btn-outline-danger");
+            expect(arg.body).toBe(`Delete the staged copies of 3 items? ${NOTE}` + preview);
+            expect(preview).toBe("\n\nA\nB\nC");
+            expect(arg.skipCount).toBe(1);
+        });
+
+        it("omits skipCount when every selected row is eligible", async () => {
+            await dispatcher.confirmAndDispatchDeleteStaged(["A", "B"], 2);
+            expect(confirmModal.confirm.calls.mostRecent().args[0].skipCount).toBeUndefined();
+        });
+
+        it("sends delete_staged with the names on confirm", async () => {
+            await dispatcher.confirmAndDispatchDeleteStaged(["A", "B"], 2);
+            expect(bulkCommand.executeBulkAction).toHaveBeenCalledWith("delete_staged", ["A", "B"]);
+        });
+
+        it("sends nothing on cancel", async () => {
+            confirmModal.confirm.and.returnValue(Promise.resolve(false));
+            await dispatcher.confirmAndDispatchDeleteStaged(["A"], 1);
+            expect(bulkCommand.executeBulkAction).not.toHaveBeenCalled();
+        });
+
+        it("shows the staged success toast for one and for several", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValue(of(okResult(1, 0)));
+            void dispatcher.confirmAndDispatchDeleteStaged(["A"], 1);
+            tick();
+            expect(notification.show.calls.mostRecent().args[0].text).toBe("Deleted 1 staged copy successfully");
+
+            bulkCommand.executeBulkAction.and.returnValue(of(okResult(3, 0)));
+            void dispatcher.confirmAndDispatchDeleteStaged(["A", "B", "C"], 3);
+            tick();
+            expect(notification.show.calls.mostRecent().args[0].text).toBe("Deleted 3 staged copies successfully");
+        }));
+
+        it("shows the staged partial toast", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValue(of(okResult(2, 1)));
+            void dispatcher.confirmAndDispatchDeleteStaged(["A", "B", "C"], 3);
+            tick();
+            const shown = notification.show.calls.mostRecent().args[0];
+            expect(shown.level).toBe(Notification.Level.WARNING);
+            expect(shown.text).toBe("Deleted 2 staged copies. 1 failed.");
+        }));
+    });
+
+    describe("dismiss notice", () => {
+        it("sends dismiss_notice without asking", () => {
+            dispatcher.dispatchDismissNotice(["A"]);
+            expect(confirmModal.confirm).not.toHaveBeenCalled();
+            expect(bulkCommand.executeBulkAction).toHaveBeenCalledWith("dismiss_notice", ["A"]);
+        });
+
+        it("shows the dismiss success toast", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValue(of(okResult(1, 0)));
+            dispatcher.dispatchDismissNotice(["A"]);
+            tick();
+            expect(notification.show.calls.mostRecent().args[0].text).toBe("Dismissed 1 notice successfully");
+        }));
+
+        it("shows the dismiss partial toast", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValue(of(okResult(1, 1)));
+            dispatcher.dispatchDismissNotice(["A", "B"]);
+            tick();
+            expect(notification.show.calls.mostRecent().args[0].text).toBe("Dismissed 1 notice. 1 failed.");
+        }));
+    });
+
+    describe("queue refusals (409 collision, 503 paused)", () => {
+        const refused = (file: string, code: number): BulkFileResult =>
+            ({file, success: false, error: "server detail", error_code: code});
+
+        function lastToast(): Notification {
+            return notification.show.calls.mostRecent().args[0];
+        }
+
+        it("names the item when the only requested file collides", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([refused("Pack", 409)])));
+            dispatcher.dispatchQueue(["Pack"]);
+            tick();
+            expect(lastToast().level).toBe(Notification.Level.WARNING);
+            expect(lastToast().text).toBe(
+                "Not queued: Pack is already in the downloads folder — move or delete it, then queue again");
+        }));
+
+        it("counts the items when several requested files all collide", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
+                refused("A", 409), refused("B", 409), refused("C", 409)
+            ])));
+            dispatcher.dispatchQueue(["A", "B", "C"]);
+            tick();
+            expect(lastToast().text).toBe(
+                "Not queued: 3 items are already in the downloads folder — move or delete them, then queue again");
+        }));
+
+        it("uses the partial collision text when some were queued", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
+                {file: "A", success: true}, refused("B", 409), refused("C", 409)
+            ])));
+            dispatcher.dispatchQueue(["A", "B", "C"]);
+            tick();
+            expect(lastToast().level).toBe(Notification.Level.WARNING);
+            expect(lastToast().text).toBe(
+                "Queued 1 file. 2 already in the downloads folder — move or delete them, then queue again");
+        }));
+
+        it("shows the paused text when every failure is 503", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
+                refused("A", 503), refused("B", 503)
+            ])));
+            dispatcher.dispatchQueue(["A", "B"]);
+            tick();
+            expect(lastToast().level).toBe(Notification.Level.WARNING);
+            expect(lastToast().text).toBe(
+                "Not queued: new transfers are paused because safe moves into the downloads folder aren't available");
+        }));
+
+        it("keeps the generic partial text when 409 and 500 are mixed", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
+                {file: "A", success: true}, refused("B", 409), refused("C", 500)
+            ])));
+            dispatcher.dispatchQueue(["A", "B", "C"]);
+            tick();
+            expect(lastToast().text).toBe("Queued 1 file. 2 failed.");
+        }));
+
+        it("still stays quiet when every failure needs confirmation", fakeAsync(() => {
+            confirmModal.confirm.and.returnValue(Promise.resolve(false));
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
+                {file: "A", success: true}, refused("B", 428)
+            ])));
+            dispatcher.dispatchQueue(["A", "B"]);
+            tick();
+            expect(notification.show).not.toHaveBeenCalled();
+        }));
+
+        it("applies to queue only: a delete_local 409 keeps the partial text", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([refused("Pack", 409)])));
+            void dispatcher.confirmAndDispatchDeleteLocal(["Pack"], 1);
+            tick();
+            expect(lastToast().text).toBe("Deleted 0 local files. 1 failed.");
+        }));
+    });
+
     describe("selection-lock contract", () => {
         it("holds the selection-service operation lock for the duration of a dispatch", fakeAsync(() => {
             const pending = new Observable<BulkActionResult>(() => { /* hang */ });
