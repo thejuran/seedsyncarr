@@ -28,7 +28,6 @@ import os
 import shutil
 import threading
 from collections import OrderedDict
-from datetime import datetime
 from unittest.mock import ANY, patch
 
 from controller import Controller
@@ -109,6 +108,7 @@ class GateScenarioBase(BaseOwnershipScenarioTestCase):
         rel_files = list(rel_files) if rel_files is not None else ([] if is_dir else [name])
         self._owned_incomplete(name, is_dir, rel_files)
         self._show(self._view(name, is_dir, rel_files))
+        self._settle()
         self.assertTrue(self._record(name)["complete"])
         self.assertIn(name, self.persist.downloaded_file_names)
 
@@ -271,6 +271,7 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.assertEqual(record_id, self._own().record_id("a.mkv"))
         self._write("a.mkv")
         self._show(self._model_file("a.mkv"))
+        self._settle()
         self.assertTrue(self._record("a.mkv")["complete"])
         self._import("a.mkv")
         self._fire("a.mkv")
@@ -351,6 +352,7 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._owned_incomplete("Pack", True, ["e1.mkv", "e2.mkv"])
         self._write("Pack/e1.en.srt")
         self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"], extra_local=["e1.en.srt"]))
+        self._settle()
         self.assertTrue(self._record("Pack")["complete"])
         self._import("e1.mkv", "e2.mkv")
         self._fire("Pack")
@@ -430,6 +432,7 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._write("Pack/e1.mkv")
         self._write("Pack/e2.mkv")
         self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"]))
+        self._settle()
         self.assertTrue(self._record("Pack")["complete"])
         self.controller.process()
 
@@ -635,6 +638,7 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         os.remove(self._path("a.mkv.lftp"))
         self._write("a.mkv")
         self._shown_downloaded()
+        self._settle()
         self.assertTrue(self._record("a.mkv")["complete"])
         self._import("a.mkv")
         self._fire("a.mkv")
@@ -653,6 +657,7 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         os.remove(self._path("a.mkv.lftp"))
         self._write("a.mkv")
         self._shown_downloaded()
+        self._settle()
         self.assertTrue(self._record("a.mkv")["complete"])
         self._import("a.mkv")
         self._fire("a.mkv")
@@ -845,6 +850,10 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         model.add_file(self._view("Pack", True, ["a.rar", "e1.mkv"], state=EXTRACTED))
         self.mock_model_builder.build_model.return_value = model
         self.mock_model_builder.has_changes.return_value = True
+        # That cycle also brings scans that started after lftp let go of Pack.
+        self._tick()
+        self.mock_scan_manager.pop_latest_results.return_value = (self._scan_now(), self._scan_now(), None)
+        self.addCleanup(setattr, self.mock_scan_manager.pop_latest_results, "return_value", (None, None, None))
         with patch.object(self._own(), "_record_extracted", side_effect=_paused):
             worker = threading.Thread(target=_run, daemon=True)
             worker.start()
@@ -1028,7 +1037,7 @@ class TestPruneOwnershipRealModel(GateScenarioBase):
 
     def _feed(self, remote, local):
         def _result(entries):
-            return ScannerResult(timestamp=datetime.now(),
+            return ScannerResult(timestamp=self._clock,
                                  files=[SystemFile(n, s, False) for n, s in entries], failed=False)
         self.mock_scan_manager.pop_latest_results.return_value = (_result(remote), _result(local), None)
         try:
@@ -1048,6 +1057,9 @@ class TestPruneOwnershipRealModel(GateScenarioBase):
         self._queue("a.mkv", AUTO)
         self.assertIsNotNone(self._record("a.mkv"))
         self._write("a.mkv")
+        self._feed(remote, [("a.mkv", 10), ("Hand.mkv", 10)])
+        # Scans that started after lftp let go of a.mkv.
+        self._tick()
         self._feed(remote, [("a.mkv", 10), ("Hand.mkv", 10)])
         self.assertEqual(DL, self._state("a.mkv"))
         self.assertEqual(DL, self._state("Hand.mkv"))

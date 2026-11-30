@@ -1,6 +1,7 @@
 import collections
 import copy
 import time
+from datetime import datetime
 from typing import Callable, Dict, List, Optional, Tuple
 
 from common import Context, sanitize_log_value
@@ -82,7 +83,40 @@ class ModelPipeline:
         self._remote_scan_ok: Optional[bool] = None
         self._local_scan_ok: Optional[bool] = None
         self._local_listing_nonempty = False
+        # Evidence for verifying a completion, in memory only: a new process
+        # run starts with none, so every incomplete record is sealed only from
+        # scans of this run. _clock_high is the highest wall-clock value seen
+        # in this run (own readings and scan start times); the *_started
+        # values are the start times of the latest good scan of each side;
+        # _active_scan_started maps a root to the start time of an
+        # active-scan result that has overwritten its local listing since the
+        # last local result; _release_marks maps a root to the value of
+        # _clock_high when it was first seen with status available and no job.
+        self._clock_high: Optional[datetime] = None
+        self._remote_scan_started: Optional[datetime] = None
+        self._local_scan_started: Optional[datetime] = None
+        self._active_scan_started: Dict[str, Optional[datetime]] = {}
+        self._release_marks: Dict[str, datetime] = {}
         self.logger = logger.getChild("ModelPipeline")
+
+    @staticmethod
+    def _wall_clock_now() -> datetime:
+        """The current wall-clock time.
+
+        The same call the scanner processes use for a scan's start time
+        (scanner_process.py), on the same host, so the two can be compared.
+        Kept in one place so tests can replace it.
+        """
+        return datetime.now()
+
+    def note_transfer_submitted(self, name: str) -> None:
+        """A transfer of the root was handed to lftp.
+
+        A short job can start and end between two status polls without ever
+        being listed, so the evidence for its completion must start after the
+        next release: the root's release mark is dropped.
+        """
+        self._release_marks.pop(name, None)
 
     def _notify_lifecycle_reset(self, name: str, cause: str) -> None:
         """Tell the owner that per-root caches for `name` belong to a finished
@@ -127,7 +161,7 @@ class ModelPipeline:
             latest_extract_statuses,
             latest_extracted_results,
         )
-        self.build_and_apply_model(latest_remote_scan, latest_local_scan, lftp_statuses)
+        self.build_and_apply_model(latest_remote_scan, latest_local_scan, lftp_statuses, latest_active_scan)
 
         return latest_remote_scan, latest_local_scan, lftp_statuses, latest_extract_statuses
 
@@ -432,9 +466,8 @@ class ModelPipeline:
         """Build a new model and apply changes if the model builder has updates,
         then report ownership observations.
 
-        latest_active_scan is accepted for the active scanner's result and not
-        read yet; the completion check uses it to learn which roots' local
-        listings it has overwritten.
+        latest_active_scan is the active scanner's result; the completion
+        check uses it to learn which roots' local listings it has overwritten.
 
         Steps: note scan health -> if the builder has changes: build model ->
         apply import_status from persist -> acquire model_lock -> diff ->
@@ -447,7 +480,7 @@ class ModelPipeline:
         All model mutations are performed while holding self._model_lock — the
         SAME Lock object as Controller.__model_lock (D-03, single-underscore storage).
         """
-        self._note_scan_health(latest_remote_scan, latest_local_scan)
+        self._note_scan_health(latest_remote_scan, latest_local_scan, latest_active_scan)
 
         if self._model_builder.has_changes():
             new_model = self._model_builder.build_model()
@@ -489,18 +522,84 @@ class ModelPipeline:
 
     def _note_scan_health(self,
                           latest_remote_scan: Optional[ScannerResult],
-                          latest_local_scan: Optional[ScannerResult]) -> None:
-        """Remember the health of the latest scan of each side.
+                          latest_local_scan: Optional[ScannerResult],
+                          latest_active_scan: Optional[ScannerResult] = None) -> None:
+        """Remember the health of the latest scan of each side, and when it started.
 
         The two scanners report on different cycles, so health is the latest
         known state of each side, not "arrived in this cycle"; a side never
         seen in this process run counts as not ok.
+
+        Besides health this records when each side's latest good scan
+        started, which is what a completion is checked against. Results are
+        taken in the order feed_model_builder applies them: remote, local
+        (which replaces the whole local listing), active (which overwrites
+        the local listing of the roots it lists). A start time that is not a
+        datetime counts as no evidence.
         """
+        self._raise_clock_high(self._wall_clock_now())
+        if latest_remote_scan is not None and not latest_remote_scan.failed:
+            self._remote_scan_started = self._scan_start(latest_remote_scan)
+        if latest_local_scan is not None and not latest_local_scan.failed:
+            self._local_scan_started = self._scan_start(latest_local_scan)
+            self._active_scan_started.clear()
+        if latest_active_scan is not None and not latest_active_scan.failed:
+            started = self._scan_start(latest_active_scan)
+            for entry in latest_active_scan.files:
+                self._active_scan_started[entry.name] = started
+
         if latest_remote_scan is not None:
             self._remote_scan_ok = not latest_remote_scan.failed
         if latest_local_scan is not None:
             self._local_scan_ok = not latest_local_scan.failed
             self._local_listing_nonempty = self._local_scan_ok and len(latest_local_scan.files) > 0
+
+    def _raise_clock_high(self, value: datetime) -> None:
+        if self._clock_high is None or value > self._clock_high:
+            self._clock_high = value
+
+    def _scan_start(self, result: ScannerResult) -> Optional[datetime]:
+        """The start time of a scan result, or None when it carries none."""
+        started = result.timestamp
+        if not isinstance(started, datetime):
+            return None
+        self._raise_clock_high(started)
+        return started
+
+    def _evidence_after_release(self, name: str) -> bool:
+        """Whether the remote and the local listing of a root come from scans
+        that started strictly after its release mark."""
+        mark = self._release_marks.get(name)
+        if mark is None:
+            return False
+        remote = self._remote_scan_started
+        if remote is None or not remote > mark:
+            return False
+        if name in self._active_scan_started:
+            local = self._active_scan_started[name]
+        else:
+            local = self._local_scan_started
+        return local is not None and local > mark
+
+    def _update_release_marks(self, in_flight: Optional[set]) -> None:
+        """Keep a release mark for every incomplete owned root lftp has let go of.
+
+        A mark is set when the root is first seen with status available and
+        no job, and dropped when the root is seen in flight again, when a
+        transfer of it is submitted, or when it is no longer an incomplete
+        owned root. With status unavailable the marks are left as they are:
+        a job can only start through a submission, which drops the mark.
+        """
+        incomplete = {name for name, complete in self._ownership.owned_roots().items() if not complete}
+        for name in [n for n in self._release_marks if n not in incomplete]:
+            del self._release_marks[name]
+        if in_flight is None:
+            return
+        for name in in_flight:
+            self._release_marks.pop(name, None)
+        for name in incomplete:
+            if name not in in_flight and name not in self._release_marks and self._clock_high is not None:
+                self._release_marks[name] = self._clock_high
 
     def _collect_ownership_observations(self) -> Tuple[List[Tuple[str, List[str]]], Dict[str, Optional[int]]]:
         """Read what the model says about owned roots.
@@ -590,6 +689,7 @@ class ModelPipeline:
         else:
             in_flight = {status.name for status in lftp_statuses}
             in_flight.update(self._lftp_manager.submitted_unobserved_file_names())
+        self._update_release_marks(in_flight)
 
         completed = False
         for name, rel_paths in candidates:
@@ -601,8 +701,27 @@ class ModelPipeline:
             # cycle; the next cycle that brings a scan result tries again.
             if in_flight is None or name in in_flight:
                 continue
+            # The model can also still be built from listings made before
+            # lftp let go. A record sealed from such a listing misses the
+            # files lftp wrote later, and those files then block pruning of
+            # the whole folder, because the list is never extended. A scanner
+            # starts its next scan without waiting for the controller, so a
+            # result collected after lftp let go can still describe the
+            # folder as it was before; what counts is when the scan started.
+            # The mark is the highest clock value seen in this run, so a
+            # clock set back cannot make an older scan look newer. This holds
+            # while the host clock does not step backward between a scan's
+            # start and the mark; a scan stamped just before such a step can
+            # still look newer (accepted: it can cost one release its
+            # pruning, never a file). After a daylight-saving fall-back
+            # sealing can wait up to an hour.
+            if not self._evidence_after_release(name):
+                self.logger.debug("Completion of '{}' waits for scans that started after the transfer ended".format(
+                    sanitize_log_value(name)))
+                continue
             if self._ownership.mark_complete(name, rel_paths):
                 completed = True
+                self._release_marks.pop(name, None)
 
         # reconcile owns the rules; this method only supplies evidence. A
         # successful empty local listing counts as a successful scan for the

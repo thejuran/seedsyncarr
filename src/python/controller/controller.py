@@ -412,6 +412,9 @@ class Controller:
             on_lifecycle_reset=self._on_root_lifecycle_reset,
             ownership=self.__ownership,
         )
+        # An actual submission to lftp restarts the wait for scans that
+        # started after the transfer ended before its record can be sealed.
+        self.__command_processor.set_transfer_submitted_listener(self.__model_pipeline.note_transfer_submitted)
 
         self.__started = False
 

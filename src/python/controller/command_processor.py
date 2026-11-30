@@ -75,7 +75,14 @@ class CommandProcessor:
         self.__root_reservations = root_reservations
         self.__completion_gate = completion_gate
         self.__ownership = ownership
+        self.__on_transfer_submitted = None
         self.logger = logger.getChild("CommandProcessor")
+
+    def set_transfer_submitted_listener(self, listener) -> None:
+        """Set a callable taking the root name, called once for every transfer
+        actually handed to lftp; never for a QUEUE command that succeeds
+        without submitting."""
+        self.__on_transfer_submitted = listener
 
     def handle(self, file: ModelFile, command) -> Tuple[bool, Optional[str], Optional[int]]:
         """
@@ -269,6 +276,8 @@ class CommandProcessor:
                     # A proof authorizes exactly one transfer start: a later
                     # re-queue of this root must re-prove from live evidence.
                     self.__completion_gate.invalidate(file.name, "transfer submitted")
+                    if self.__on_transfer_submitted is not None:
+                        self.__on_transfer_submitted(file.name)
                 if not is_auto:
                     # User explicitly wants a fresh download lifecycle
                     self.__persist.stopped_file_names.discard(file.name)

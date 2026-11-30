@@ -738,7 +738,18 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
 
     def _complete_pack(self):
         self._owned_incomplete("Pack", True, ["e1.mkv", "sub/e2.mkv"])
+        self._settle([self._model_dir("Pack", PACK_FILES)])
+        self.assertTrue(self._record("Pack")["complete"])
+
+    def _complete_pack_without_local_scan(self):
+        """Complete owned Pack, sealed from a remote scan and an active-scan result for
+        Pack, so that no local scan result has been seen in this process run."""
+        self._owned_incomplete("Pack", True, ["e1.mkv", "sub/e2.mkv"])
         self._cycle([self._model_dir("Pack", PACK_FILES)])
+        self._tick()
+        active = ScannerResult(timestamp=self._clock, files=[MagicMock()], failed=False)
+        active.files[0].name = "Pack"
+        self._cycle([], remote_scan=self._scan_now(), active_scan=active, changed=False)
         self.assertTrue(self._record("Pack")["complete"])
 
     def _partial_pack(self):
@@ -757,7 +768,7 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         self._owned_incomplete("Pack", True, ["e1.mkv", "sub/e2.mkv"])
         self.controller.logger.reset_mock()
         before = self.persist_callback.call_count
-        self._cycle([self._model_dir("Pack", PACK_FILES)])
+        self._settle([self._model_dir("Pack", PACK_FILES)])
         record = self._record("Pack")
         self.assertTrue(record["complete"])
         self.assertEqual({"e1.mkv", "sub/e2.mkv"}, set(record["files"]))
@@ -768,12 +779,12 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
 
     def test_owned_dir_extracted_marked_complete(self):
         self._owned_incomplete("Pack", True, ["e1.mkv", "sub/e2.mkv"])
-        self._cycle([self._model_dir("Pack", PACK_FILES, state=ModelFile.State.EXTRACTED)])
+        self._settle([self._model_dir("Pack", PACK_FILES, state=ModelFile.State.EXTRACTED)])
         self.assertTrue(self._record("Pack")["complete"])
 
     def test_owned_extra_file_local_only_not_recorded(self):
         self._owned_incomplete("Pack", True, ["e1.mkv", "sub/e2.mkv", "e1.en.srt"])
-        self._cycle([self._model_dir("Pack", PACK_FILES + [("e1.en.srt", None, 5)])])
+        self._settle([self._model_dir("Pack", PACK_FILES + [("e1.en.srt", None, 5)])])
         record = self._record("Pack")
         self.assertTrue(record["complete"])
         self.assertNotIn("e1.en.srt", record["files"])
@@ -781,7 +792,7 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
 
     def test_owned_file_root_marked_complete(self):
         self._owned_incomplete("a.mkv", False, ["a.mkv"])
-        self._cycle([self._model_file("a.mkv")])
+        self._settle([self._model_file("a.mkv")])
         record = self._record("a.mkv")
         self.assertTrue(record["complete"])
         self.assertEqual({"a.mkv"}, set(record["files"]))
@@ -802,7 +813,7 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
     def _cycle_counting_completions(self, files, lftp_statuses):
         own = self._own()
         with patch.object(own, "mark_complete", wraps=own.mark_complete) as mark_complete:
-            self._cycle(files, remote_scan=self._scan(), local_scan=self._scan(),
+            self._cycle(files, remote_scan=self._scan_now(), local_scan=self._scan_now(),
                         lftp_statuses=lftp_statuses)
         return mark_complete
 
@@ -812,7 +823,7 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         mark_complete = self._cycle_counting_completions(files, [self._job("Pack")])
         mark_complete.assert_not_called()
         self.assertFalse(self._record("Pack")["complete"])
-        self._cycle(files, remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[])
+        self._settle(files)
         self.assertTrue(self._record("Pack")["complete"])
 
     def test_completion_in_flight_submitted_unobserved_not_completed(self):
@@ -823,7 +834,7 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         mark_complete.assert_not_called()
         self.assertFalse(self._record("Pack")["complete"])
         self.mock_lftp_manager.submitted_unobserved_file_names.return_value = []
-        self._cycle(files, remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[])
+        self._settle(files)
         self.assertTrue(self._record("Pack")["complete"])
 
     def test_completion_in_flight_status_unavailable_not_completed(self):
@@ -832,11 +843,13 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         mark_complete = self._cycle_counting_completions(files, None)
         mark_complete.assert_not_called()
         self.assertFalse(self._record("Pack")["complete"])
-        self._cycle(files, remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[])
+        self._settle(files)
         self.assertTrue(self._record("Pack")["complete"])
 
     def test_completion_in_flight_other_root_job_does_not_block(self):
         files = self._pack_downloaded_with_e1()
+        self._cycle(files, lftp_statuses=[self._job("Other")])
+        self._tick()
         mark_complete = self._cycle_counting_completions(files, [self._job("Other")])
         mark_complete.assert_called_once()
         self.assertEqual("Pack", mark_complete.call_args.args[0])
@@ -1163,7 +1176,7 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         self.assertTrue(self._record("Pack")["complete"])
 
     def test_failed_scan_no_local_scan_seen_keeps_complete_record(self):
-        self._complete_pack()
+        self._complete_pack_without_local_scan()
         self._cycle([self._model_dir("Pack", PACK_REMOTE_ONLY)], local_scan=None)
         self.assertTrue(self._record("Pack")["complete"])
 
@@ -1242,7 +1255,7 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
     # --- unchanged model -----------------------------------------------------
 
     def test_unchanged_model_local_gone_revoked_on_later_scan(self):
-        self._complete_pack()
+        self._complete_pack_without_local_scan()
         self._cycle([self._model_dir("Pack", PACK_REMOTE_ONLY)], local_scan=None)
         self.assertTrue(self._record("Pack")["complete"])
         self._cycle([], local_scan=self._scan(), changed=False)
@@ -1254,7 +1267,8 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         self._cycle([self._model_dir("Pack", PACK_FILES)])
         self.assertFalse(self._record("Pack")["complete"])
         self._write("Pack/sub/e2.mkv")
-        self._cycle([], local_scan=self._scan(), changed=False)
+        self._tick()
+        self._cycle([], remote_scan=self._scan_now(), local_scan=self._scan_now(), changed=False)
         self.mock_model_builder.build_model.assert_not_called()
         self.assertTrue(self._record("Pack")["complete"])
 
@@ -1388,7 +1402,7 @@ class TestOwnershipExtractionOutputs(BaseOwnershipScenarioTestCase):
     def _owned_pack(self, complete=True):
         self._owned_incomplete("Pack", True, ["a.rar", "e1.mkv"])
         if complete:
-            self._cycle([self._model_dir("Pack", EXTRACT_PACK_FILES)])
+            self._settle([self._model_dir("Pack", EXTRACT_PACK_FILES)])
             self.assertTrue(self._record("Pack")["complete"])
         self._write("Pack/v.mkv", data=b"v" * 40)
         return self._own().record_id("Pack")
@@ -1458,7 +1472,11 @@ class TestOwnershipExtractionOutputs(BaseOwnershipScenarioTestCase):
         self.mock_lftp_manager.status.return_value = []
         model = Model()
         model.add_file(self._model_dir("Pack", EXTRACT_PACK_FILES))
-        self.mock_scan_manager.pop_latest_results.return_value = (self._scan(), self._scan(), None)
+        # lftp has let go of Pack before the cycle that brings scans started after that.
+        self._cycle([self._model_dir("Pack", EXTRACT_PACK_FILES)])
+        self.assertFalse(self._record("Pack")["complete"])
+        self._tick()
+        self.mock_scan_manager.pop_latest_results.return_value = (self._scan_now(), self._scan_now(), None)
         self.mock_model_builder.has_changes.return_value = True
         self.mock_model_builder.build_model.return_value = model
         try:
@@ -1478,7 +1496,7 @@ class TestOwnershipExtractionOutputs(BaseOwnershipScenarioTestCase):
         self.assertFalse(self._record("Pack")["complete"])
         self.controller.process()
         self.assertEqual({}, self._extracted())
-        self._cycle([self._model_dir("Pack", EXTRACT_PACK_FILES)])
+        self._settle([self._model_dir("Pack", EXTRACT_PACK_FILES)])
         self.assertTrue(self._record("Pack")["complete"])
         self.assertEqual(expected, self._extracted())
 
@@ -1535,7 +1553,7 @@ class TestOwnershipExtractionOutputs(BaseOwnershipScenarioTestCase):
         self.assertNotEqual(old_rid, new_rid)
         for rel in ("a.rar", "e1.mkv"):
             self._write("Pack/" + rel)
-        self._cycle([self._model_dir("Pack", EXTRACT_PACK_FILES)])
+        self._settle([self._model_dir("Pack", EXTRACT_PACK_FILES)])
         self.assertTrue(self._record("Pack")["complete"])
         self._write("Pack/v.mkv", data=b"v" * 40)
         self._deliver(self._valid(old_rid))
@@ -1572,9 +1590,11 @@ class _ExtractionScenarioMixin:
     are single files in the model with no ownership record.
     """
 
+    _scan = staticmethod(TestOwnershipCompletionAndLifecycle._scan)
     _model_dir = staticmethod(TestOwnershipCompletionAndLifecycle._model_dir)
     _model_file = staticmethod(TestOwnershipCompletionAndLifecycle._model_file)
     _cycle = TestOwnershipCompletionAndLifecycle._cycle
+    _settle = TestOwnershipCompletionAndLifecycle._settle
     _owned_incomplete = TestOwnershipCompletionAndLifecycle._owned_incomplete
 
     def _build(self, owned, extra=()):
@@ -1586,6 +1606,7 @@ class _ExtractionScenarioMixin:
             self._states[name] = DL
         self._extra = list(extra)
         self._refresh()
+        self._settle()
         for name in owned:
             self.assertTrue(self._record(name)["complete"])
             self.assertIn(name, self.persist.downloaded_file_names)
