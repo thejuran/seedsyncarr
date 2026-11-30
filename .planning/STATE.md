@@ -2,14 +2,14 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Phase 131.1 planned, ready to execute (24 plans, 12 waves); Phase 131 verifying (human_needed)"
-stopped_at: "Phase 131.1 planned — checker passed and Codex review closed (4 rounds); next /bm:execute-phase 131.1"
-last_updated: "2026-11-30T23:25:45Z"
-last_activity: 2026-11-30 -- Phase 131.1 planned (24 plans), owner decisions D-49..D-54 recorded
+status: executing
+stopped_at: Phase 131.1 UI-SPEC approved
+last_updated: "2026-11-30T23:29:49.698Z"
+last_activity: 2026-11-30 -- Phase 131.1 execution started
 progress:
   total_phases: 6
   completed_phases: 1
-  total_plans: 69
+  total_plans: 45
   completed_plans: 21
   percent: 17
 ---
@@ -21,14 +21,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** Reliable file sync from seedbox to local with automated media library integration
-**Current focus:** Phase 131.1: staging-based-transfer-ownership (planned); Phase 131 verification human_needed
+**Current focus:** Phase 131.1: staging-based-transfer-ownership
 
 ## Current Position
 
-Phase: 131.1 (staging-based-transfer-ownership) — READY TO EXECUTE
-Plan: 0 of 24 executed (12 waves)
-Status: Phase 131.1 planned 2026-11-30. Research (renameat2 NOREPLACE verified in the NAS container; Sonarr/Radarr ignore the hidden staging folder), UI-SPEC approved, 24 plans. bm-plan-checker passed (iteration 3 + confirmation); Codex plan review 4 rounds, final risk MEDIUM with no open concerns (131.1-REVIEWS.md). Owner decisions D-49..D-54 added at planning. Nothing implemented. Phase 131 remains VERIFYING (human_needed: Linux PR CI at HEAD, two carried owner rulings); one PR per phase.
-Last activity: 2026-11-30 -- Phase 131.1 planned (24 plans), owner decisions D-49..D-54 recorded
+Phase: 131.1 (staging-based-transfer-ownership) — EXECUTING
+Plan: 1 of 24
+Status: Executing Phase 131.1
+Last activity: 2026-11-30 -- Phase 131.1 execution started
 
 ## Accumulated Context
 
