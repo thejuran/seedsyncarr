@@ -2,10 +2,10 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: Context gathered 2026-11-29 (131-CONTEXT.md); plan-phase next
-stopped_at: Phase 131 context gathered
-last_updated: "2026-11-30T00:56:01.809Z"
-last_activity: 2026-11-29 — Phase 131 context gathered
+status: Phase 131 planned (11 plans, 10 waves); ready to execute
+stopped_at: Phase 131 planned — plan checker passed, Codex review LOW
+last_updated: "2026-11-30T00:56:18.000Z"
+last_activity: 2026-11-29 — Phase 131 planned
 progress:
   total_phases: 5
   completed_phases: 0
@@ -21,18 +21,20 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** Reliable file sync from seedbox to local with automated media library integration
-**Current focus:** v1.8.2 Pruning and Webhook Trust — roadmap created (Phases 131–134); Phase 131 (Prune Only Transferred Files) next
+**Current focus:** v1.8.2 Pruning and Webhook Trust — roadmap created (Phases 131–134); Phase 131 (Prune Only Transferred Files) planned, execute next
 
 ## Current Position
 
-Phase: 131 (Prune Only Transferred Files) — context gathered, not planned
-Plan: —
-Status: Context gathered 2026-11-29 (131-CONTEXT.md); plan-phase next
-Last activity: 2026-11-29 — Phase 131 context gathered
+Phase: 131 (Prune Only Transferred Files) — planned, not executed
+Plan: 0 of 11 complete
+Status: Ready to execute (`/bm:execute-phase 131`)
+Last activity: 2026-11-29 — Phase 131 planned
 
 ## Accumulated Context
 
 ### Roadmap Evolution
+
+- 2026-11-29: Phase 131 planned: 11 plans in 10 waves (01..11). Research, pattern map, validation strategy written. bm-plan-checker and Codex cross-AI review ran in parallel each round (6 Codex rounds, REVIEWS.md); final checker PASSED, Codex risk LOW. Owner decisions D-17..D-26 locked in 131-CONTEXT.md (strict metadata, retire on local delete, file identity, abandoned-claim void, empty-folder limit, grown releases fail safe, device identity per run, refuse transfer on claim-save failure, extraction-overlap pause with reschedule, symlink/bind-mount mitigations). Nothing implemented.
 
 - 2026-11-29: Milestone v1.8.2 Pruning and Webhook Trust roadmap drafted: four phases, 131–134, mapping all 16 requirements (PRUNE-01..07 → 131 Prune Only Transferred Files; HOOK-06..10 → 132 Arr-Compatible Webhook Authentication; WEB-03/04 → 133 Startup Failure Visibility; REL-09/10 → 134 Release 1.8.2, depends on 131–133). Owner order kept: pruning, webhook authentication, startup-failure logging, release. Backlog items promoted into phases: 999.9 → 131, 999.8 → 132, 999.10 → 133; all three retained in the ROADMAP Backlog for provenance only. Research skipped by the owner; each phase is researched at plan-phase. Owner rulings carried: strict upgrade (legacy downloaded list never grants pruning eligibility, pre-upgrade files untouched, upgrade notice in release notes and first-startup app log); either authentication method alone satisfies required authentication; startup failure uses the existing shutdown/restart path; version stays 1.8.2 unless compatibility must break (then 1.9.0). Awaiting owner approval. Nothing implemented.
 
