@@ -133,7 +133,7 @@ Plans:
 
 **Wave 13** *(gap closure; blocked on Wave 12 completion)*
 
-- [ ] 131-17-PLAN.md — A transfer record is sealed only from scans that started after lftp let go of the release; older tests that expect "not complete" prove the check was reached (review WR-01, second part)
+- [x] 131-17-PLAN.md — A transfer record is sealed only from scans that started after lftp let go of the release; older tests that expect "not complete" prove the check was reached (review WR-01, second part)
 
 **Wave 14** *(gap closure; blocked on Wave 13 completion)*
 
@@ -188,7 +188,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 15/17 | Gap closure executing | - |
+| 131. Prune Only Transferred Files | 16/17 | Gap closure executing | - |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
