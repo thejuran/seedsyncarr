@@ -2,8 +2,8 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Phase 131 executed — verifying (human_needed: PR CI not run; owner ruling on review SA-01)"
-stopped_at: "Phase 131 executed (11/11 plans); verification human_needed"
+status: "Phase 131 executed — draft PR #159 open, in review; gap closure (SA-01, WR-01..03) pending; not merged"
+stopped_at: "Phase 131 executed; owner ruled gap closure for SA-01 + WR-01..03; next /bm:plan-phase 131 --gaps"
 last_updated: "2026-11-30T03:51:35Z"
 last_activity: 2026-11-29 -- Phase 131 executed; code review and verification run
 progress:
@@ -27,7 +27,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 Phase: 131 (prune-only-transferred-files) — VERIFYING
 Plan: 11 of 11 complete
-Status: Phase 131 executed — verifying (human_needed: Linux PR CI not yet run; owner ruling on code-review SA-01). Not merged or deployed.
+Status: Phase 131 executed — draft PR #159 open, in review. Owner ruled gap closure: fix SA-01 (blocking) and WR-01..03; SA-02/SA-03 accepted as SECURITY.md residual risks. Not merged or deployed.
 Last activity: 2026-11-29 -- Phase 131 executed on branch gsd/phase-131-prune-only-transferred-files; code review (0 critical, 3 warnings) and verification (14/18, 4 uncertain, 0 failed)
 
 ## Accumulated Context
