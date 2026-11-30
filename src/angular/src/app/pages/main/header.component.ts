@@ -22,6 +22,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
     private _prevServerNotification: Notification | null;
     private _prevWaitingForRemoteScanNotification: Notification | null;
     private _prevRemoteServerErrorNotification: Notification | null = null;
+    private _prevSafePublishNotification: Notification | null = null;
     private destroy$ = new Subject<void>();
 
     constructor(private _logger: LoggerService,
@@ -112,6 +113,29 @@ export class HeaderComponent implements OnInit, OnDestroy {
                     if (this._prevRemoteServerErrorNotification != null) {
                         this._notificationService.hide(this._prevRemoteServerErrorNotification);
                         this._prevRemoteServerErrorNotification = null;
+                    }
+                }
+            }
+        });
+
+        // Set up a subscriber to show the safe-publication-unavailable notice
+        this._serverStatusService.status.pipe(takeUntil(this.destroy$)).subscribe({
+            next: status => {
+                if (status.server.up && status.controller.safePublishAvailable === false) {
+                    // Server up and safe publication unavailable - show notice if not already shown
+                    if (this._prevSafePublishNotification == null) {
+                        this._prevSafePublishNotification = new Notification({
+                            level: Notification.Level.DANGER,
+                            text: Localization.Notification.SAFE_PUBLISH_UNAVAILABLE,
+                            dismissible: false
+                        });
+                        this._notificationService.show(this._prevSafePublishNotification);
+                    }
+                } else {
+                    // Server down or safe publication available again - hide notice if showing
+                    if (this._prevSafePublishNotification != null) {
+                        this._notificationService.hide(this._prevSafePublishNotification);
+                        this._prevSafePublishNotification = null;
                     }
                 }
             }
