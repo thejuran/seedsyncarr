@@ -3,7 +3,7 @@ phase: 131
 reviewers: [codex]
 reviewed_at: 2026-11-29T21:57:37Z
 plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md, 131-12-PLAN.md, 131-13-PLAN.md, 131-14-PLAN.md, 131-15-PLAN.md, 131-16-PLAN.md, 131-17-PLAN.md, 131-18-PLAN.md, 131-19-PLAN.md, 131-20-PLAN.md, 131-21-PLAN.md]
-round: 8
+round: 9
 ---
 
 # Cross-AI Plan Review — Phase 131
@@ -754,3 +754,44 @@ These resolutions still require implementation evidence.
 **Overall: HIGH.**
 
 131-18 is substantially improved and closes the reviewed bounded-walk variants. The remaining blockers are in ownership authorization: ctime alone admits foreign files, and the proposed window lifecycle can classify idle periods as transfer time. Those issues must be resolved before the plans can support the stated fail-safe invariant.
+
+## Gap Codex Review — Round 7 (after D-30: plans 131-18/131-19 only, commit 3ded535d)
+
+### Summary
+
+**All three round-5 concerns are resolved at plan level.** No HIGH or MEDIUM blocker found in 131-18/19 within the requested scope.
+
+131-18 specifies asymmetric exhaustion handling, descriptor-relative no-follow traversal, and the missing resume lifecycle regression. 131-19 explicitly preserves D-29 as unresolved and carries the staging phase as a 1.8.2 tag blocker, consistent with D-30. One documentation precision issue remains.
+
+Read-only static review; no files modified or tests executed.
+
+### Round-5 resolution table
+
+| Concern | Status | Evidence |
+|---|---|---|
+| **HIGH:** exhaustion retains deletion authority | **Resolved at plan level** | 131-18 refuses fresh claims on exhaustion but voids abandoned claims; depth-33 and 1,001-sibling regressions cover later hand-copy/prune attempts (`131-18-PLAN.md:141`, `:142`, `:298`–`:300`). |
+| **MEDIUM:** pathname traversal follows substituted links | **Resolved at plan level** | Root and child opens require directory-only/no-follow flags; child opens are descriptor-relative. Deterministic substitution tests, descriptor cleanup tests, and a mutation check are prescribed (`131-18-PLAN.md:177`, `:187`, `:196`, `:297`, `:303`). |
+| **MEDIUM:** resume tests omit production state transitions | **Resolved at plan level** | The lifecycle test covers submitted-unobserved → listed job → released → fresh scans, preserving the post-requeue record ID and proving eventual pruning (`131-18-PLAN.md:147`–`:154`). This exercises the evidence supplied by `src/python/controller/model_pipeline.py:686` and completion-before-reconciliation ordering at `:722`, `:732`. |
+
+These are implementation-plan resolutions, not verified implementation results.
+
+### Concerns
+
+**LOW — 131-19: the prescribed completion description remains broader than the code.**
+
+- **Failure scenario:** Another tool adds a local-only `notes.txt` beside the release files. The proposed opening says SeedSyncarr “records whatever is on disk” as transferred, although that local-only file is excluded from completion and instead blocks folder pruning.
+- **Plan evidence:** `131-19-PLAN.md:131` prescribes that wording. The conditional correction at `:124` qualifies the subsequent hand-copy sentence but leaves the blanket opening intact; `:142` also requires the blanket phrase in its verification command.
+- **Code evidence:** `src/python/controller/model_pipeline.py:635`–`:663` selects files represented both remotely and locally. `src/python/controller/transfer_ownership.py:525`–`:537` records only the supplied paths.
+- **Correction:** Say that completion records the current identities of files matching the release’s remote paths, without establishing who wrote them. Update the text-check command accordingly. D-29 must remain explicitly open.
+
+No new authorship blocker is raised: its deferral and tag gate are accurately stated at `131-19-PLAN.md:185` and `:189`–`:192`.
+
+### Suggestions
+
+- Qualify “keeps its claim for as long as the folder holds any content” (`131-19-PLAN.md:133`) with the bounded-inspection exception. Content beyond the walk budget can remain unseen and the claim can be voided; residual 6 already describes that exception.
+- Preserve the required RED output, both mutation results, and real-scanner/model-builder regressions as execution evidence.
+- At phase close, follow the explicit handoff to insert the staging phase into ROADMAP.md; the plan correctly identifies that insertion as outstanding (`131-19-PLAN.md:190`).
+
+### Risk Assessment
+
+**MEDIUM** — the scoped plans address the reviewed folder defect without an identified new deletion path, but implementation verification and NAS evidence remain pending. The separately deferred D-29 gap remains unresolved and blocks the 1.8.2 tag.
