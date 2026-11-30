@@ -616,9 +616,12 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         record_id = self._queued_single_file()
         self._write("a.mkv.lftp", data=b"x" * 4)
         self._write("a.mkv")
-        for _ in range(3):
-            self._show(self._model_file("a.mkv", state=ModelFile.State.DOWNLOADING),
-                       remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[self._job("a.mkv")])
+        own = self._own()
+        with patch.object(own, "mark_complete", wraps=own.mark_complete) as mark_complete:
+            for _ in range(3):
+                self._show(self._model_file("a.mkv", state=ModelFile.State.DOWNLOADING),
+                           remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[self._job("a.mkv")])
+        mark_complete.assert_not_called()
         self.assertEqual(record_id, self._own().record_id("a.mkv"))
         self.assertFalse(self._record("a.mkv")["complete"])
         self.assertEqual([], [m for m in self._messages("warning") if "left for you to clean up" in m])
@@ -762,8 +765,11 @@ class TestPruneRequiresOwnership(GateScenarioBase):
     def test_transient_reason_defers_unverified(self):
         """An owned item whose completion is not verified yet defers within the budget."""
         self._owned_incomplete("a.mkv", False, ["a.mkv"])
-        with patch.object(self._own(), "mark_complete", return_value=False):
+        with patch.object(self._own(), "mark_complete", return_value=False) as mark_complete:
             self._show(self._model_file("a.mkv"))
+            # Scans that started after the release, so the refusal is reached.
+            self._settle()
+        mark_complete.assert_called_once_with("a.mkv", ["a.mkv"])
         self.assertFalse(self._record("a.mkv")["complete"])
         self._import("a.mkv")
         self.assertIn("a.mkv", self.persist.imported_file_names)
@@ -815,13 +821,16 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         rid, result = self._pack_with_extraction_output(complete=False)
         view = self._view("Pack", True, ["a.rar", "e1.mkv"], state=EXTRACTED)
         self._shown["Pack"] = view
-        with patch.object(self._own(), "mark_complete", return_value=False):
+        with patch.object(self._own(), "mark_complete", return_value=False) as mark_complete:
             self.mock_file_op_manager.pop_completed_extractions.return_value = [result]
             try:
                 self._show()
                 self.controller.process()
             finally:
                 self.mock_file_op_manager.pop_completed_extractions.return_value = []
+            # Scans that started after the release, so the refusal is reached.
+            self._settle()
+        mark_complete.assert_called_once_with("Pack", ANY)
         self.assertFalse(self._record("Pack")["complete"])
         self.assertEqual(rid, self._own()._pending_extraction_id("Pack"))
         self._import("e1.mkv")

@@ -800,7 +800,12 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
 
     def test_owned_still_downloading_stays_incomplete(self):
         self._owned_incomplete("Pack", True, ["e1.mkv", "sub/e2.mkv"])
-        self._cycle([self._model_dir("Pack", PACK_FILES, state=ModelFile.State.DOWNLOADING)])
+        own = self._own()
+        # Scans that started after the release are supplied, so the only
+        # reason left for not attempting completion is the DOWNLOADING state.
+        with patch.object(own, "mark_complete", wraps=own.mark_complete) as mark_complete:
+            self._settle([self._model_dir("Pack", PACK_FILES, state=ModelFile.State.DOWNLOADING)])
+        mark_complete.assert_not_called()
         self.assertFalse(self._record("Pack")["complete"])
 
     # --- completion waits until lftp has let go of the root ------------------
@@ -1129,9 +1134,15 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         self._owned_incomplete("Pack", True, ["e1.mkv", "e2.mkv", "e3.mkv"])
         files = [("e1.mkv", 10, 10), ("e2.mkv", 10, 10), ("e3.mkv", 10, 10)]
         self.controller.logger.reset_mock()
-        with patch("controller.model_pipeline._AUTO_DELETE_BFS_NODE_LIMIT", 2, create=True):
+        own = self._own()
+        with patch("controller.model_pipeline._AUTO_DELETE_BFS_NODE_LIMIT", 2, create=True), \
+                patch.object(own, "mark_complete", wraps=own.mark_complete) as mark_complete:
             self._cycle([self._model_dir("Pack", files)])
             self._cycle([self._model_dir("Pack", files, state=ModelFile.State.EXTRACTED)])
+            # Scans that started after the release: the node limit, not the
+            # missing evidence, is why completion is never attempted.
+            self._settle()
+        mark_complete.assert_not_called()
         self.assertFalse(self._record("Pack")["complete"])
         warnings = [m for m in self._child_messages("warning") + self._messages("warning") if "Pack" in m]
         self.assertEqual(1, len(warnings))
@@ -1265,7 +1276,13 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
     def test_unchanged_model_completion_retried(self):
         self._owned_incomplete("Pack", True, ["e1.mkv"])
         self._cycle([self._model_dir("Pack", PACK_FILES)])
+        # Scans that started after the release: completion is attempted and
+        # refused because sub/e2.mkv is not on disk.
+        self.controller.logger.reset_mock()
+        self._settle()
         self.assertFalse(self._record("Pack")["complete"])
+        self.assertEqual(1, len([m for m in self._messages("warning")
+                                 if m.startswith("Could not verify the transferred files of 'Pack'")]))
         self._write("Pack/sub/e2.mkv")
         self._tick()
         self._cycle([], remote_scan=self._scan_now(), local_scan=self._scan_now(), changed=False)
