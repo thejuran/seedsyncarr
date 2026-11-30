@@ -174,6 +174,90 @@ class TestExtractDispatch(unittest.TestCase):
         self.listener.extract_completed.assert_not_called()
         self.listener.extract_failed.assert_called_once_with("aaa", False)
 
+    @staticmethod
+    def _wait_until(predicate, timeout_secs=3.0):
+        """Poll predicate until it is true or the deadline passes; a dead worker ends as a failed assertion."""
+        deadline = time.monotonic() + timeout_secs
+        while not predicate():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        return True
+
+    def _assert_unexpected_worker_error_closes_request(self, error: Exception):
+        """An error that is not an ExtractError ends the task as failed and closes its request."""
+        self.mock_is_archive.return_value = True
+        self.mock_extract_archive.side_effect = error
+        self.listener.extract_request_closed = MagicMock()
+
+        mf = ModelFile("aaa", False)
+        mf.local_size = 100
+
+        self.dispatch.add_listener(self.listener)
+        self.dispatch.extract(mf, seq=7)
+
+        self._wait_until(lambda: self.listener.extract_request_closed.call_count >= 1)
+        self.listener.extract_failed.assert_called_once_with("aaa", False)
+        self.listener.extract_request_closed.assert_called_once_with(7)
+        self.listener.extract_completed.assert_not_called()
+
+    @pytest.mark.timeout(5)
+    def test_unexpected_worker_error_permission_error_closes_request(self):
+        self._assert_unexpected_worker_error_closes_request(PermissionError("denied"))
+
+    @pytest.mark.timeout(5)
+    def test_unexpected_worker_error_os_error_closes_request(self):
+        self._assert_unexpected_worker_error_closes_request(OSError("io"))
+
+    @pytest.mark.timeout(5)
+    def test_unexpected_worker_error_runtime_error_closes_request(self):
+        self._assert_unexpected_worker_error_closes_request(RuntimeError("boom"))
+
+    @pytest.mark.timeout(5)
+    def test_unexpected_worker_error_value_error_closes_request(self):
+        self._assert_unexpected_worker_error_closes_request(ValueError("bad"))
+
+    @pytest.mark.timeout(5)
+    def test_unexpected_worker_error_worker_survives_for_next_task(self):
+        self.mock_is_archive.return_value = True
+        self.mock_extract_archive.side_effect = [PermissionError("denied"), None]
+        self.listener.extract_request_closed = MagicMock()
+
+        mf1 = ModelFile("aaa", False)
+        mf1.local_size = 100
+        mf2 = ModelFile("bbb", False)
+        mf2.local_size = 100
+
+        self.dispatch.add_listener(self.listener)
+        self.dispatch.extract(mf1, seq=7)
+        self.dispatch.extract(mf2, seq=8)
+
+        self._wait_until(lambda: self.listener.extract_completed.call_count >= 1)
+        self.listener.extract_completed.assert_called_once_with(
+            "bbb", False, outputs=ANY, sources=ANY, ownership_id=None, seq=8, sources_complete=ANY
+        )
+        self.listener.extract_failed.assert_called_once_with("aaa", False)
+        self.listener.extract_request_closed.assert_called_once_with(7)
+
+    @pytest.mark.timeout(5)
+    def test_unexpected_worker_error_logged_with_traceback(self):
+        self.mock_is_archive.return_value = True
+        self.mock_extract_archive.side_effect = PermissionError("denied")
+        self.listener.extract_request_closed = MagicMock()
+        mock_logger = MagicMock()
+        self.dispatch.logger = mock_logger
+
+        mf = ModelFile("aaa", False)
+        mf.local_size = 100
+
+        self.dispatch.add_listener(self.listener)
+        self.dispatch.extract(mf, seq=7)
+
+        self._wait_until(lambda: self.listener.extract_request_closed.call_count >= 1)
+        messages = [str(c.args[0]) for c in mock_logger.exception.call_args_list if c.args]
+        self.assertTrue(any("Unexpected error during extraction" in m for m in messages),
+                        "logger.exception calls: {}".format(messages))
+
     @pytest.mark.timeout(5)
     def test_extract_calls_listeners_in_correct_sequence(self):
         self.mock_is_archive.return_value = True
