@@ -10,11 +10,11 @@ Milestone v1.8.2 Pruning and Webhook Trust. Order of work: pruning, then webhook
 ### Pruning Eligibility (backlog 999.9)
 
 - [ ] **PRUNE-01**: When SeedSyncarr finishes transferring an item, it keeps a durable record of that transfer, and the record survives restarts.
-- [ ] **PRUNE-02**: An item is pruned only when it has that transfer record. A local file whose name and size match a seedbox item, but which was placed by hand or by another tool, is never pruned, even after a legitimate import webhook.
-- [ ] **PRUNE-03**: Every deletion requires both independent transfer provenance (PRUNE-01) and a matching import. An import webhook alone never authorizes deletion. When webhook authentication is enabled, a forged webhook (one that fails authentication) is rejected before it is processed. When authentication is disabled, the app cannot reliably tell a forged webhook from a real one, so the transfer-record requirement is what protects files.
-- [ ] **PRUNE-04**: After the upgrade, the legacy name/size "downloaded" list never grants pruning eligibility. Items already in the downloads folder before the upgrade are left untouched.
+- [x] **PRUNE-02**: An item is pruned only when it has that transfer record. A local file whose name and size match a seedbox item, but which was placed by hand or by another tool, is never pruned, even after a legitimate import webhook.
+- [x] **PRUNE-03**: Every deletion requires both independent transfer provenance (PRUNE-01) and a matching import. An import webhook alone never authorizes deletion. When webhook authentication is enabled, a forged webhook (one that fails authentication) is rejected before it is processed. When authentication is disabled, the app cannot reliably tell a forged webhook from a real one, so the transfer-record requirement is what protects files.
+- [x] **PRUNE-04**: After the upgrade, the legacy name/size "downloaded" list never grants pruning eligibility. Items already in the downloads folder before the upgrade are left untouched.
 - [ ] **PRUNE-05**: The upgrade explains the change. The release notes, and an app-log message at first startup after the upgrade, say that pre-upgrade files need a one-time manual cleanup and why.
-- [ ] **PRUNE-06**: When an imported item is not pruned because it has no transfer record, the app log says so with that reason, so a skipped cleanup is never silent.
+- [x] **PRUNE-06**: When an imported item is not pruned because it has no transfer record, the app log says so with that reason, so a skipped cleanup is never silent.
 - [ ] **PRUNE-07**: Items SeedSyncarr transferred after the upgrade are still pruned as before, after import confirmation and the safety delay, with pruning enabled. This is a regression guard.
 
 ### Webhook Authentication (backlog 999.8)
@@ -63,11 +63,11 @@ None committed. These stay in the ROADMAP Backlog or as conditional milestones:
 | Requirement | Phase | Status |
 |-------------|-------|--------|
 | PRUNE-01 | Phase 131 | Pending |
-| PRUNE-02 | Phase 131 | Pending |
-| PRUNE-03 | Phase 131 | Pending |
-| PRUNE-04 | Phase 131 | Pending |
+| PRUNE-02 | Phase 131 | Complete |
+| PRUNE-03 | Phase 131 | Complete |
+| PRUNE-04 | Phase 131 | Complete |
 | PRUNE-05 | Phase 131 | Pending |
-| PRUNE-06 | Phase 131 | Pending |
+| PRUNE-06 | Phase 131 | Complete |
 | PRUNE-07 | Phase 131 | Pending |
 | HOOK-06 | Phase 132 | Pending |
 | HOOK-07 | Phase 132 | Pending |
@@ -86,4 +86,4 @@ None committed. These stay in the ROADMAP Backlog or as conditional milestones:
 
 ---
 *Requirements defined: 2026-11-29*
-*Last updated: 2026-11-29 after roadmap creation (Phases 131–134)*
+*Last updated: 2026-11-29 after plan 131-07 (PRUNE-02, 03, 04, 06 complete)*

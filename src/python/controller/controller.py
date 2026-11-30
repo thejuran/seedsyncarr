@@ -14,7 +14,7 @@ from .command_processor import CommandProcessor
 from .root_reservation import RootReservations
 from .arr_queue import ArrQueueClient
 from .completion_gate import CompletionGate, Verdict
-from .transfer_ownership import TransferOwnership
+from .transfer_ownership import TRANSIENT_REASONS, TransferOwnership
 from .auto_delete_manager import AutoDeleteManager
 from .model_pipeline import ModelPipeline
 from .webhook_manager import WebhookManager
@@ -880,6 +880,9 @@ class Controller:
             model_names_now = set(self.__model.get_file_names())
             for stale_root in set(self.__last_transferring_at) - model_names_now:
                 del self.__last_transferring_at[stale_root]
+            # The fresh-claim times are bounded the same way.
+            for stale_root in set(self.__fresh_claim_at) - model_names_now:
+                del self.__fresh_claim_at[stale_root]
 
         # Revalidate every pending notice against the CURRENT lookup before it
         # can reach either acceptance path below. A replayed notice must pass
@@ -890,8 +893,14 @@ class Controller:
             if self._revalidate_pending_notice(notice, name_to_paths, now) is not None:
                 self.__pending_child_notices.pop(key, None)
 
-        # Process outside lock -- webhook_manager only touches its own thread-safe Queue
-        fresh = self.__webhook_manager.process(name_to_paths)
+        # Process outside lock -- webhook_manager only touches its own thread-safe Queue.
+        # Commands run before this pass in process(), so an import queued
+        # before a re-grab command would otherwise be credited to the new
+        # transfer (D-16). The stored time is the moment the claim was
+        # created (claim() reads it, not a clock read after the command), so
+        # an import that arrives during the lftp submission is newer than it
+        # and passes.
+        fresh = self.__webhook_manager.process(name_to_paths, not_before=dict(self.__fresh_claim_at))
 
         # Pending notices first, then fresh events; one entry per
         # (root, matched) key. Value = the resolved model path, or None when
@@ -1118,8 +1127,17 @@ class Controller:
         # Only roots that passed the evidence gate are scheduled; the set
         # also de-duplicates roots (two child webhooks in one cycle would
         # otherwise re-arm the same root's timer -- benign but wasteful).
+        # An import alone never arms deletion (PRUNE-03): the root must also
+        # have SeedSyncarr's own ownership record (PRUNE-02, PRUNE-04). The
+        # evidence gate and the import-evidence commit above only record
+        # imports and feed the downloaded list; they never write ownership.
+        # The content check runs when the Timer fires.
         if accepted_roots and self.__context.config.autodelete.enabled:
             for root_name in accepted_roots:
+                reason = self.__ownership.record_reason(root_name)
+                if reason is not None:
+                    self.__ownership.log_skip(root_name, reason)
+                    continue
                 self.__schedule_auto_delete(root_name)
 
     @staticmethod
@@ -1450,9 +1468,10 @@ class Controller:
         Controller thread, called with no lock held. This arms an ordinary
         Timer and decides nothing about deletion. When it fires after the
         safety delay, __execute_auto_delete runs every gate again from the
-        top: feature enabled, dry-run, epoch, reservation, the item still in
-        the model, deletion evidence, the state guard, the submitted-unobserved
-        guard, the extraction guard, and the pack and import-coverage guard. A
+        top: feature enabled, epoch, reservation, the item still in the
+        model, the ownership record, dry-run, the state guard, the
+        submitted-unobserved guard, the extraction guard, the pack and
+        import-coverage guard, and the ownership content check. A
         root that became ineligible while it was parked is skipped or deferred
         there exactly as if a new import had armed it. No import webhook is
         needed and none is simulated: the import this root already has is
@@ -1510,11 +1529,14 @@ class Controller:
         the `file` reference is safe to use after releasing the lock.
 
         Skip semantics: a skip for a retriable reason (root or a child still
-        mid-lifecycle, pack not fully imported yet, extraction pending) re-arms the Timer through
-        __defer_auto_delete, bounded by _AUTO_DELETE_MAX_REARMS. Terminal skips
-        (feature disabled, dry-run, file gone from the model, no download
-        evidence, BFS node limit, duplicate video basenames) never re-arm and
-        clear the deferral counter.
+        mid-lifecycle, pack not fully imported yet, extraction pending,
+        completion not verified yet, folder briefly unreadable) re-arms the
+        Timer through __defer_auto_delete, bounded by _AUTO_DELETE_MAX_REARMS.
+        Terminal skips (feature disabled, dry-run, file gone from the model,
+        no ownership record, content not owned or changed since the
+        transfer, BFS node limit, duplicate video basenames) never re-arm and
+        clear the deferral counter. Dry-run is evaluated after the record
+        gate and always runs the content check before it reports.
 
         epoch is the root's auto-delete epoch when the Timer was armed; a
         Timer whose lifecycle was cancelled (_cancel_auto_delete) is a no-op.
@@ -1535,14 +1557,6 @@ class Controller:
         if not self.__context.config.autodelete.enabled:
             self.logger.info(
                 "Auto-delete skipped for '{}': feature was disabled".format(sanitize_log_value(file_name))
-            )
-            self.__clear_auto_delete_rearms(file_name)
-            return
-
-        # Check dry-run mode
-        if self.__context.config.autodelete.dry_run:
-            self.logger.info(
-                "DRY-RUN: Would delete local file '{}'".format(sanitize_log_value(file_name))
             )
             self.__clear_auto_delete_rearms(file_name)
             return
@@ -1588,17 +1602,36 @@ class Controller:
                     self.__clear_auto_delete_rearms(file_name)
                     return
 
-                # Evidence gate: refuse to delete anything SeedSyncarr never
-                # downloaded. Membership in downloaded_file_names is the required
-                # evidence — without it a webhook child-match under a foreign
-                # directory (incident 2026-08-21: 'iplayer') would arm deletion of
-                # data this app does not own.
-                if file_name not in self.__persist.downloaded_file_names:
-                    self.logger.warning(
-                        "Auto-delete refused for '{}': not downloaded by SeedSyncarr".format(
-                            sanitize_log_value(file_name)
+                # Record gate: deletion needs SeedSyncarr's own ownership
+                # record, created only when a transfer starts into an empty
+                # destination. Membership in the downloaded list is not
+                # evidence of a transfer (it is also filled by name/size
+                # matching and by import webhooks) and is no longer consulted
+                # here (PRUNE-04). Terminal: logged once per reason, the import
+                # credits are kept.
+                reason = self.__ownership.record_reason(file_name)
+                if reason is not None:
+                    self.__ownership.log_skip(file_name, reason)
+                    self.__clear_auto_delete_rearms(file_name)
+                    return
+
+                # Dry-run: a final answer for this firing that never defers on
+                # lifecycle state, coverage or a transient ownership reason,
+                # and that reports ownership truthfully. The content check
+                # therefore always runs, whatever the state, so dry-run never
+                # says "would delete" for an item the ownership rule would
+                # refuse. Because this sits below the reservation, a dry-run
+                # firing is deferred like a real one while another operation
+                # holds the item: the content check must not read a folder a
+                # queue submission or a deletion is working on.
+                if self.__context.config.autodelete.dry_run:
+                    content = self.__ownership.content_reason(file_name)
+                    if content is not None:
+                        self.__ownership.log_skip(file_name, content)
+                    else:
+                        self.logger.info(
+                            "DRY-RUN: Would delete local file '{}'".format(sanitize_log_value(file_name))
                         )
-                    )
                     self.__clear_auto_delete_rearms(file_name)
                     return
 
@@ -1671,6 +1704,38 @@ class Controller:
                             return
                         defer_reason = _AUTO_DELETE_DEFER_REASONS.get(reason, reason)
 
+                # Content gate: every file on disk under the root must be one
+                # SeedSyncarr transferred or extracted, unchanged since. It
+                # runs after the retriable guards on purpose, so a release
+                # that is still extracting defers instead of being skipped for
+                # outputs not on record yet. A reason that can clear by itself
+                # (completion not verified yet, folder briefly unreadable)
+                # defers within the bounded re-arm budget; giving up at once
+                # would strand SeedSyncarr's own transfer until another import
+                # arrives. Every other reason is a terminal skip that
+                # deliberately leaves imported_children alone: an ownership
+                # skip is not a reason to discard import credits.
+                # The check reads the disk under the root reservation, which
+                # excludes SeedSyncarr's own writers (lftp through the
+                # reservation and the submitted-unobserved guard, the
+                # extractor through the extraction-pending guard above, for
+                # every folder it is set up to write to; the remainder is
+                # T-131-84, D-26), immediately before the decision is
+                # committed. A writer outside SeedSyncarr is not excluded and
+                # the time until the deletion child removes the folder is not
+                # bounded; that is an accepted, documented residual. The check
+                # only compares: what is deleted is still local_path/root
+                # through delete_local, never a path built from the record.
+                if defer_reason is None:
+                    content = self.__ownership.content_reason(file_name)
+                    if content is not None:
+                        if content in TRANSIENT_REASONS:
+                            defer_reason = "ownership not verifiable yet: " + content
+                        else:
+                            self.__ownership.log_skip(file_name, content)
+                            self.__clear_auto_delete_rearms(file_name)
+                            return
+
                 # Final commit: serialize BOTH against exit()'s shutdown signal AND the
                 # webhook path's add_imported_child. Lock order is __model_lock THEN
                 # __auto_delete_lock (exit() takes ONLY __auto_delete_lock and never
@@ -1715,6 +1780,11 @@ class Controller:
             handed_off = True
             self.__file_op_manager.delete_local(file, reservation=reservation)
             self.logger.info("Auto-deleted local file '{}'".format(sanitize_log_value(file_name)))
+            # D-14: the pruned item's record is retired. Not saved here (this
+            # is the Timer thread); the periodic save covers it, and a record
+            # left over by a stop before that save is revoked by the next
+            # local scan (D-18) or replaced by the next fresh claim.
+            self.__ownership.retire(file_name, "pruned")
         finally:
             if not handed_off:
                 reservation.release()

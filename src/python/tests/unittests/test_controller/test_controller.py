@@ -205,6 +205,8 @@ class TestCheckWebhookImportsSanitization(unittest.TestCase):
         # Post-transfer grace-window state (122-13, WR-02)
         c._Controller__last_transferring_at = {}
         c._Controller__persist_callback = None
+        # Fresh-claim times handed to the webhook pass (D-16)
+        c._Controller__fresh_claim_at = {}
 
         return c
 

@@ -330,8 +330,9 @@ class TestEarlyChildCredit(BaseImportCreditTestCase):
 
     def test_credit_alone_never_deletes(self):
         """All four children credited while the root still transfers: the
-        root is not committed, so the Timer path refuses outright. An
-        in-flight subtitle keeps the root short of its remote size."""
+        root is not committed and has no ownership record, so the Timer path
+        refuses outright. An in-flight subtitle keeps the root short of its
+        remote size."""
         subtitle = _child("Days.of.Hope.en.srt", False, size=4096)
         self._put(_transferring_pack(done=(1, 2, 3, 4), extra_children=[subtitle]))
         self._webhook(1, 2, 3, 4)
@@ -343,8 +344,10 @@ class TestEarlyChildCredit(BaseImportCreditTestCase):
 
         self._fire()
         self.mock_file_op_manager.delete_local.assert_not_called()
-        self.assertTrue([w for w in self._messages("warning")
-                         if "not downloaded by SeedSyncarr" in w])
+        self.assertIn(
+            "Auto-delete skipped for '{}': no SeedSyncarr ownership record; "
+            "local copy left in place".format(ROOT),
+            self._messages("info"))
 
 
 class TestEarlyCreditGuards(BaseImportCreditTestCase):
