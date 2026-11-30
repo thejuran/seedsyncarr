@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 5/24 plans executed
+**Plans:** 11/24 plans executed
 
 Plans:
 **Wave 1**
@@ -183,12 +183,12 @@ Plans:
 
 **Wave 2** *(blocked on Wave 1 completion)*
 
-- [ ] 131.1-05-PLAN.md — Staging folder hidden from the downloads scan; staged sizes reported through their own scanner; running transfers followed inside staging
-- [ ] 131.1-07-PLAN.md — Ownership staging vocabulary: per-transfer staging folder (0700, verified by descriptor) derived from the record id, destination-collision test, publication record transitions with confirm and reopen, held and unverified states, three-valued safe-publication status, a strict save for publication
-- [ ] 131.1-08-PLAN.md — Model builder takes staged data as its own input: Held rows, progress from staging, never Downloaded from staged bytes; an unverified copy is Held at every size; a staging record never borrows a downloads copy
-- [ ] 131.1-09-PLAN.md — Deleting a staged copy by record id only, under a root reservation; a same-named item in the downloads folder is out of reach
-- [ ] 131.1-10-PLAN.md — Web UI: "Delete staged copy" and "Dismiss notice" in the bulk bar, confirmation dialog, Held sub-filter, collision and paused-transfer toasts
-- [ ] 131.1-11-PLAN.md — Web UI: header notice when safe moves are unavailable; Held label and new actions at the e2e label sites
+- [x] 131.1-05-PLAN.md — Staging folder hidden from the downloads scan; staged sizes reported through their own scanner; running transfers followed inside staging
+- [x] 131.1-07-PLAN.md — Ownership staging vocabulary: per-transfer staging folder (0700, verified by descriptor) derived from the record id, destination-collision test, publication record transitions with confirm and reopen, held and unverified states, three-valued safe-publication status, a strict save for publication
+- [x] 131.1-08-PLAN.md — Model builder takes staged data as its own input: Held rows, progress from staging, never Downloaded from staged bytes; an unverified copy is Held at every size; a staging record never borrows a downloads copy
+- [x] 131.1-09-PLAN.md — Deleting a staged copy by record id only, under a root reservation; a same-named item in the downloads folder is out of reach
+- [x] 131.1-10-PLAN.md — Web UI: "Delete staged copy" and "Dismiss notice" in the bulk bar, confirmation dialog, Held sub-filter, collision and paused-transfer toasts
+- [x] 131.1-11-PLAN.md — Web UI: header notice when safe moves are unavailable; Held label and new actions at the e2e label sites
 
 **Wave 3** *(blocked on Wave 2 completion)*
 
