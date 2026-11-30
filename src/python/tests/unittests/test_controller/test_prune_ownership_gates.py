@@ -28,7 +28,6 @@ import os
 import shutil
 import threading
 from collections import OrderedDict
-from datetime import datetime
 from unittest.mock import ANY, patch
 
 from controller import Controller
@@ -66,6 +65,7 @@ class GateScenarioBase(BaseOwnershipScenarioTestCase):
     _model_dir = staticmethod(_scenarios.TestOwnershipCompletionAndLifecycle._model_dir)
     _model_file = staticmethod(_scenarios.TestOwnershipCompletionAndLifecycle._model_file)
     _cycle = _scenarios.TestOwnershipCompletionAndLifecycle._cycle
+    _settle = _scenarios.TestOwnershipCompletionAndLifecycle._settle
     _job = staticmethod(_scenarios.TestOwnershipCompletionAndLifecycle._job)
     _path = _scenarios.TestOwnershipExtractionOutputs._path
     _ident = _scenarios.TestOwnershipExtractionOutputs._ident
@@ -108,6 +108,7 @@ class GateScenarioBase(BaseOwnershipScenarioTestCase):
         rel_files = list(rel_files) if rel_files is not None else ([] if is_dir else [name])
         self._owned_incomplete(name, is_dir, rel_files)
         self._show(self._view(name, is_dir, rel_files))
+        self._settle()
         self.assertTrue(self._record(name)["complete"])
         self.assertIn(name, self.persist.downloaded_file_names)
 
@@ -270,10 +271,53 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.assertEqual(record_id, self._own().record_id("a.mkv"))
         self._write("a.mkv")
         self._show(self._model_file("a.mkv"))
+        self._settle()
         self.assertTrue(self._record("a.mkv")["complete"])
         self._import("a.mkv")
         self._fire("a.mkv")
         self._assert_deleted_once("a.mkv")
+
+    def _fresh_scans(self, seconds):
+        started = _scenarios._t(seconds)
+        return {"remote_scan": self._scan(started=started), "local_scan": self._scan(started=started)}
+
+    def test_owned_pruned_completion_fresh_scan(self):
+        """PRUNE-07: a finished transfer is sealed from scans that started after lftp let go,
+        and is pruned after import."""
+        self._owned_incomplete("Pack", True, ["e1.mkv", "e2.mkv"])
+        self._set_clock(_scenarios._t(0))
+        self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"]))
+        self._set_clock(_scenarios._t(1))
+        self._show(**self._fresh_scans(1))
+        self.assertTrue(self._record("Pack")["complete"])
+        self.assertEqual({"e1.mkv", "e2.mkv"}, set(self._record("Pack")["files"]))
+        self._import("Pack")
+        self._fire("Pack")
+        self._assert_deleted_once("Pack")
+
+    def test_owned_resume_completion_fresh_scan_pruned(self):
+        """PRUNE-07: a stopped transfer really submitted again keeps its record, is sealed
+        after its own release and is pruned after import."""
+        self._owned_incomplete("Pack", True, ["e1.mkv"])
+        record_id = self._own().record_id("Pack")
+        self.persist.stopped_file_names.add("Pack")
+        submissions = self.mock_lftp_manager.queue.call_count
+        self._queue("Pack").on_success.assert_called_once()
+        self.assertEqual(submissions + 1, self.mock_lftp_manager.queue.call_count)
+        self.assertEqual(record_id, self._own().record_id("Pack"))
+        self._set_clock(_scenarios._t(0))
+        self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"], state=ModelFile.State.DOWNLOADING),
+                   lftp_statuses=[self._job("Pack")])
+        self._write("Pack/e2.mkv")
+        self._set_clock(_scenarios._t(1))
+        self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"]))
+        self._set_clock(_scenarios._t(2))
+        self._show(**self._fresh_scans(2))
+        self.assertTrue(self._record("Pack")["complete"])
+        self.assertEqual(record_id, self._own().record_id("Pack"))
+        self._import("Pack")
+        self._fire("Pack")
+        self._assert_deleted_once("Pack")
 
     def test_owned_extracted_pruned(self):
         """PRUNE-07: an owned release SeedSyncarr extracted is still pruned."""
@@ -308,6 +352,7 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._owned_incomplete("Pack", True, ["e1.mkv", "e2.mkv"])
         self._write("Pack/e1.en.srt")
         self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"], extra_local=["e1.en.srt"]))
+        self._settle()
         self.assertTrue(self._record("Pack")["complete"])
         self._import("e1.mkv", "e2.mkv")
         self._fire("Pack")
@@ -387,6 +432,7 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._write("Pack/e1.mkv")
         self._write("Pack/e2.mkv")
         self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"]))
+        self._settle()
         self.assertTrue(self._record("Pack")["complete"])
         self.controller.process()
 
@@ -570,9 +616,12 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         record_id = self._queued_single_file()
         self._write("a.mkv.lftp", data=b"x" * 4)
         self._write("a.mkv")
-        for _ in range(3):
-            self._show(self._model_file("a.mkv", state=ModelFile.State.DOWNLOADING),
-                       remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[self._job("a.mkv")])
+        own = self._own()
+        with patch.object(own, "mark_complete", wraps=own.mark_complete) as mark_complete:
+            for _ in range(3):
+                self._show(self._model_file("a.mkv", state=ModelFile.State.DOWNLOADING),
+                           remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[self._job("a.mkv")])
+        mark_complete.assert_not_called()
         self.assertEqual(record_id, self._own().record_id("a.mkv"))
         self.assertFalse(self._record("a.mkv")["complete"])
         self.assertEqual([], [m for m in self._messages("warning") if "left for you to clean up" in m])
@@ -592,6 +641,7 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         os.remove(self._path("a.mkv.lftp"))
         self._write("a.mkv")
         self._shown_downloaded()
+        self._settle()
         self.assertTrue(self._record("a.mkv")["complete"])
         self._import("a.mkv")
         self._fire("a.mkv")
@@ -610,6 +660,7 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         os.remove(self._path("a.mkv.lftp"))
         self._write("a.mkv")
         self._shown_downloaded()
+        self._settle()
         self.assertTrue(self._record("a.mkv")["complete"])
         self._import("a.mkv")
         self._fire("a.mkv")
@@ -714,8 +765,11 @@ class TestPruneRequiresOwnership(GateScenarioBase):
     def test_transient_reason_defers_unverified(self):
         """An owned item whose completion is not verified yet defers within the budget."""
         self._owned_incomplete("a.mkv", False, ["a.mkv"])
-        with patch.object(self._own(), "mark_complete", return_value=False):
+        with patch.object(self._own(), "mark_complete", return_value=False) as mark_complete:
             self._show(self._model_file("a.mkv"))
+            # Scans that started after the release, so the refusal is reached.
+            self._settle()
+        mark_complete.assert_called_once_with("a.mkv", ["a.mkv"])
         self.assertFalse(self._record("a.mkv")["complete"])
         self._import("a.mkv")
         self.assertIn("a.mkv", self.persist.imported_file_names)
@@ -767,13 +821,16 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         rid, result = self._pack_with_extraction_output(complete=False)
         view = self._view("Pack", True, ["a.rar", "e1.mkv"], state=EXTRACTED)
         self._shown["Pack"] = view
-        with patch.object(self._own(), "mark_complete", return_value=False):
+        with patch.object(self._own(), "mark_complete", return_value=False) as mark_complete:
             self.mock_file_op_manager.pop_completed_extractions.return_value = [result]
             try:
                 self._show()
                 self.controller.process()
             finally:
                 self.mock_file_op_manager.pop_completed_extractions.return_value = []
+            # Scans that started after the release, so the refusal is reached.
+            self._settle()
+        mark_complete.assert_called_once_with("Pack", ANY)
         self.assertFalse(self._record("Pack")["complete"])
         self.assertEqual(rid, self._own()._pending_extraction_id("Pack"))
         self._import("e1.mkv")
@@ -802,6 +859,10 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         model.add_file(self._view("Pack", True, ["a.rar", "e1.mkv"], state=EXTRACTED))
         self.mock_model_builder.build_model.return_value = model
         self.mock_model_builder.has_changes.return_value = True
+        # That cycle also brings scans that started after lftp let go of Pack.
+        self._tick()
+        self.mock_scan_manager.pop_latest_results.return_value = (self._scan_now(), self._scan_now(), None)
+        self.addCleanup(setattr, self.mock_scan_manager.pop_latest_results, "return_value", (None, None, None))
         with patch.object(self._own(), "_record_extracted", side_effect=_paused):
             worker = threading.Thread(target=_run, daemon=True)
             worker.start()
@@ -985,7 +1046,7 @@ class TestPruneOwnershipRealModel(GateScenarioBase):
 
     def _feed(self, remote, local):
         def _result(entries):
-            return ScannerResult(timestamp=datetime.now(),
+            return ScannerResult(timestamp=self._clock,
                                  files=[SystemFile(n, s, False) for n, s in entries], failed=False)
         self.mock_scan_manager.pop_latest_results.return_value = (_result(remote), _result(local), None)
         try:
@@ -1005,6 +1066,9 @@ class TestPruneOwnershipRealModel(GateScenarioBase):
         self._queue("a.mkv", AUTO)
         self.assertIsNotNone(self._record("a.mkv"))
         self._write("a.mkv")
+        self._feed(remote, [("a.mkv", 10), ("Hand.mkv", 10)])
+        # Scans that started after lftp let go of a.mkv.
+        self._tick()
         self._feed(remote, [("a.mkv", 10), ("Hand.mkv", 10)])
         self.assertEqual(DL, self._state("a.mkv"))
         self.assertEqual(DL, self._state("Hand.mkv"))
