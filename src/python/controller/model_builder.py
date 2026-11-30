@@ -2,7 +2,7 @@ import collections
 import os
 import logging
 import time
-from typing import Dict, Iterable, List, Mapping, Optional, Set
+from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Set
 import math
 
 from system import SystemFile
@@ -10,6 +10,32 @@ from lftp import LftpJobStatus
 from model import ModelFile, Model, ModelError
 from common.bounded_ordered_set import BoundedOrderedSet
 from .extract import ExtractStatus, Extract
+
+# What a staged entry stands for
+STAGED_KIND_RECORD = "record"  # ownership record transferring or publishing: the transfer lives in staging
+STAGED_KIND_MARKER = "marker"  # pre-start collision marker: nothing staged
+STAGED_KIND_NOTICE = "notice"  # unverified notice: nothing staged
+STAGED_KIND_BRIDGE = "bridge"  # published, not yet listed by a downloads scan
+_STAGED_KINDS = frozenset({STAGED_KIND_RECORD, STAGED_KIND_MARKER, STAGED_KIND_NOTICE, STAGED_KIND_BRIDGE})
+
+
+class StagedInfo(NamedTuple):
+    """
+    Ownership-derived input for one root name.
+
+    kind: one of the STAGED_KIND_* constants
+    is_dir: whether the root is a directory (used when no other source has it)
+    file: the staged release named by the root name, or None when no staged
+          snapshot is available
+    reason: the held reason code, or None
+    stopped: True if the user stopped the staged transfer
+    """
+    kind: str
+    is_dir: bool
+    file: Optional[SystemFile]
+    reason: Optional[str]
+    stopped: bool
+
 
 class ModelBuilder:
     """
@@ -19,6 +45,7 @@ class ModelBuilder:
       * local file system as a Dict[name, SystemFile]
       * remote file system as a Dict[name, SystemFile]
       * lftp status as Dict[name, LftpJobStatus]
+      * staged entries as Dict[name, StagedInfo]
     """
     # TTL for cached model in seconds (30 minutes)
     CACHE_TTL_SECONDS = 30 * 60
@@ -33,6 +60,7 @@ class ModelBuilder:
         self.__extracted_files = set()
         self.__submitted_files: Set[str] = set()
         self.__hold_reasons: Dict[str, str] = {}
+        self.__staged: Dict[str, StagedInfo] = {}
         self.__cached_model = None
         self.__cache_timestamp = None
 
@@ -112,6 +140,23 @@ class ModelBuilder:
             self.__hold_reasons = new_hold_reasons
             self.__cached_model = None
 
+    def set_staged(self, entries: Mapping[str, StagedInfo]) -> None:
+        """
+        Root name -> StagedInfo for transfers that own a staging record, a
+        pre-start collision marker, an unverified notice or a just-published
+        release. Staged files are given here only, never through
+        set_active_files or set_local_files, so staged bytes can never make a
+        row Downloaded. Raises ValueError for an unknown kind and then keeps the
+        previous input.
+        """
+        for name, entry in entries.items():
+            if entry.kind not in _STAGED_KINDS:
+                raise ValueError("Unknown staged kind {!r} for {!r}".format(entry.kind, name))
+        new_staged = dict(entries)
+        if new_staged != self.__staged:
+            self.__staged = new_staged
+            self.__cached_model = None
+
     def clear(self):
         self.__local_files.clear()
         self.__remote_files.clear()
@@ -121,6 +166,7 @@ class ModelBuilder:
         self.__extracted_files.clear()
         self.__submitted_files.clear()
         self.__hold_reasons.clear()
+        self.__staged.clear()
         self.__cached_model = None
         self.__cache_timestamp = None
 
@@ -147,12 +193,14 @@ class ModelBuilder:
         all_file_names = set().union(
             self.__local_files.keys(),
             self.__remote_files.keys(),
-            self.__lftp_statuses.keys()
+            self.__lftp_statuses.keys(),
+            self.__staged.keys()
         )
 
         for name in all_file_names:
             model_file = self._build_root_file(name)
             self._determine_final_state(model_file)
+            self._set_staged_attributes(model_file, self.__staged.get(name))
             if model_file.state == ModelFile.State.DEFAULT:
                 model_file.hold_reason = self.__hold_reasons.get(name)
             model.add_file(model_file)
@@ -191,13 +239,20 @@ class ModelBuilder:
             A fully populated ModelFile with all children
         """
         remote = self.__remote_files.get(name, None)
-        local = self.__local_files.get(name, None)
         status = self.__lftp_statuses.get(name, None)
+        staged = self.__staged.get(name, None)
+        if staged is not None and staged.kind in (STAGED_KIND_RECORD, STAGED_KIND_BRIDGE):
+            # The transfer lives in staging: its staged data is the only local
+            # source, also when no snapshot is available. A same-named item in
+            # the downloads folder never describes it.
+            local = staged.file
+        else:
+            local = self.__local_files.get(name, None)
 
-        if remote is None and local is None and status is None:
+        if remote is None and local is None and status is None and staged is None:
             raise ModelError("Zero sources have a file object")
 
-        is_dir = self._determine_is_dir(remote, local, status)
+        is_dir = self._determine_is_dir(remote, local, status, staged)
         self._validate_is_dir_consistency(is_dir, remote, local, status)
 
         model_file = ModelFile(name, is_dir)
@@ -220,14 +275,17 @@ class ModelBuilder:
     def _determine_is_dir(self,
                           remote: Optional[SystemFile],
                           local: Optional[SystemFile],
-                          status: Optional[LftpJobStatus]) -> bool:
+                          status: Optional[LftpJobStatus],
+                          staged: Optional[StagedInfo] = None) -> bool:
         """Determine if the file is a directory from available sources."""
         if remote:
             return remote.is_dir
         elif local:
             return local.is_dir
-        else:
+        elif status:
             return status.type == LftpJobStatus.Type.MIRROR
+        else:
+            return staged.is_dir
 
     def _validate_is_dir_consistency(self,
                                       is_dir: bool,
@@ -496,33 +554,86 @@ class ModelBuilder:
 
         Checks in order: Downloaded, Deleted, Extracting, Extracted.
         Each check only applies if the file is in an appropriate initial state.
+        A root with a staged entry other than a collision marker follows the
+        staged rules instead.
         """
+        staged = self.__staged.get(model_file.name)
+        if staged is not None and staged.kind != STAGED_KIND_MARKER:
+            # Staged data must never produce DOWNLOADED, DELETED or EXTRACTED:
+            # a finished but unpublished transfer would otherwise be recorded
+            # as downloaded, auto-extracted and offered to Delete Local. The
+            # ownership record or notice decides the state before any size
+            # found in the downloads folder does. This holds only because
+            # set_active_files and set_local_files are never given staged files.
+            self._determine_staged_state(model_file, staged)
+            return
+
         self._check_downloaded_state(model_file)
         self._check_deleted_state(model_file)
         self._check_extracting_state(model_file)
         self._check_extracted_state(model_file)
 
-    def _check_downloaded_state(self, model_file: ModelFile) -> None:
-        """
-        Check if a DEFAULT file should be marked as DOWNLOADED.
+        # A pre-start collision marker holds only a row that would otherwise
+        # be in the default state
+        if staged is not None and model_file.state == ModelFile.State.DEFAULT:
+            model_file.state = ModelFile.State.HELD
+            model_file.staged_reason = staged.reason
 
-        A file is DOWNLOADED if:
-        - Single file with local_size >= remote_size, OR
-        - Directory where all remote children are DOWNLOADED
+    def _determine_staged_state(self, model_file: ModelFile, staged: StagedInfo) -> None:
+        """
+        Final state for a root described by a staging record, an unverified
+        notice or a just-published release. A listed lftp job or a pending
+        submission (state already QUEUED or DOWNLOADING) is kept as is.
         """
         if model_file.state != ModelFile.State.DEFAULT:
             return
 
+        if staged.kind == STAGED_KIND_NOTICE:
+            model_file.state = ModelFile.State.HELD
+            model_file.staged_reason = staged.reason
+        elif staged.kind == STAGED_KIND_BRIDGE:
+            # Published; shown as syncing until a downloads scan lists it
+            model_file.state = ModelFile.State.DOWNLOADING
+        elif staged.reason is not None:
+            model_file.state = ModelFile.State.HELD
+            model_file.staged_reason = staged.reason
+        elif staged.file is not None and not staged.stopped and self._is_fully_transferred(model_file):
+            # Staged data complete, publication pending
+            model_file.state = ModelFile.State.DOWNLOADING
+
+    @staticmethod
+    def _set_staged_attributes(model_file: ModelFile, staged: Optional[StagedInfo]) -> None:
+        """Set the staged size, stopped flag and staged-copy flag of a root."""
+        if staged is None or staged.kind != STAGED_KIND_RECORD:
+            return
+        model_file.staged_size = staged.file.size if staged.file is not None else None
+        model_file.staged_stopped = staged.stopped
+        model_file.has_staged_copy = True
+
+    def _check_downloaded_state(self, model_file: ModelFile) -> None:
+        """
+        Check if a DEFAULT file should be marked as DOWNLOADED.
+        """
+        if model_file.state != ModelFile.State.DEFAULT:
+            return
+
+        if self._is_fully_transferred(model_file):
+            model_file.state = ModelFile.State.DOWNLOADED
+
+    def _is_fully_transferred(self, model_file: ModelFile) -> bool:
+        """
+        True if the root's local data covers its remote data:
+        - Single file with local_size >= remote_size, OR
+        - Directory where all remote children are DOWNLOADED
+        """
         if not model_file.is_dir:
-            # Single file check
-            if (model_file.local_size is not None and
+            return (model_file.local_size is not None and
                     model_file.remote_size is not None and
-                    model_file.local_size >= model_file.remote_size):
-                model_file.state = ModelFile.State.DOWNLOADED
-        elif model_file.remote_size is not None:
+                    model_file.local_size >= model_file.remote_size)
+        if model_file.remote_size is not None:
             # Directory check - all remote children must be downloaded
-            if self._are_all_children_downloaded(model_file):
-                model_file.state = ModelFile.State.DOWNLOADED
+            return self._are_all_children_downloaded(model_file)
+        return False
 
     def _are_all_children_downloaded(self, model_file: ModelFile) -> bool:
         """
