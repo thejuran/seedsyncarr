@@ -3,6 +3,7 @@ from typing import Optional, Tuple
 from common import sanitize_log_value
 from model import ModelFile
 from lftp import LftpError, LftpJobStatusParserError
+from .transfer_ownership import ClaimResult
 
 
 class CommandProcessor:
@@ -37,8 +38,9 @@ class CommandProcessor:
     LftpManager's submitted-but-unobserved names at execution time and refuse
     to act on a transfer whose state has not yet been observed (XFER-02).
 
-    Construction: All manager instances (lftp_manager, file_op_manager, persist)
-    are constructed in Controller.__init__ and injected here already-built.
+    Construction: All manager instances (lftp_manager, file_op_manager, persist,
+    ownership) are constructed in Controller.__init__ and injected here
+    already-built.
     CommandProcessor constructs none of them (D-05: mock.patch binding must
     resolve against controller.controller, not this module).
     """
@@ -49,7 +51,8 @@ class CommandProcessor:
                  persist,
                  logger,
                  root_reservations,
-                 completion_gate):
+                 completion_gate,
+                 ownership):
         """
         Create the command processor.
 
@@ -61,12 +64,15 @@ class CommandProcessor:
             root_reservations: RootReservations shared with the auto-delete Timer
             completion_gate: CompletionGate, already constructed; re-checked
                 inside the root reservation before every queue submission
+            ownership: TransferOwnership, already constructed; the only creator
+                of ownership records
         """
         self.__lftp_manager = lftp_manager
         self.__file_op_manager = file_op_manager
         self.__persist = persist
         self.__root_reservations = root_reservations
         self.__completion_gate = completion_gate
+        self.__ownership = ownership
         self.logger = logger.getChild("CommandProcessor")
 
     def handle(self, file: ModelFile, command) -> Tuple[bool, Optional[str], Optional[int]]:
@@ -203,7 +209,61 @@ class CommandProcessor:
                 # a duplicate job. The next successful status clears the set, after
                 # which a re-queue is admissible.
                 if not self._is_submitted_unobserved(file):
-                    self.__lftp_manager.queue(file.name, file.is_dir)
+                    # The claim sits inside the reservation so no deletion can
+                    # interleave between "destination is empty" and the
+                    # submission. The record is in the state file before lftp
+                    # is told to transfer, so a crash can at worst leave a
+                    # record without a transfer (voided at the next startup or
+                    # by the abandoned-claim check) or lose nothing; a record
+                    # is never created after the fact.
+                    claim = self.__ownership.claim(file.name, file.is_dir)
+                    fresh = claim == ClaimResult.FRESH
+                    if fresh:
+                        # Import confirmations from an earlier lifecycle must
+                        # not carry over to a new transfer (AUTO and USER
+                        # alike). Cleared before the save so one write makes
+                        # the new record and the cleared marks durable together.
+                        was_imported = file.name in self.__persist.imported_file_names
+                        saved_children = self.__persist.imported_children.pop(file.name, None)
+                        self.__persist.imported_file_names.discard(file.name)
+                        if not self.__ownership.persist_now():
+                            # A claim that is not durable is not a claim: withdraw
+                            # it, put the import state back and refuse the
+                            # transfer. persist_now() has logged the details; the
+                            # caller gets one generic sentence. Nothing is added
+                            # to the stopped or downloaded lists and nothing is
+                            # asked of lftp, so the item stays retryable.
+                            self.__ownership.rollback_claim(file.name)
+                            if was_imported:
+                                self.__persist.imported_file_names.add(file.name)
+                            if saved_children is not None:
+                                self.__persist.imported_children[file.name] = saved_children
+                            self.logger.warning(
+                                "Transfer of '{}' not started: its ownership record could not be saved".format(
+                                    sanitize_log_value(file.name)
+                                )
+                            )
+                            return False, "Could not save the ownership record for '{}'; transfer not started".format(
+                                command.filename
+                            ), 500
+                    try:
+                        self.__lftp_manager.queue(file.name, file.is_dir)
+                    except Exception:
+                        if fresh:
+                            # The in-memory record is gone whether or not this
+                            # withdrawal is saved. If the save fails,
+                            # persist_now has logged it and every later save
+                            # writes the state without the record; if the
+                            # process dies first, the incomplete record a
+                            # restart loads has an empty destination and is
+                            # voided by void_abandoned_at_startup before any
+                            # command runs. A same-named copy placed by hand
+                            # while the app was down remains an accepted
+                            # residual. The cleared import marks stay cleared:
+                            # they belonged to a copy that no longer exists.
+                            self.__ownership.rollback_claim(file.name)
+                            self.__ownership.persist_now()
+                        raise
                     # A proof authorizes exactly one transfer start: a later
                     # re-queue of this root must re-prove from live evidence.
                     self.__completion_gate.invalidate(file.name, "transfer submitted")
@@ -290,6 +350,7 @@ class CommandProcessor:
                 # failure / stop()), so it outlives this handler.
                 handed_off = True
                 self.__file_op_manager.delete_local(file, reservation=reservation)
+                self.__ownership.retire(file.name, "deleted locally")
                 # Track as stopped to prevent auto-queuing on restart
                 self.__persist.stopped_file_names.add(command.filename)
                 # Record the deletion durably: membership in downloaded means
@@ -297,6 +358,7 @@ class CommandProcessor:
                 # filter honors at every restart. Without this the release
                 # re-downloads at the next restart burst while its remote
                 # copy persists (incident 2026-08-27).
+                # Membership in downloaded is a re-download guard only and never grants pruning eligibility.
                 self.__persist.downloaded_file_names.add(command.filename)
                 return True, None, None
             finally:

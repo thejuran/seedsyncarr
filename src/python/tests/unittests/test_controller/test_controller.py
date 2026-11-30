@@ -277,6 +277,9 @@ class TestProcessCommandsSanitization(unittest.TestCase):
         c._Controller__command_queue = Queue()
         c._Controller__model = MagicMock()
         c._Controller__model_lock = Lock()
+        c._Controller__ownership = MagicMock()
+        c._Controller__ownership.pop_fresh_claims.return_value = {}
+        c._Controller__fresh_claim_at = {}
 
         return c
 

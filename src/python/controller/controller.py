@@ -14,6 +14,7 @@ from .command_processor import CommandProcessor
 from .root_reservation import RootReservations
 from .arr_queue import ArrQueueClient
 from .completion_gate import CompletionGate, Verdict
+from .transfer_ownership import TransferOwnership
 from .auto_delete_manager import AutoDeleteManager
 from .model_pipeline import ModelPipeline
 from .webhook_manager import WebhookManager
@@ -29,12 +30,21 @@ from .webhook_manager import _format_capped
 
 # Upper bound on consecutive re-arms of one root's auto-delete Timer after a
 # retriable skip (root or a child still mid-lifecycle, pack not fully imported
-# yet). At the default 300 s delay this waits ~2 h for an extraction or the
+# yet). At the default 60 s delay this waits ~24 min for an extraction or the
 # rest of a pack's imports before giving up with a WARNING. Terminal skips
 # never re-arm. Incident 2026-09-16: the Timer fired once while the root was
 # EXTRACTING, was skipped, and nothing ever re-armed it -- a 77 GB local copy
 # was stranded for good.
 _AUTO_DELETE_MAX_REARMS = 24
+
+# One-time notice on the first start after upgrading a state file that
+# predates ownership records (D-08/D-09). The same text is in the CHANGELOG.
+_PRUNING_UPGRADE_NOTICE = (
+    "Pruning safety upgrade: existing files without a SeedSyncarr ownership record will no longer be automatically deleted"
+    ", including partial downloads started before this upgrade."
+    " Review and clean up these files manually when appropriate."
+    " New transfers recorded by SeedSyncarr remain eligible for pruning after import."
+)
 
 # Human-readable deferral reasons for AutoDeleteManager's retriable skip codes
 # (its own log line already carries the child name / missing basenames).
@@ -174,9 +184,28 @@ class Controller:
         # Monotonic time of the last cycle that saw the root DOWNLOADING or
         # QUEUED with a remote copy; controller thread only.
         self.__last_transferring_at: Dict[str, float] = {}
+        # Monotonic time of the latest fresh ownership claim per root; passed
+        # to the webhook pass so import events queued before the claim are
+        # rejected, and bounded by the model there.
+        self.__fresh_claim_at: Dict[str, float] = {}
         self.logger = context.logger.getChild("Controller")
         # Set logger for persist to enable eviction logging
         self.__persist.set_base_logger(self.logger)
+        # The saved state file now carries the ownership section, which is the
+        # marker (D-08); if this save fails the notice may appear once more on
+        # the next start, which is harmless. A fresh install and a state file
+        # reset after corruption never set the flag: the notice describes an
+        # upgrade of existing state, and a reset is announced by the existing
+        # corruption log and backup.
+        if self.__persist.legacy_upgrade:
+            self.logger.warning(_PRUNING_UPGRADE_NOTICE)
+            self.__persist.legacy_upgrade = False
+            if self.__persist_callback is not None:
+                try:
+                    self.__persist_callback()
+                except Exception as e:
+                    self.logger.warning(
+                        "Saving the pruning-upgrade marker failed: {}".format(type(e).__name__))
 
         # The command queue
         self.__command_queue = Queue()
@@ -294,6 +323,23 @@ class Controller:
         # Per-root reservation shared by queue submission (CommandProcessor) and
         # both deletion paths (auto-delete Timer, manual Delete Local) so a
         # deletion and a submission for the same root can never overlap.
+        # Ownership collaborator (D-05 style): constructed once here and
+        # injected; the same instance goes to CommandProcessor now and to the
+        # model pipeline and the auto-delete path. It is the only writer of
+        # ownership records.
+        self.__ownership = TransferOwnership(
+            context=self.__context,
+            persist=self.__persist,
+            logger=self.logger,
+            persist_callback=self.__persist_callback,
+        )
+        # lftp has just been started with an empty queue, so no transfer is in
+        # flight: an incomplete record with an empty destination is a claim
+        # whose transfer never wrote anything (D-20). Runs before any command.
+        # With no configured downloads folder this returns [] and touches nothing.
+        voided = self.__ownership.void_abandoned_at_startup()
+        if voided:
+            self.__ownership.persist_now()
         self.__root_reservations = RootReservations()
         self.__command_processor = CommandProcessor(
             lftp_manager=self.__lftp_manager,
@@ -302,6 +348,7 @@ class Controller:
             logger=self.logger,
             root_reservations=self.__root_reservations,
             completion_gate=self.__completion_gate,
+            ownership=self.__ownership,
         )
 
         # Auto-delete BFS+coverage collaborator — receives already-constructed instances
@@ -1534,6 +1581,15 @@ class Controller:
             # delete_local (DELETE_LOCAL/DELETE_REMOTE) spawns a subprocess; it MUST run
             # outside the lock to avoid starving model updates.
             success, error_msg, error_code = self.__command_processor.handle(file, command)
+            # claim() read the clock when it created the claim, before the save
+            # and before lftp.queue. A time taken here, after handle() has
+            # returned, would be later than a legitimate import that arrived
+            # while a small transfer was being submitted, and that import would
+            # be discarded as belonging to the previous transfer. A withdrawn
+            # claim is not in the result (rollback_claim removed it).
+            fresh = self.__ownership.pop_fresh_claims()
+            for claimed_name, claimed_at in fresh.items():
+                self.__fresh_claim_at[claimed_name] = claimed_at
 
             if not success:
                 _notify_failure(command, error_msg, error_code)
@@ -1545,14 +1601,19 @@ class Controller:
             # outlive that reset, or a scan-lag notice could credit the
             # replacement copy without a new import webhook. Same thread, and
             # __check_webhook_imports runs later in this process() call, so
-            # nothing can replay a notice in between. AUTO queues (resume or
-            # retry of the same attempt) keep their notices.
-            if command.action == Controller.Command.Action.QUEUE and \
-                    (getattr(command, "origin", None) is None or command.origin.name != 'AUTO'):
-                self._discard_pending_notices(command.filename, "user requeue")
-                # The previous lifecycle's auto-delete Timer must not fire
-                # against the re-queued copy (its tracking was just cleared).
-                self._cancel_auto_delete(command.filename, "user requeue")
+            # nothing can replay a notice in between. A fresh ownership claim
+            # means the destination was empty, so it is a new transfer
+            # lifecycle whatever the origin; a resumed AUTO queue (resume or
+            # retry of the same attempt) keeps its notices.
+            if command.action == Controller.Command.Action.QUEUE:
+                if getattr(command, "origin", None) is None or command.origin.name != 'AUTO':
+                    self._discard_pending_notices(command.filename, "user requeue")
+                    # The previous lifecycle's auto-delete Timer must not fire
+                    # against the re-queued copy (its tracking was just cleared).
+                    self._cancel_auto_delete(command.filename, "user requeue")
+                elif command.filename in fresh:
+                    self._discard_pending_notices(command.filename, "new transfer claimed")
+                    self._cancel_auto_delete(command.filename, "new transfer claimed")
 
             # A stopped transfer or a deleted local copy ends the attempt, so
             # a notice kept for it must not be credited later (122-13,
