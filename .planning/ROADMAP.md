@@ -103,7 +103,7 @@ Plans:
 
 **Wave 6** *(blocked on Wave 5 completion)*
 
-- [ ] 131-06-PLAN.md — Extractor reports published files and every input file (companion volumes included) under the ownership record id and a request number; one outcome per request
+- [x] 131-06-PLAN.md — Extractor reports published files and every input file (companion volumes included) under the ownership record id and a request number; one outcome per request
 
 **Wave 7** *(blocked on Wave 6 completion)*
 
@@ -169,7 +169,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 131. Prune Only Transferred Files | 6/11 | In Progress|  |
+| 131. Prune Only Transferred Files | 7/11 | In Progress|  |
 | 132. Arr-Compatible Webhook Authentication | 0/TBD | Not started | - |
 | 133. Startup Failure Visibility | 0/TBD | Not started | - |
 | 134. Release 1.8.2 | 0/TBD | Not started | - |
