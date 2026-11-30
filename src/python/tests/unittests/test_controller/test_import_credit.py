@@ -31,6 +31,7 @@ from controller import Controller
 from controller.controller_persist import ControllerPersist
 from controller.webhook_manager import WebhookManager
 from model import ModelFile
+from tests.unittests.test_controller.ownership_support import seed_owned
 from tests.unittests.test_controller.test_auto_delete import BaseAutoDeleteTestCase
 
 
@@ -187,6 +188,7 @@ class BaseImportCreditTestCase(BaseAutoDeleteTestCase):
         """The root finished transferring and the commit pass recorded it."""
         self._put(_committed_pack(done))
         self.persist.downloaded_file_names.add(ROOT)
+        seed_owned(self.persist, ROOT, is_dir=True)
 
     def _webhook(self, *indexes):
         for i in indexes:
@@ -310,6 +312,7 @@ class TestEarlyChildCredit(BaseImportCreditTestCase):
         for i in (1, 2, 3, 4):
             seeded.add_imported_child(ROOT, PARTS[i].lower())
         seeded.downloaded_file_names.add(ROOT)
+        seed_owned(seeded, ROOT, is_dir=True)
         self.persist = ControllerPersist.from_str(seeded.to_str())
 
         self.controller = Controller(
@@ -464,6 +467,9 @@ class TestPendingNoticeLifecycle(BaseImportCreditTestCase):
         self.assertEqual(_lower(1, 3, 4), self._credited())
         self._fire()
         self.mock_file_op_manager.delete_local.assert_not_called()
+        # The coverage guard is what refused: part 2 of the new copy is missing.
+        self.assertTrue([m for m in self._messages("info")
+                         if "partial import" in m and "3 of 4" in m])
 
     def test_pending_notice_revalidated_against_current_model_rejects_new_ambiguity(self):
         self._put(_transferring_pack(done=(1,)))
