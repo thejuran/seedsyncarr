@@ -142,7 +142,7 @@ class TestFileOperationManager(unittest.TestCase):
         )
         manager.extract(mock_file)
 
-        mock_extract.extract.assert_called_once_with(mock_file)
+        mock_extract.extract.assert_called_once_with(mock_file, ownership_id=None, seq=1)
 
     @patch('controller.file_operation_manager.ExtractProcess')
     def test_pop_extract_statuses_delegates_to_extract_process(self, mock_extract_class):

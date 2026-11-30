@@ -1,11 +1,24 @@
+import os
 import threading
-from typing import List, Optional, Callable
+from typing import Callable, Dict, List, Optional, Tuple
 
 from common import Context, MultiprocessingLogger, AppOneShotProcess, sanitize_log_value
 from model import ModelFile
 from .extract import ExtractProcess, ExtractStatus
 from .delete import DeleteLocalProcess, DeleteRemoteProcess
 from .root_reservation import RootReservation
+
+# Bound on the extraction request table; a further request is refused, not
+# tracked.
+_MAX_OPEN_EXTRACTIONS = 1000
+
+# Extraction scope: where SeedSyncarr's extractor can write relative to the
+# release folders in the downloads folder (see
+# FileOperationManager._extraction_scope).
+_SCOPE_SAME = "same"
+_SCOPE_DISJOINT = "disjoint"
+_SCOPE_OVERLAP = "overlap"
+
 
 class CommandProcessWrapper:
     """
@@ -95,6 +108,24 @@ class FileOperationManager:
         )
         self.__extract_process.set_multiprocessing_logger(mp_logger)
 
+        # Extraction requests, read by the auto-delete Timer thread through
+        # is_extraction_pending. In-process only, never persisted: the extract
+        # process is a child of this process, so no extraction survives a
+        # restart. __extract_lock is a leaf: no logging, callback or other
+        # lock while it is held.
+        self.__extract_lock = threading.Lock()
+        self.__extract_seq = 0
+        # request number -> (root name, can publish outside its own folder)
+        self.__extract_open: Dict[int, Tuple[str, bool]] = {}
+        # requests accepted but held back until no other root is reserved
+        self.__extract_parked: List[Tuple[int, ModelFile, Optional[str]]] = []
+        self.__extract_scope, scope_unknown = FileOperationManager._extraction_scope(context.config)
+        if scope_unknown:
+            self.logger.warning(
+                "The relation between the extraction folder and the downloads folder could not be "
+                "established; pruning waits while any extraction is queued or running"
+            )
+
         # Track active extracting files
         self.__active_extracting_file_names: List[str] = []
 
@@ -104,6 +135,83 @@ class FileOperationManager:
         self.__processes_lock = threading.Lock()
 
         self.__started = False
+
+    @staticmethod
+    def _extraction_scope(config) -> Tuple[str, bool]:
+        """
+        Decide where the extractor can write relative to the release folders.
+
+        Returns (scope, unknown): scope is _SCOPE_SAME, _SCOPE_DISJOINT or
+        _SCOPE_OVERLAP; unknown is True when the scope is OVERLAP because the
+        relation of the two folders could not be established (as opposed to
+        one folder lying inside the other by path). Never raises.
+
+        Everything the extractor writes, its staging tree included, is under
+        the extraction folder (see ExtractDispatch). SAME: a directory item's
+        extraction stays inside its own release folder; a single-file archive
+        is published into the downloads folder root and can merge into
+        another release's folder. DISJOINT: nothing it writes is under the
+        downloads folder, so no other release needs to wait for it. OVERLAP:
+        one folder contains the other, or the relation could not be
+        established; every extraction is treated as able to write into every
+        release folder (fail closed).
+
+        The comparison is made at start-up, the same moment the extract
+        process is given its output folder, on the resolved configured paths
+        and on their device and inode (D-26). Equal device and inode means the
+        same directory under two names and is treated as one folder. It does
+        not prove the opposite: two different directories can still share
+        part of their trees through nested mounts that are not visible on
+        either path's chain of parents, and that case is not detected
+        (T-131-84, documented in SECURITY.md). A symlink placed inside a
+        separate extraction folder that points into the downloads folder is
+        not this function's concern: the extractor refuses a task whose
+        staging or output directory resolves outside the extraction folder,
+        before it reads the archive and again before it publishes. What is
+        left there is a link swapped in between the extractor's check and its
+        write. Neither DISJOINT nor the pending mark closes that: pausing
+        pruning does not stop an extraction from writing outside its intended
+        destination.
+        """
+        try:
+            flag = config.controller.use_local_path_as_extract_path
+            if flag is True:
+                return _SCOPE_SAME, False
+            if flag is not False:
+                return _SCOPE_OVERLAP, True
+            extract_path = config.controller.extract_path
+            local_path = config.lftp.local_path
+            if not isinstance(extract_path, str) or not extract_path:
+                return _SCOPE_OVERLAP, True
+            if not isinstance(local_path, str) or not local_path:
+                return _SCOPE_OVERLAP, True
+            a = os.path.realpath(extract_path)
+            b = os.path.realpath(local_path)
+            if a == b:
+                return _SCOPE_SAME, False
+            if not os.path.isdir(a) or not os.path.isdir(b):
+                return _SCOPE_OVERLAP, True
+            if os.path.samefile(a, b):
+                return _SCOPE_SAME, False
+            if os.path.commonpath([a, b]) in (a, b):
+                return _SCOPE_OVERLAP, False
+            if FileOperationManager._ancestor_is(a, b) or FileOperationManager._ancestor_is(b, a):
+                return _SCOPE_OVERLAP, True
+            return _SCOPE_DISJOINT, False
+        except Exception:
+            return _SCOPE_OVERLAP, True
+
+    @staticmethod
+    def _ancestor_is(path: str, other: str) -> bool:
+        """True when a strict ancestor directory of ``path`` is the same directory as ``other``."""
+        current = path
+        while True:
+            parent = os.path.dirname(current)
+            if parent == current:
+                return False
+            if os.path.samefile(parent, other):
+                return True
+            current = parent
 
     def start(self) -> None:
         """
@@ -143,17 +251,163 @@ class FileOperationManager:
         self.logger.debug("Stopping file operation manager")
         self.__extract_process.terminate()
         self.__extract_process.join()
+        with self.__extract_lock:
+            self.__extract_open.clear()
+            self.__extract_parked.clear()
         self.__started = False
         self.logger.debug("File operation manager stopped")
 
-    def extract(self, file: ModelFile) -> None:
+    def extract(self,
+                file: ModelFile,
+                ownership_id: Optional[str] = None,
+                others_busy: Optional[Callable[[], bool]] = None) -> bool:
         """
-        Queue a file for extraction.
+        Queue a file for extraction and register the request.
+
+        The caller holds the item's root reservation. The request is
+        registered (step 1) before the probe is evaluated (step 2); the
+        auto-delete Timer takes its reservation before it reads
+        is_extraction_pending. Each side sets its own mark first and looks at
+        the other's second, so a deletion decision and an extraction that
+        could write into the same folder cannot both go ahead.
+
+        A single-file archive extracted into the downloads folder is
+        published into that folder's root and can merge into another
+        release's folder, which is why it blocks every Timer and waits for
+        every other reservation; so does every extraction when the
+        extraction folder overlaps the downloads folder or its relation to it
+        is unknown. With a separate extraction tree nothing is written into
+        any release folder, so only the item's own mark is set and nothing is
+        held back: a blanket hold would pause every release for as long as
+        any extraction is queued.
 
         Args:
             file: The model file to extract
+            ownership_id: The item's ownership record id, bound to the outputs
+            others_busy: Probe returning True while another root is reserved;
+                an extraction that can publish outside its own folder is held
+                back while it is True and sent by submit_parked_extractions
+
+        Returns:
+            True when the request was accepted (sent or held back), False when
+            the request table is full and nothing was stored.
+
+        Raises:
+            Whatever the extract process raises when the request is sent; the
+            request is then removed from the table.
         """
-        self.__extract_process.extract(file)
+        # Step 1: register the request
+        with self.__extract_lock:
+            full = len(self.__extract_open) >= _MAX_OPEN_EXTRACTIONS
+            if not full:
+                self.__extract_seq += 1
+                seq = self.__extract_seq
+                if self.__extract_scope == _SCOPE_SAME:
+                    outside = not file.is_dir
+                elif self.__extract_scope == _SCOPE_DISJOINT:
+                    outside = False
+                else:
+                    outside = True
+                self.__extract_open[seq] = (file.name, outside)
+        if full:
+            self.logger.warning(
+                "Extraction of '{}' refused: {} extractions are already pending".format(
+                    sanitize_log_value(file.name), _MAX_OPEN_EXTRACTIONS
+                )
+            )
+            return False
+
+        # Step 2: hold back an extraction that can reach other release
+        # folders while any other root is reserved
+        if outside and others_busy is not None and others_busy():
+            with self.__extract_lock:
+                self.__extract_parked.append((seq, file, ownership_id))
+            self.logger.info(
+                "Extraction of '{}' held back until no other item is being queued or deleted".format(
+                    sanitize_log_value(file.name)
+                )
+            )
+            return True
+
+        # Step 3: send
+        try:
+            self.__extract_process.extract(file, ownership_id=ownership_id, seq=seq)
+        except Exception:
+            with self.__extract_lock:
+                self.__extract_open.pop(seq, None)
+            raise
+        return True
+
+    def submit_parked_extractions(self, others_busy: Callable[[], bool]) -> int:
+        """
+        Send the extractions that were held back, once no other root is reserved.
+
+        Called once per controller cycle, right after finished deletions have
+        released their reservations. The requests were registered when they
+        were accepted, so every Timer has been deferring since then and none
+        can start between this probe and the send.
+
+        Returns:
+            How many held-back extractions were sent.
+        """
+        with self.__extract_lock:
+            if not self.__extract_parked:
+                return 0
+        if others_busy():
+            return 0
+        with self.__extract_lock:
+            parked = self.__extract_parked
+            self.__extract_parked = []
+        sent = 0
+        for seq, file, ownership_id in parked:
+            try:
+                self.__extract_process.extract(file, ownership_id=ownership_id, seq=seq)
+                sent += 1
+            except Exception as e:
+                with self.__extract_lock:
+                    self.__extract_open.pop(seq, None)
+                self.logger.warning(
+                    "Held-back extraction of '{}' could not be sent: {}".format(
+                        sanitize_log_value(file.name), type(e).__name__
+                    )
+                )
+        return sent
+
+    def mark_extraction_results_applied(self, results) -> None:
+        """
+        Close the requests whose completions have been handed to the ownership record.
+
+        Called by the model pipeline after it has handed the results to the
+        ownership record. This, and not the status listing, is what ends a
+        completed request: the extract process drops a task from its listing
+        before it reports the completion, and the two travel on separate
+        queues, so "no longer listed" can arrive first.
+        """
+        if not isinstance(results, list):
+            return
+        with self.__extract_lock:
+            for result in results:
+                seq = getattr(result, "seq", None)
+                if isinstance(seq, int) and not isinstance(seq, bool):
+                    self.__extract_open.pop(seq, None)
+
+    def is_extraction_pending(self, name: str) -> bool:
+        """
+        True while an open extraction request can write into ``name``'s folder.
+
+        True from the moment an EXTRACT command was accepted until that
+        request's outcome has been received and, for a completion, applied to
+        the ownership record; for an extraction that can publish outside its
+        own folder, True for every name. Does not depend on the model or on
+        the status listing. If the extract process stops reporting, the
+        affected items stay pending; pruning of them defers until its re-arm
+        budget is used up and is then parked by the controller until the
+        request closes or the app stops, which leaves the files in place (the
+        safe direction).
+        """
+        with self.__extract_lock:
+            return any(open_name == name or outside
+                       for open_name, outside in self.__extract_open.values())
 
     def pop_extract_statuses(self) -> Optional[object]:
         """
@@ -194,6 +448,14 @@ class FileOperationManager:
                 s.name for s in extract_statuses.statuses
                 if s.state == ExtractStatus.State.EXTRACTING
             ]
+        # Requests that will never produce a completion (failed, rejected,
+        # ignored as a duplicate of a queued task).
+        closed = self.__extract_process.pop_closed()
+        if isinstance(closed, list):
+            with self.__extract_lock:
+                for seq in closed:
+                    if isinstance(seq, int) and not isinstance(seq, bool):
+                        self.__extract_open.pop(seq, None)
 
     def __launch_and_track(self, wrapper: CommandProcessWrapper) -> None:
         """
