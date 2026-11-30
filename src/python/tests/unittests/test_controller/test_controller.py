@@ -373,6 +373,13 @@ class TestAutoDeleteLogSanitization(unittest.TestCase):
         c._Controller__model = MagicMock()
         c._Controller__model_lock = threading.Lock()
         c._Controller__persist = MagicMock()
+        # The delete path is incidental here (direct schedule, feature-disabled
+        # skip, exit cancel): give the persist's ownership reads real answers
+        # (no record anywhere) instead of truthy MagicMocks.
+        c._Controller__persist.ownership_states.return_value = {}
+        c._Controller__persist.ownership_id.return_value = None
+        c._Controller__persist.ownership_get.return_value = None
+        c._Controller__persist.legacy_upgrade = False
         c._Controller__file_op_manager = MagicMock()
         c._Controller__file_op_manager.is_extraction_pending.return_value = False
 
