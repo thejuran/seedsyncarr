@@ -57,6 +57,7 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
 **CI gate (every phase):** full Python suite green AND whole-tree `ruff check src/python/` clean (CI runs ruff as a separate gate from pytest, so build-verify must run it on the whole tree, not just touched files); Python `fail_under` ≥ 88 holds; every targeted regression shown to fail before its fix and pass after.
 
 - [ ] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion (17/21 plans executed; plans 01–11 executed 2026-11-29; gap-closure plans 12–17 executed 2026-11-30 after the owner rulings on review SA-01 and WR-01..03; re-verification 2026-11-30 gaps_found: folder form of SA-01; gap-closure plans 18 and 19 planned 2026-11-30 after owner decision D-28, not yet executed; plans 20 and 21 SUPERSEDED by owner decision D-30 and not executed, so the guarantee of owner decision D-29 stays open in this phase and is carried by a separate staging-based ownership phase that blocks the 1.8.2 tag; PR CI pending)
+- [ ] **Phase 131.1: Staging-based transfer ownership** (INSERTED) - Completion records only files SeedSyncarr wrote: transfers land in a private staging folder and SeedSyncarr publishes them into the downloads folder, recording identity at the move (owner decisions D-29, D-30); blocks the 1.8.2 tag
 - [ ] **Phase 132: Arr-Compatible Webhook Authentication** - Sonarr/Radarr can authenticate import webhooks with credentials they can send, alongside the existing body HMAC, with clear setup and rejection messages
 - [ ] **Phase 133: Startup Failure Visibility** - A web server that cannot start (for example port 8800 in use) says so in the app log and the app shuts down in an orderly way
 - [ ] **Phase 134: Release 1.8.2** - Release gate on the exact image digest, publication with the upgrade notice, and NAS production deploy pinned to that digest
@@ -152,6 +153,26 @@ Plans:
 - [ ] 131-20-PLAN.md — SUPERSEDED (D-30, not executed): periods in which SeedSyncarr was transferring a release, stored on ownership records as write evidence. Timestamps cannot establish who wrote a file
 - [ ] 131-21-PLAN.md — SUPERSEDED (D-30, not executed): completion records a file only with change-time evidence. The guarantee it aimed at (owner decision D-29: keeping a claim never authorizes deleting files added later) is not delivered in this phase
 
+### Phase 131.1: Staging-based transfer ownership (INSERTED)
+
+**Goal**: Completion records only files SeedSyncarr itself wrote: lftp transfers into a private staging folder and SeedSyncarr moves finished files into the downloads folder, recording each file's identity at that move, so keeping a claim never authorizes deleting files added later (owner decisions D-29, D-30)
+**Depends on**: Phase 131 (ownership records, folder-claim voiding, completion after lftp release)
+**Requirements**: PRUNE-02 (completes the "never pruned" guarantee left open by Phase 131 under D-30); further requirement IDs to be set at discuss-phase
+**Success Criteria** (draft, owner-scoped 2026-11-30; refined at /bm:discuss-phase 131.1):
+
+  1. A file placed by hand or by another tool in the downloads folder, at any time (before, during or after a transfer, while SeedSyncarr is stopped, or into a release folder SeedSyncarr has claimed), is never recorded as transferred and never pruned
+  2. Interrupted transfers: a transfer stopped, failed or killed mid-way resumes from staging (no re-download of finished data where lftp can resume) and nothing partial is published into the downloads folder
+  3. Restarts: ownership and staging state survive a restart or crash at any point, including mid-publication; a half-published release is either completed or left unowned, never recorded from unverified files
+  4. Destination collisions: when a file already exists at the destination name, SeedSyncarr never overwrites it and never records it; the collision is logged and the release is left for the owner
+  5. Ownership persistence during publication: a file's ownership is recorded durably as part of moving it into place, so no window exists in which a published file is unrecorded-but-claimed or recorded-but-not-SeedSyncarr's
+  6. Regression guard (PRUNE-07): normal, resumed and extracted releases are still pruned after import and the safety delay; Sonarr/Radarr still import from the downloads folder
+  7. SECURITY.md residual 1 open issue is closed and the text says what the code does, no more
+
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /bm:discuss-phase 131.1, then /bm:plan-phase 131.1)
+
 ### Phase 132: Arr-Compatible Webhook Authentication
 
 **Goal**: The user can secure import webhooks with credentials entered in Sonarr's and Radarr's own webhook connection settings, while existing body-HMAC setups keep working unchanged
@@ -184,7 +205,7 @@ Plans:
 ### Phase 134: Release 1.8.2
 
 **Goal**: 1.8.2 passes its release gate on the exact release image digest and is running on NAS production, pinned to that digest
-**Depends on**: Phases 131, 132, 133 (all milestone work complete)
+**Depends on**: Phases 131, 131.1, 132, 133 (all milestone work complete; Phase 131.1 staging-based ownership is a 1.8.2 release blocker, owner decision D-30)
 **Requirements**: REL-09, REL-10
 **Success Criteria** (what must be TRUE):
 

@@ -3,7 +3,7 @@ phase: 131
 reviewers: [codex]
 reviewed_at: 2026-11-29T21:57:37Z
 plans_reviewed: [131-01-PLAN.md, 131-02-PLAN.md, 131-03-PLAN.md, 131-04-PLAN.md, 131-05-PLAN.md, 131-06-PLAN.md, 131-07-PLAN.md, 131-08-PLAN.md, 131-12-PLAN.md, 131-13-PLAN.md, 131-14-PLAN.md, 131-15-PLAN.md, 131-16-PLAN.md, 131-17-PLAN.md, 131-18-PLAN.md, 131-19-PLAN.md, 131-20-PLAN.md, 131-21-PLAN.md]
-round: 9
+round: 10
 ---
 
 # Cross-AI Plan Review — Phase 131
@@ -795,3 +795,30 @@ No new authorship blocker is raised: its deferral and tag gate are accurately st
 ### Risk Assessment
 
 **MEDIUM** — the scoped plans address the reviewed folder defect without an identified new deletion path, but implementation verification and NAS evidence remain pending. The separately deferred D-29 gap remains unresolved and blocks the 1.8.2 tag.
+
+## Gap Codex Review — Round 8 (scoped: text fix-up diff 5f026a3c..1b064449 of 131-18/131-19)
+
+### Summary
+
+Reviewed only the requested diff, with the cited code and decisions as context. The revised SECURITY.md completion wording is accurate. One new LOW clarification issue; no HIGH or MEDIUM concerns. No files modified or tests run.
+
+### Round-7 resolution
+
+- **LOW resolved:** Residual 1 now limits completion records to matching release paths, consistent with `_transferred_rel_paths` and `mark_complete`, without implying authorship.
+- **Suggestion addressed:** “See 6 for one exception” qualifies claim retention with the walk-budget exception.
+- Verification greps match the prescribed text and contain no `.*`.
+- No edit describes D-29 as closed or contradicts D-30. Its staging-phase requirement and 1.8.2 tag blocker remain explicit. The test clarification preserves D-28’s disk-probe authority.
+
+### New concerns
+
+**LOW — [131-18-PLAN.md:297](/Users/julianamacbook/seedsyncarr/.planning/phases/131-prune-only-transferred-files/131-18-PLAN.md:297): contradictory entry-budget boundary.**
+
+The existing instruction declares exhaustion when the count **exceeds** the limit; the added sentence prohibits reading another entry once the count is **used up**. With a limit of three, distinguishing exactly three entries from four requires attempting another iterator read. Stopping at three could incorrectly reject the explicitly required three-entry FRESH case.
+
+Clarify that an overflow-detection read is allowed, but the over-budget entry is not inspected and traversal then stops. Continuing after depth exhaustion while entry budget remains is otherwise consistent.
+
+### Risk Assessment
+
+**LOW for this diff; MEDIUM overall remains unchanged.** The documentation correction resolves round 7’s precision issue. Implementation and NAS verification remain pending, and the separately deferred D-29 authorship gap still blocks the release tag.
+
+**Orchestrator resolution:** the LOW entry-budget boundary was fixed inline in 131-18 Task 3 (an overflow-detection read is allowed; the over-budget entry is not inspected; a folder with exactly the limit of entries is fully inspected).

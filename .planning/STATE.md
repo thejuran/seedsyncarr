@@ -2,16 +2,16 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Phase 131 re-verified: gaps_found (1 blocking: folder form of SA-01); awaiting owner fix-or-accept; draft PR #159 open; not merged"
-stopped_at: "Phase 131 gap closure executed and re-verified (gaps_found); next /bm:plan-phase 131 --gaps or owner accepts as residual"
-last_updated: "2026-11-30T16:56:38Z"
-last_activity: 2026-11-30 -- Phase 131 gap closure executed; code review (0 critical, 1 warning) and re-verification (gaps_found)
+status: "Phase 131 gap plans 18–19 planned and reviewed (D-28); 20–21 superseded (D-30); Phase 131.1 staging-based ownership inserted as 1.8.2 blocker; draft PR #159 open; not merged"
+stopped_at: "Phase 131 gap plans 18–19 planned, checker passed + Codex rounds 5–8; next /bm:execute-phase 131 --gaps-only"
+last_updated: "2026-11-30T18:02:49Z"
+last_activity: 2026-11-30 -- Phase 131 gap plans 18–19 planned (D-28); 20–21 superseded (D-30); Phase 131.1 inserted
 progress:
-  total_phases: 5
+  total_phases: 6
   completed_phases: 0
-  total_plans: 17
+  total_plans: 21
   completed_plans: 17
-  percent: 100
+  percent: 81
 ---
 
 # Project State
@@ -26,9 +26,9 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 131 (prune-only-transferred-files) — VERIFYING
-Plan: 17 of 17 complete
-Status: Phase 131 gap closure executed (12–17); SA-01 single-file, WR-01..03 closed. Re-verification gaps_found: an empty release folder left by an abandoned folder transfer keeps the claim, so hand-placed files later copied into it can be pruned (PRUNE-02 reopened). New review WR-01 (prune retry budget vs long remote scan interval; no wrong deletion). Local suite 2532 pass / 62 skip, ruff clean; PR #159 CI not yet run at HEAD. Not merged or deployed.
-Last activity: 2026-11-30 -- Phase 131 gap closure executed and re-verified (gaps_found)
+Plan: 17 of 21 executed; 131-18, 131-19 to execute; 131-20, 131-21 superseded (D-30, not executed)
+Status: Phase 131 re-verification found the folder form of SA-01 (PRUNE-02 reopened). Owner D-28: void abandoned folder claims holding no bytes (empty sub-folders and empty lftp leftovers count as empty; a 0-byte ordinary file is content). Owner D-29/D-30: completion must record only files SeedSyncarr wrote; timestamps cannot prove authorship, so plans 20–21 are superseded and Phase 131.1 (staging-based ownership) carries it and blocks 1.8.2. Gap plans 18–19 planned; checker passed; Codex rounds 5–8 recorded. Draft PR #159 open; not merged or deployed.
+Last activity: 2026-11-30 -- Phase 131 gap plans 18–19 planned; Phase 131.1 inserted
 
 ## Accumulated Context
 
@@ -68,6 +68,7 @@ Last activity: 2026-11-30 -- Phase 131 gap closure executed and re-verified (gap
 - 2026-10-14: Expanded Phase 119 (owner-approved) with two Done-group incident fixes, each with separate plans and tests: (4) prevent incomplete-file imports — size/mtime are supporting evidence only, reliable arr-queue release identification, absence from queue is not completion, arr unavailable → visible hold/retry never unsafe copy, unverified copy unavailable for import until checks pass; (5) persist per-episode import credit for complete episodes while siblings transfer, whole-folder delete still gated on completion + full video coverage, restart recovery tested, ambiguous-filename protections retained. Diagnosis: `.planning/debug/done-group-no-auto-delete.md`. 999.1 stays separate.
 - 2026-10-09: Added Phase 119, Safety Follow-ups and 1.7.5 Release, as the opening phase of the next Reliability milestone. Promotes 999.2 and 999.3 and includes the PyPI packaging repair. Release 1.7.5 before executing later reliability phases; no separate patch milestone. Detailed milestone initialization and plans remain pending.
 - Phase 119.1 inserted after Phase 119: Startup log secrets fix and 1.7.6 release; supersedes the held 119-11 1.7.5 deploy (owner decision 2026-10-15) (URGENT)
+- Phase 131.1 inserted after Phase 131: Staging-based transfer ownership: completion records only files SeedSyncarr wrote (owner decisions D-29/D-30); blocks the 1.8.2 tag (URGENT)
 
 ### Decisions
 
@@ -245,7 +246,9 @@ Earlier context: Reliability follows at Phase 121. Owner rotates credentials on 
 
 ## Operator Next Steps
 
-- Decide Phase 131 re-verification gap (folder form of SA-01): fix via /bm:plan-phase 131 --gaps, or accept as a documented residual
+- Execute Phase 131 gap plans 18–19: /bm:execute-phase 131 --gaps-only, then re-verify
+- Then Phase 131.1 (staging-based transfer ownership, 1.8.2 blocker): /bm:discuss-phase 131.1
+- Before the 1.8.2 tag: NAS check that a folder transfer stopped before writing leaves only empty folders and empty lftp temp/status files, and its claim is dropped (Phase 134 criterion 5)
 - Before the 1.8.2 tag: NAS walkthrough of a large, segmented single-file transfer with stop and resume must pass (no lftp temporary or status file left next to the finished file, the transfer verified complete, the item pruned after import, the claim not dropped). Source: 131-VALIDATION.md, gap-closure walkthrough list.
 - Review and approve the v1.8.2 roadmap (Phases 131–134)
 - Then start Phase 131 (Prune Only Transferred Files) with /bm:discuss-phase 131
