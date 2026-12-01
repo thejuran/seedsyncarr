@@ -253,7 +253,7 @@ Plans:
 
 **Wave 17** *(gap closure; blocked on Wave 16 completion)*
 
-- [ ] 131.1-31-PLAN.md — Review warning WR-01 (owner ruling 2026-12-01): a missing staging folder is a failed staged scan, not an empty one, and a staging folder that cannot be read keeps its last listing, so a finished release waiting to be moved stays Syncing and is not queued again when the share is back
+- [ ] 131.1-31-PLAN.md — Review warning WR-01 (owner ruling 2026-12-01): the automatic queue waits for a fresh staged scan before it queues a transfer recorded in staging, a missing staging folder is a failed staged scan and a staging folder that cannot be read is reported as unread, so a finished release waiting to be moved is not queued again after an outage, a restart or the end of its job
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
