@@ -3,13 +3,13 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: gaps_found
-stopped_at: "Phase 131.1 gap closure plans revised after plan check and Codex review round 1 (plans 25-29, waves 13-15; owner decision D-55 recorded; re-check pending; D-55 refusal wording awaits owner sign-off); next /bm:execute-phase 131.1 --gaps-only once the re-check passes"
-last_updated: "2026-12-01T04:13:49.000Z"
-last_activity: 2026-12-01 -- Phase 131.1 gap-closure plans revised (plans 25-29, owner decision D-55)
+stopped_at: "Phase 131.1 gap closure plans revised after plan check and Codex review round 2 (plans 25-30, waves 13-16; owner decision D-55 recorded; re-check pending; D-55 refusal and log wording and the open limits await owner sign-off); next /bm:execute-phase 131.1 --gaps-only once the re-check passes"
+last_updated: "2026-12-01T04:41:35.000Z"
+last_activity: 2026-12-01 -- Phase 131.1 gap-closure plans revised, round 2 (plans 25-30, owner decision D-55)
 progress:
   total_phases: 6
   completed_phases: 1
-  total_plans: 50
+  total_plans: 51
   completed_plans: 21
   percent: 17
 ---
@@ -26,13 +26,15 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 131.1 (staging-based-transfer-ownership) — GAPS FOUND
-Plan: 24 of 29 executed (gap-closure plans 25-29 planned, not executed)
+Plan: 24 of 30 executed (gap-closure plans 25-30 planned, not executed)
 Status: Phase 131.1 executed 2026-12-01 on branch gsd/phase-131.1-staging-based-transfer-ownership (stacked on the unmerged Phase 131 branch). Local gates green (Python 3199 passed / 62 rar skips; ruff clean; Angular 760/760; Linux arm64 image 3287 passed). Code review: 1 blocker (CR-01), 6 warnings, SA-01..SA-04 set aside for owner ruling. Verification gaps_found 8/9: CR-01 confirmed by reproduction — a present-but-empty downloads folder (locked share / unmounted volume) retires every staged record at startup and after two idle checks; nothing deleted or wrongly pruned, but Held items, resume state and ownership of moved releases are lost. Verifier recommends folding WR-03 (staged scanner fatal on race/permission error) and WR-05 (every 409 shown as collision) into the gap plan.
-Last activity: 2026-12-01 -- Phase 131.1 gap-closure plans revised (plans 25-29, owner decision D-55)
+Last activity: 2026-12-01 -- Phase 131.1 gap-closure plans revised, round 2 (plans 25-30, owner decision D-55)
 
 ## Accumulated Context
 
 ### Roadmap Evolution
+
+- 2026-12-01: Phase 131.1 gap-closure plans revised a second time after bm-plan-checker and Codex review round 2 (checker 2 blockers, 6 warnings, 1 info; Codex 1 HIGH, 4 MEDIUM, 2 LOW). No new owner decision; all changes are within D-55. Plan 29 no longer checks the disk and then creates: while any transfer is recorded in staging, no code path may create the staging folder, each works on one opened folder chain, and tests swap the downloads folder for an empty stand-in immediately before each of them; a new staging folder is synced to disk before the first record is saved, and a failed sync refuses the transfer. Plan 29's automatic-queue task and the controller-level tests moved to the new plan 131.1-30 (wave 15); the gate 131.1-28 moves to wave 16 and depends on 30. Plan 30 also tests Delete staged copy through the real command on a stand-in (accepted for a kept partial and ends the pause; refused for a release that was being moved, whose pause ends only when the staging folder is back) and the retry wait across a pause (resume is automatic, within the normal retry wait, not always in the first cycle). Plan 25 names five existing claim-only tests whose set-up gets a staging folder (found by a trial run of the planned behaviour against the phase test modules). Plan 28 writes the limits that remain outside the cases SECURITY.md calls accepted and lists them for the owner. Open for the owner: the D-55 refusal and log wording, the sentences for SECURITY.md and the documentation, and seven open limits. Nothing implemented.
 
 - 2026-12-01: Phase 131.1 gap-closure plans revised after bm-plan-checker and Codex review round 1 (1 blocker, 3 warnings; Codex 2 HIGH, 4 MEDIUM, 1 LOW). Owner decision D-55 recorded in 131.1-CONTEXT.md: while the staging folder is missing and transfers are recorded in it, no transfer is started and the folder is never created; auto-queue skips with one log line, manual queue refused with a plain message; transfers resume when the folder is back. New plan 131.1-29 (wave 14) implements D-55 (queue refusal, postponed safe-move check, auto-queue pause, staging folder made before a new record is saved); the gate 131.1-28 moves to wave 15 and depends on 25, 26, 27 and 29. Plan 25 also guards the publication attempt and logs one startup warning; plan 27 requires code and reason to agree and carries the D-55 message; plan 26 covers errors while the staging folder listing is read. Owner approved the three "busy" messages of plan 27 as written. The D-55 refusal and log wording is proposed, not yet approved. Nothing implemented.
 
@@ -254,7 +256,7 @@ Earlier context: Reliability follows at Phase 121. Owner rotates credentials on 
 
 ## Operator Next Steps
 
-- Phase 131.1 gap closure: re-run the plan checker and the Codex review on the revised plans 25-29; owner sign-off on the proposed D-55 wording (refusal toast, server refusal sentence, two auto-queue log lines); then /clear and /bm:execute-phase 131.1 --gaps-only (plans 25-29, waves 13-15)
+- Phase 131.1 gap closure: re-run the plan checker and the Codex review on the revised plans 25-30; owner sign-off on the proposed D-55 wording (refusal toast, server refusal sentence, two auto-queue log lines) and a ruling on the open limits plan 28 will list; then /clear and /bm:execute-phase 131.1 --gaps-only (plans 25-30, waves 13-16)
 - Phase 131 re-verification still needs Linux PR CI at HEAD and the two carried owner rulings (WR-01 routing, wall-clock scan stamps)
 - Before the 1.8.2 tag: NAS walkthrough of Phase 131.1 — stop/resume of a folder and a single-file transfer resumes from staging with no re-download of finished data; a hand-placed copy is never pruned (131.1-VALIDATION.md manual checks; joins Phase 134 gates)
 - Before the 1.8.2 tag: NAS check that a folder transfer stopped before writing leaves only empty folders and empty lftp temp/status files, and its claim is dropped (Phase 134 criterion 5)
