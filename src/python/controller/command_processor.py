@@ -8,8 +8,9 @@ from .transfer_ownership import ClaimResult
 
 class CommandProcessor:
     """
-    Handles command dispatch for the four command-handler actions:
-    QUEUE, STOP, EXTRACT, DELETE_LOCAL, DELETE_REMOTE.
+    Handles command dispatch for the command-handler actions:
+    QUEUE, STOP, EXTRACT, DELETE_LOCAL, DELETE_REMOTE, DELETE_STAGED and
+    DISMISS_NOTICE.
 
     Responsible for:
     - Routing a command to the correct _handle_* method via handle()
@@ -29,9 +30,13 @@ class CommandProcessor:
     lftp.queue; EXTRACT holds it while the request is registered with
     FileOperationManager.extract; DELETE_LOCAL transfers it to
     FileOperationManager.delete_local, which keeps it until the deletion child
-    exits, so it outlives the handler. A held root is refused with 409 for a
-    USER command and skipped quietly for an AUTO one. The injected managers
-    are themselves thread-safe.
+    exits, so it outlives the handler. DELETE_STAGED takes it ("delete_staged"),
+    asks lftp for its job list inside it and hands it to
+    FileOperationManager.delete_staged, which keeps it until the child exits.
+    DISMISS_NOTICE holds it ("dismiss_notice") while the notice record is
+    removed and saved. A held root is refused with 409 for a USER command and
+    skipped quietly for an AUTO one. The injected managers are themselves
+    thread-safe.
 
     Ordering: Controller.__process_commands drains every pending command
     against the ModelFile frozen at the last model build, before the model is
@@ -111,6 +116,10 @@ class CommandProcessor:
             return self._handle_extract(file, command)
         elif action_name in ('DELETE_LOCAL', 'DELETE_REMOTE'):
             return self._handle_delete(file, command)
+        elif action_name == 'DELETE_STAGED':
+            return self._handle_delete_staged(file, command)
+        elif action_name == 'DISMISS_NOTICE':
+            return self._handle_dismiss_notice(file, command)
         else:
             self.logger.warning(
                 "Unknown action '{}' for file {}".format(
@@ -190,6 +199,20 @@ class CommandProcessor:
             ), 409
 
         with reservation:
+            # While a support check or a move has shown that finished
+            # downloads cannot be safely moved into the downloads folder, no
+            # new transfer starts. Nothing is claimed and nothing is asked of
+            # lftp, so the item stays retryable. "unknown" (not yet checked)
+            # is not refused here.
+            if self.__ownership.safe_publish_status == "unavailable":
+                if is_auto:
+                    self.__ownership.log_once(
+                        file.name, "publish_unavailable",
+                        "Skipping auto-queue of '{}': safe move into the downloads folder is "
+                        "not available".format(sanitize_log_value(file.name)))
+                    return True, None, None
+                return False, ("New transfers are paused: finished downloads cannot be safely "
+                               "moved into the downloads folder"), 503
             # Completion re-check at execution time, taken while the root is
             # reserved so no deletion can interleave between "proven" and
             # "submitted". verdict() never waits on an arr: while a fetch is in
@@ -308,6 +331,15 @@ class CommandProcessor:
         Handle EXTRACT command action.
         Returns (success, error_message, error_code) tuple.
         """
+        # Decided from the ownership record, whatever the row's state or sizes
+        # show: an unverified copy is not SeedSyncarr's to extract, and a
+        # transfer that lives in staging has nothing in the downloads folder.
+        phase = self.__ownership.phase(file.name)
+        if phase == "unverified":
+            return False, ("'{}' could not be confirmed as written by SeedSyncarr and cannot be "
+                           "extracted").format(command.filename), 409
+        if phase in ("transferring", "publishing"):
+            return False, "'{}' is not in the downloads folder yet".format(command.filename), 409
         # Note: We don't check the is_extractable flag because it's just a guess
         if file.state not in (
                 ModelFile.State.DEFAULT,
@@ -357,6 +389,17 @@ class CommandProcessor:
         avoid importing Controller.Command.Action (circular-import risk).
         """
         if command.action.name == 'DELETE_LOCAL':
+            # Decided from the ownership record before the row's state: an
+            # unverified copy may be someone else's, and a transfer that lives
+            # in staging means anything of that name in the downloads folder
+            # is not its copy (a collision destination, for instance).
+            phase = self.__ownership.phase(file.name)
+            if phase == "unverified":
+                return False, ("'{}' could not be confirmed as written by SeedSyncarr; dismiss the notice, "
+                               "then remove the copy yourself if you want it gone").format(command.filename), 409
+            if phase in ("transferring", "publishing"):
+                return False, "'{}' has only a staged copy; use Delete staged copy".format(
+                    command.filename), 409
             if file.state not in (
                 ModelFile.State.DEFAULT,
                 ModelFile.State.DOWNLOADED,
@@ -417,3 +460,98 @@ class CommandProcessor:
                 return True, None, None
 
         return False, "Unknown delete action", 500
+
+    def _handle_delete_staged(self, file: ModelFile, command) -> Tuple[bool, Optional[str], Optional[int]]:
+        """
+        Handle DELETE_STAGED: delete the staged copy of this item's own transfer.
+
+        The file-operation manager gets the record id, never the name, so the
+        path is derived from the record alone and a same-named item in the
+        downloads folder is out of reach. The model row can be stale, so idle
+        is proven inside the root reservation: a successful lftp status that
+        does not list the item, then the submitted-unobserved check again.
+        The record is retired only once the child has exited and the staging
+        folder is gone (finish_staged_delete, in the completion callback).
+        """
+        record = self.__ownership.staged_view().get(file.name)
+        if record is None:
+            return False, "No staged copy of '{}'".format(command.filename), 404
+        if record.phase == "unverified":
+            return False, "Nothing is staged for '{}'; dismiss the notice instead".format(command.filename), 409
+        if record.phase == "publishing":
+            return False, ("'{}' is being moved into the downloads folder; retry shortly").format(
+                command.filename), 409
+        if file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING):
+            return False, "'{}' is transferring; stop the transfer first".format(command.filename), 409
+        if self._is_submitted_unobserved(file):
+            return False, ("Staged copy of '{}' cannot be deleted while its transfer is queued "
+                           "(submitted, awaiting lftp status)").format(command.filename), 409
+        reservation = self.__root_reservations.acquire(file.name, "delete_staged")
+        if reservation is None:
+            return False, "File '{}' has an operation in progress ({}); retry shortly".format(
+                command.filename, self.__root_reservations.holder_of(file.name)
+            ), 409
+        handed_off = False
+        try:
+            try:
+                statuses = self.__lftp_manager.status()
+            except Exception as e:
+                self.logger.warning("Transfer status for the staged delete of '{}' failed: {}".format(
+                    sanitize_log_value(file.name), type(e).__name__))
+                statuses = None
+            if statuses is None:
+                return False, "Transfer status is not available right now; retry '{}' shortly".format(
+                    command.filename), 409
+            if any(status.name == file.name for status in statuses):
+                return False, "'{}' is transferring; stop the transfer first".format(command.filename), 409
+            if self._is_submitted_unobserved(file):
+                return False, ("Staged copy of '{}' cannot be deleted while its transfer is queued "
+                               "(submitted, awaiting lftp status)").format(command.filename), 409
+
+            name = file.name
+            record_id = record.id
+
+            def on_done() -> None:
+                if self.__ownership.finish_staged_delete(name, record_id):
+                    self.__ownership.persist_now()
+
+            try:
+                # From entry the manager owns the reservation and releases it
+                # when the child exits or the launch fails.
+                self.__file_op_manager.delete_staged(record.id, reservation=reservation, on_done=on_done)
+            except Exception as e:
+                self.logger.warning("Staged copy of '{}' could not be deleted: {}".format(
+                    sanitize_log_value(file.name), type(e).__name__))
+                return False, "Could not start deleting the staged copy of '{}'".format(command.filename), 500
+            handed_off = True
+            # Track as stopped so auto-queue does not fetch it again.
+            self.__persist.stopped_file_names.add(file.name)
+            return True, None, None
+        finally:
+            if not handed_off:
+                # Release is owner-checked and idempotent, so this is safe
+                # also after a manager that already released it.
+                reservation.release()
+
+    def _handle_dismiss_notice(self, file: ModelFile, command) -> Tuple[bool, Optional[str], Optional[int]]:
+        """
+        Handle DISMISS_NOTICE: remove an unverified-ownership notice record.
+
+        Touches no file and grants no ownership: a later queue of the name
+        still goes through the collision check.
+        """
+        phase = self.__ownership.phase(file.name)
+        if phase is None:
+            return False, "No notice for '{}'".format(command.filename), 404
+        if phase != "unverified":
+            return False, "'{}' has no notice to dismiss".format(command.filename), 409
+        reservation = self.__root_reservations.acquire(file.name, "dismiss_notice")
+        if reservation is None:
+            return False, "File '{}' has an operation in progress ({}); retry shortly".format(
+                command.filename, self.__root_reservations.holder_of(file.name)
+            ), 409
+        with reservation:
+            if not self.__ownership.dismiss_notice(file.name):
+                return False, "'{}' has no notice to dismiss".format(command.filename), 409
+            self.__ownership.persist_now()
+        return True, None, None

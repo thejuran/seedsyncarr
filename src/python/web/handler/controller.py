@@ -66,6 +66,8 @@ class ControllerHandler(IHandler):
         web_app.add_post_handler("/server/command/extract/<file_name>", self.__handle_action_extract)
         web_app.add_delete_handler("/server/command/delete_local/<file_name>", self.__handle_action_delete_local)
         web_app.add_delete_handler("/server/command/delete_remote/<file_name>", self.__handle_action_delete_remote)
+        web_app.add_delete_handler("/server/command/delete_staged/<file_name>", self.__handle_action_delete_staged)
+        web_app.add_post_handler("/server/command/dismiss_notice/<file_name>", self.__handle_action_dismiss_notice)
         web_app.add_post_handler(
             "/server/command/bulk",
             rate_limit(max_requests=10, window_seconds=60.0, logger=self.logger)(self.__handle_bulk_command)
@@ -149,6 +151,24 @@ class ControllerHandler(IHandler):
             "Requested remote delete for file '{}'", guard=True,
         )
 
+    def __handle_action_delete_staged(self, file_name: str) -> HTTPResponse:
+        """
+        Request a DELETE STAGED action (delete the item's staged copy)
+        """
+        return self._dispatch_command(
+            Controller.Command.Action.DELETE_STAGED, file_name,
+            "Requested staged-copy delete for file '{}'", guard=True,
+        )
+
+    def __handle_action_dismiss_notice(self, file_name: str) -> HTTPResponse:
+        """
+        Request a DISMISS NOTICE action (remove an unverified-ownership notice)
+        """
+        return self._dispatch_command(
+            Controller.Command.Action.DISMISS_NOTICE, file_name,
+            "Dismissed notice for file '{}'", guard=True,
+        )
+
     # Timeout for individual action endpoints in seconds
     _ACTION_TIMEOUT = 30.0
 
@@ -159,6 +179,8 @@ class ControllerHandler(IHandler):
         "extract": Controller.Command.Action.EXTRACT,
         "delete_local": Controller.Command.Action.DELETE_LOCAL,
         "delete_remote": Controller.Command.Action.DELETE_REMOTE,
+        "delete_staged": Controller.Command.Action.DELETE_STAGED,
+        "dismiss_notice": Controller.Command.Action.DISMISS_NOTICE,
     }
 
     # Path-destructive actions that require traversal guarding
@@ -166,6 +188,7 @@ class ControllerHandler(IHandler):
         Controller.Command.Action.DELETE_LOCAL,
         Controller.Command.Action.DELETE_REMOTE,
         Controller.Command.Action.EXTRACT,
+        Controller.Command.Action.DELETE_STAGED,
     }
 
     # Timeout per file in seconds for bulk operations

@@ -211,7 +211,16 @@ class TestDeleteStagedCommand(BaseStagedCommandTestCase):
 
     def test_refused_when_status_raises(self):
         self._staged_item("Pack")
-        self.mock_lftp_manager.status.side_effect = RuntimeError("boom")
+        calls = []
+
+        def status():
+            # The first call is the handler's; the model update afterwards asks again.
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            return []
+
+        self.mock_lftp_manager.status.side_effect = status
         callback = self._command(Action.DELETE_STAGED, "Pack")
         message = self._assert_failed(callback, 409)
         self.assertEqual(RETRY_STATUS.format("Pack"), message)
@@ -229,7 +238,13 @@ class TestDeleteStagedCommand(BaseStagedCommandTestCase):
     def test_refused_when_submitted_after_successful_status(self):
         self._staged_item("Pack")
         # The pre-check sees nothing; the re-check after the status sees the submission.
-        self.mock_lftp_manager.submitted_unobserved_file_names.side_effect = [[], ["Pack"]]
+        calls = []
+
+        def submitted():
+            calls.append(1)
+            return [] if len(calls) == 1 else ["Pack"]
+
+        self.mock_lftp_manager.submitted_unobserved_file_names.side_effect = submitted
         callback = self._command(Action.DELETE_STAGED, "Pack")
         self._assert_failed(callback, 409)
         self.mock_file_op_manager.delete_staged.assert_not_called()
@@ -277,7 +292,7 @@ class TestDeleteStagedCommand(BaseStagedCommandTestCase):
         callback = self._command(Action.DELETE_STAGED, "Pack")
         self._assert_failed(callback, 409)
         self.mock_file_op_manager.delete_staged.assert_not_called()
-        self.mock_lftp_manager.status.assert_not_called()
+        self.assertEqual("publish", self._reservations().holder_of("Pack"))
 
     def test_reservation_released_when_manager_raises(self):
         self._staged_item("Pack")
