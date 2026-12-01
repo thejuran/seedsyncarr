@@ -24,8 +24,9 @@ from common import Constants, sanitize_log_value
 from controller import staged_publish
 from controller.controller_persist import ControllerPersist
 from controller.root_reservation import RootReservations
-from controller.transfer_ownership import REASON_UNOWNED_PREFIX, TransferOwnership
+from controller.transfer_ownership import REASON_NO_RECORD, REASON_UNOWNED_PREFIX, TransferOwnership
 
+from tests.unittests.test_controller.ownership_support import seed_owned
 from tests.unittests.test_controller.staging_support import seed_staged, staged_path
 from tests.unittests.test_controller.test_transfer_ownership import BaseTransferOwnershipTestCase
 
@@ -765,8 +766,8 @@ class _Clock:
         return self.now
 
 
-class TestStagedPublisher(BaseTransferOwnershipTestCase):
-    """The publication protocol of StagedPublisher.try_publish (D-29, D-34..D-39, D-42, D-43, D-50, D-53)."""
+class _PublisherCase(BaseTransferOwnershipTestCase):
+    """Fixture of the publisher tests: a real downloads folder, recording save callbacks and a recording move."""
 
     FILE = "Movie.mkv"
     PACK = "Pack"
@@ -936,6 +937,10 @@ class TestStagedPublisher(BaseTransferOwnershipTestCase):
                 raise OSError(errno.EIO, "sync failed")
             return real(*args, **kwargs)
         return fake
+
+
+class TestStagedPublisher(_PublisherCase):
+    """The publication protocol of StagedPublisher.try_publish (D-29, D-34..D-39, D-42, D-43, D-50, D-53)."""
 
     # Contract
 
@@ -1465,6 +1470,15 @@ class TestStagedPublisher(BaseTransferOwnershipTestCase):
         for _ in range(3):
             self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._file_ev()))
         self.assertEqual(1, self.renamed.count(self.FILE))
+        # Once the strict save works again, the pending publication is
+        # completed in the run, without a second move.
+        self.strict.fail_always = False
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._file_ev()))
+        record = self._rec(self.FILE)
+        self.assertTrue(record["complete"])
+        self.assertEqual({self.FILE}, set(record["files"]))
+        self.assertEqual(os.lstat(self._dl(self.FILE)).st_ino, record["files"][self.FILE]["ino"])
+        self.assertEqual(1, self.renamed.count(self.FILE))
 
     def _dir_fsync_failure(self, which):
         rid = self._seed_file()
@@ -1506,8 +1520,10 @@ class TestStagedPublisher(BaseTransferOwnershipTestCase):
         rid = self._seed_file()
         with patch.object(staged_publish, "fsync_dir_fd", self._fail_fsync_of(self._staged(rid))):
             self.assertEqual(staged_publish.WAITING, self._publish_twice(self.FILE, self._file_ev()))
-        for _ in range(3):
-            self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._file_ev()))
+            for _ in range(3):
+                self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._file_ev()))
+        self.assertEqual(1, self.renamed.count(self.FILE))
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._file_ev()))
         self.assertEqual(1, self.renamed.count(self.FILE))
 
     def test_no_strict_callback_never_publishes(self):
@@ -1682,3 +1698,764 @@ class TestStagedPublisher(BaseTransferOwnershipTestCase):
         self._seed_file(name="Other.mkv")
         self.assertEqual(staged_publish.PUBLISHED,
                          self._publish_twice("Other.mkv", self._evidence({"Other.mkv": 10})))
+
+
+class TestStagedPublisherCrashRecovery(_PublisherCase):
+    """
+    Startup recovery and in-run resolution of pending publications (STAGE-03, D-36, D-39, D-51, D-53).
+
+    A crash is simulated by reloading the state file as it was saved at the
+    failure point into a new ControllerPersist, with a new ownership object
+    (a new run id) and a new publisher.
+    """
+
+    # Helpers
+
+    def _restart(self, saved, strict=True):
+        """A new process started from the saved state file; the new publisher is probed."""
+        self.persist = ControllerPersist.from_str(saved, max_tracked_files=100)
+        self.ordinary = _Saver(self.calls, "persist", self.persist)
+        self.strict = _Saver(self.calls, "strict", self.persist)
+        self.reservations = RootReservations()
+        self._build(strict=strict)
+        self.assertTrue(self.pub.probe())
+        return self.persist, self.own, self.pub
+
+    def _armed(self, crash_at=None):
+        """
+        Rebuild over the current persist with a strict save that notes the
+        state file at every call and stops the process (SystemExit) at call
+        crash_at instead of saving.
+        """
+        states = []
+
+        def strict_cb():
+            states.append(self.persist.to_str())
+            if len(states) == crash_at:
+                raise SystemExit("crash")
+            self.strict()
+        self._build(strict_callback=strict_cb)
+        self.assertTrue(self.pub.probe())
+        return states
+
+    def _ev_for(self, name, is_dir):
+        return self._pack_ev() if is_dir else self._evidence({name: 10})
+
+    def _seed_release(self, name, is_dir):
+        return self._seed_pack(name=name) if is_dir else self._seed_file(name=name)
+
+    def _crash_after_move(self, name, is_dir):
+        """Publish name until it was moved and stop before its completion is saved; returns (id, saved state)."""
+        rid = self._seed_release(name, is_dir)
+        states = self._armed(crash_at=2)
+        ev = self._ev_for(name, is_dir)
+        self.assertEqual(staged_publish.WAITING, self.pub.try_publish(name, ev))
+        with self.assertRaises(SystemExit):
+            self.pub.try_publish(name, ev)
+        self.assertTrue(os.path.lexists(self._dl(name)))
+        self.assertEqual("publishing", self._saved_record(states[0], name)["phase"])
+        return rid, states[0]
+
+    def _published_with_snapshots(self, name, is_dir):
+        """Publish name; returns (id, state before the pending save, state after publication, evidence)."""
+        rid = self._seed_release(name, is_dir)
+        older = self.persist.to_str()
+        ev = self._ev_for(name, is_dir)
+        self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(name, ev))
+        newer = self.persist.to_str()
+        return rid, older, newer, ev
+
+    def _move_back(self, name, rid):
+        """The move did not survive: the release back in its 0700 record folder, nothing at the destination."""
+        folder = self._staged(rid)
+        os.makedirs(folder, exist_ok=True)
+        os.chmod(folder, 0o700)
+        os.rename(self._dl(name), self._staged(rid, name))
+
+    def _begin_staged(self, name, rid, move=False):
+        """Put name's single-file record into phase publishing with its staged identity; optionally move it."""
+        self.assertTrue(self.own.begin_publication(name, {name: self._lident(self._staged(rid, name))}))
+        if move:
+            os.rename(self._staged(rid, name), self._dl(name))
+
+    def _staged_identities(self, rid, name, is_dir):
+        if not is_dir:
+            return {name: self._lident(self._staged(rid, name))}
+        return {rel: self._lident(self._staged(rid, name, *rel.split("/"))) for rel in self.PACK_FILES}
+
+    @staticmethod
+    def _without_run(entries):
+        return {rel: {k: v for k, v in ident.items() if k != "run"} for rel, ident in entries.items()}
+
+    def _dest_snapshot(self, name):
+        path = self._dl(name)
+        st = os.lstat(path)
+        if stat.S_ISDIR(st.st_mode):
+            return ("dir", st.st_ino, self._tree_snapshot(path))
+        return _snapshot(path)
+
+    def _pub_messages(self, level):
+        return [str(c.args[0]) for c in getattr(self.pub_log, level).call_args_list if c.args]
+
+    def _assert_unverified_after_recover(self, name, changed):
+        self.assertEqual([name], changed)
+        record = self._rec(name)
+        self.assertEqual("unverified", record["phase"])
+        self.assertEqual({}, record["files"])
+        self.assertEqual({}, record["pending_files"])
+        self.assertFalse(record["complete"])
+        self.assertFalse(self.own.is_complete(name))
+        self.assertEqual(REASON_NO_RECORD, self.own.record_reason(name))
+        self.assertIsNotNone(self.own.content_reason(name))
+
+    def _tamper_then_recover(self, name, is_dir, tamper):
+        rid, saved = self._crash_after_move(name, is_dir)
+        tamper(name)
+        before = self._dest_snapshot(name)
+        self._restart(saved)
+        self._assert_unverified_after_recover(name, self.pub.recover_at_startup())
+        self.assertEqual(before, self._dest_snapshot(name))
+        return rid
+
+    # Crash between the pending save and the move
+
+    def test_crash_after_pending_saved_before_move(self):
+        rid = self._seed_file()
+        states = self._armed()
+        self.rename_errors[self.FILE] = SystemExit("crash")
+        self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._file_ev()))
+        with self.assertRaises(SystemExit):
+            self.pub.try_publish(self.FILE, self._file_ev())
+        del self.rename_errors[self.FILE]
+        self._restart(states[0])
+        self.assertEqual("publishing", self._rec(self.FILE)["phase"])
+        self.assertEqual([self.FILE], self.pub.recover_at_startup())
+        record = self._rec(self.FILE)
+        self.assertEqual("transferring", record["phase"])
+        self.assertEqual({}, record["pending_files"])
+        self.assertIsNone(record["held_reason"])
+        self.assertTrue(os.path.isfile(self._staged(rid, self.FILE)))
+        self.assertFalse(os.path.lexists(self._dl(self.FILE)))
+        self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(self.FILE, self._file_ev()))
+        self.assertTrue(self.own.is_complete(self.FILE))
+
+    # Crash between the move and the completion
+
+    def test_crash_after_move_before_complete_recovers_on_exact_match(self):
+        for name, is_dir in ((self.PACK, True), (self.FILE, False)):
+            with self.subTest(name=name):
+                rid, saved = self._crash_after_move(name, is_dir)
+                pending = self._without_run(self._saved_record(saved, name)["pending_files"])
+                self.assertTrue(os.path.isdir(self._staged(rid)))
+                self._restart(saved)
+                self.assertEqual([name], self.pub.recover_at_startup())
+                record = self._rec(name)
+                self.assertTrue(record["complete"])
+                self.assertEqual("published", record["phase"])
+                self.assertEqual(pending, self._without_run(record["files"]))
+                self.assertIsNone(self.own.content_reason(name))
+                self.assertFalse(os.path.lexists(self._staged(rid)))
+
+    def test_crash_recover_ignores_device_number_change(self):
+        rid, saved = self._crash_after_move(self.PACK, True)
+        reloaded = ControllerPersist.from_str(saved, max_tracked_files=100)
+        record = reloaded.ownership_get(self.PACK)
+        for ident in record["pending_files"].values():
+            ident["dev"] += 1
+        reloaded.ownership_put(self.PACK, record)
+        self._restart(reloaded.to_str())
+        self.assertEqual([self.PACK], self.pub.recover_at_startup())
+        self.assertTrue(self.own.is_complete(self.PACK))
+        self.assertIsNone(self.own.content_reason(self.PACK))
+
+    def test_crash_recover_mismatch_inode_is_unverified(self):
+        def new_inode(name):
+            path = self._dl(name, "e1.mkv")
+            st = os.lstat(path)
+            with open(path, "rb") as f:
+                data = f.read()
+            _write(path + ".new", data)
+            os.replace(path + ".new", path)
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertNotEqual(st.st_ino, os.lstat(path).st_ino)
+            self.assertEqual(st.st_size, os.lstat(path).st_size)
+        self._tamper_then_recover(self.PACK, True, new_inode)
+
+    def test_crash_recover_mismatch_size_is_unverified(self):
+        def grow(name):
+            path = self._dl(name, "e1.mkv")
+            st = os.lstat(path)
+            with open(path, "ab") as f:
+                f.write(b"z")
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self._tamper_then_recover(self.PACK, True, grow)
+
+    def test_crash_recover_mismatch_mtime_is_unverified(self):
+        def touch(name):
+            path = self._dl(name, "e1.mkv")
+            st = os.lstat(path)
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        self._tamper_then_recover(self.PACK, True, touch)
+
+    def test_crash_recover_missing_file_is_unverified(self):
+        self._tamper_then_recover(self.PACK, True, lambda name: os.remove(self._dl(name, "Season 1", "e2.mkv")))
+
+    def test_crash_recover_destination_root_symlink_is_unverified(self):
+        def link_root(name):
+            aside = os.path.join(self.parent, "aside-" + name)
+            os.rename(self._dl(name), aside)
+            os.symlink(aside, self._dl(name))
+        self._tamper_then_recover(self.PACK, True, link_root)
+        self.assertTrue(os.path.islink(self._dl(self.PACK)))
+
+    def test_crash_recover_wrong_root_type_is_unverified(self):
+        def folder_instead(name):
+            os.rename(self._dl(name), os.path.join(self.parent, "aside-" + name))
+            os.mkdir(self._dl(name))
+        self._tamper_then_recover(self.FILE, False, folder_instead)
+
+    def test_crash_recover_symlinked_subfolder_is_unverified(self):
+        def link_sub(name):
+            aside = os.path.join(self.parent, "aside-season")
+            os.rename(self._dl(name, "Season 1"), aside)
+            os.symlink(aside, self._dl(name, "Season 1"))
+        self._tamper_then_recover(self.PACK, True, link_sub)
+
+    def test_crash_recover_unreadable_destination_is_unverified(self):
+        rid, saved = self._crash_after_move(self.PACK, True)
+        before = self._dest_snapshot(self.PACK)
+        self._restart(saved)
+        target = self._dl(self.PACK)
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return real(path, *args, **kwargs)
+        with patch.object(os, "lstat", lstat):
+            changed = self.pub.recover_at_startup()
+        self._assert_unverified_after_recover(self.PACK, changed)
+        self.assertEqual(before, self._dest_snapshot(self.PACK))
+
+    def test_crash_recover_extra_destination_file_stays_unrecorded(self):
+        rid, saved = self._crash_after_move(self.PACK, True)
+        pending = self._without_run(self._saved_record(saved, self.PACK)["pending_files"])
+        _write(self._dl(self.PACK, "extra.srt"), b"s")
+        self._restart(saved)
+        self.assertEqual([self.PACK], self.pub.recover_at_startup())
+        record = self._rec(self.PACK)
+        self.assertTrue(record["complete"])
+        self.assertEqual(pending, self._without_run(record["files"]))
+        reason = self.own.content_reason(self.PACK)
+        self.assertTrue(reason.startswith(REASON_UNOWNED_PREFIX), reason)
+        self.assertIn("extra.srt", reason)
+
+    # Other rows of the recovery table
+
+    def test_recover_publishing_staged_and_destination_is_collision(self):
+        rid = self._seed_file()
+        self._begin_staged(self.FILE, rid)
+        _write(self._dl(self.FILE), b"h" * 7)
+        self._restart(self.persist.to_str())
+        hand = self._dest_snapshot(self.FILE)
+        staged = _snapshot(self._staged(rid, self.FILE))
+        self.assertEqual([self.FILE], self.pub.recover_at_startup())
+        record = self._rec(self.FILE)
+        self.assertEqual("transferring", record["phase"])
+        self.assertEqual("collision", record["held_reason"])
+        self.assertEqual({}, record["pending_files"])
+        self.assertEqual(hand, self._dest_snapshot(self.FILE))
+        self.assertEqual(staged, _snapshot(self._staged(rid, self.FILE)))
+
+    def test_recover_publishing_nothing_anywhere_is_retired(self):
+        rid = self._seed_file()
+        self._begin_staged(self.FILE, rid)
+        os.remove(self._staged(rid, self.FILE))
+        self._restart(self.persist.to_str())
+        self.assertEqual([self.FILE], self.pub.recover_at_startup())
+        self.assertFalse(self.own.has_record(self.FILE))
+        self.assertFalse(os.path.lexists(self._staged(rid)))
+        self.assertFalse(os.path.lexists(self._dl(self.FILE)))
+
+    def test_recover_transferring_vacant_with_destination_is_unverified(self):
+        for absent in (False, True):
+            with self.subTest(record_folder_absent=absent):
+                name = "V{}.mkv".format(int(absent))
+                rid = self._seed_file(name=name)
+                if absent:
+                    shutil.rmtree(self._staged(rid))
+                else:
+                    os.remove(self._staged(rid, name))
+                _write(self._dl(name), b"h" * 5)
+                hand = self._dest_snapshot(name)
+                self._restart(self.persist.to_str())
+                self._assert_unverified_after_recover(name, self.pub.recover_at_startup())
+                self.assertEqual(hand, self._dest_snapshot(name))
+
+    def test_recover_transferring_vacant_without_destination_is_retired(self):
+        rid = self._seed_file()
+        os.remove(self._staged(rid, self.FILE))
+        self._restart(self.persist.to_str())
+        self.assertEqual([self.FILE], self.pub.recover_at_startup())
+        self.assertFalse(self.own.has_record(self.FILE))
+        self.assertFalse(os.path.lexists(self._staged(rid)))
+        self.assertTrue(os.path.isdir(self._staging_root()))
+
+    def test_recover_keeps_partial_staging(self):
+        rid = self._seed_file()
+        os.remove(self._staged(rid, self.FILE))
+        _write(self._staged(rid, self.FILE + ".lftp"), b"p" * 4)
+        self._restart(self.persist.to_str())
+        record = self._rec(self.FILE)
+        tree = self._tree_snapshot(self._staged(rid))
+        self.assertEqual([], self.pub.recover_at_startup())
+        self.assertEqual(record, self._rec(self.FILE))
+        self.assertEqual(rid, self.own.record_id(self.FILE))
+        self.assertEqual(tree, self._tree_snapshot(self._staged(rid)))
+
+    def test_recover_keeps_held_records(self):
+        rids = {}
+        for reason in ("collision", "source_gone", "publish_failed", "staged_invalid"):
+            name = reason + ".mkv"
+            rids[name] = seed_staged(self.persist, self.tmp, name, False, held_reason=reason)
+        self._restart(self.persist.to_str())
+        records = {name: self._rec(name) for name in rids}
+        tree = self._tree_snapshot(self._staging_root())
+        self.assertEqual([], self.pub.recover_at_startup())
+        for name in rids:
+            self.assertEqual(records[name], self._rec(name))
+        self.assertEqual(tree, self._tree_snapshot(self._staging_root()))
+
+    def test_recover_keeps_empty_leftover_staging(self):
+        rid = self._seed_file()
+        os.remove(self._staged(rid, self.FILE))
+        _write(self._staged(rid, self.FILE + ".lftp"), b"")
+        self._restart(self.persist.to_str())
+        record = self._rec(self.FILE)
+        self.assertEqual([], self.pub.recover_at_startup())
+        self.assertEqual(record, self._rec(self.FILE))
+        self.assertTrue(os.path.isfile(self._staged(rid, self.FILE + ".lftp")))
+
+    def test_recover_never_deletes_staged_data(self):
+        rid_a = self._seed_file(name="A.mkv")
+        os.remove(self._staged(rid_a, "A.mkv"))
+        _write(self._staged(rid_a, "A.mkv.lftp"), b"p" * 4)
+        seed_staged(self.persist, self.tmp, "B.mkv", False, held_reason="collision")
+        rid_c = self._seed_pack(name="C")
+        shutil.rmtree(self._staged(rid_c, "C"))
+        rid_d, saved = self._crash_after_move("D", True)
+        self._restart(saved)
+        before = self._tree_snapshot(self._staging_root())
+        self.assertEqual({"C", "D"}, set(self.pub.recover_at_startup()))
+        expected = {key: value for key, value in before.items() if key not in (rid_c + "/", rid_d + "/")}
+        self.assertEqual(expected, self._tree_snapshot(self._staging_root()))
+        self.assertTrue(self.own.is_complete("D"))
+        self.assertFalse(self.own.has_record("C"))
+
+    # Untrusted staging (D-53)
+
+    def test_recover_untrusted_staging_root_symlink(self):
+        rids = {name: self._seed_file(name=name) for name in ("T.mkv", "P1.mkv", "P2.mkv", "P3.mkv")}
+        self._begin_staged("P1.mkv", rids["P1.mkv"])
+        self._begin_staged("P2.mkv", rids["P2.mkv"], move=True)
+        self._begin_staged("P3.mkv", rids["P3.mkv"], move=True)
+        st = os.lstat(self._dl("P3.mkv"))
+        os.utime(self._dl("P3.mkv"), ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        self._restart(self.persist.to_str())
+        decoy = os.path.join(self.parent, "decoy-root")
+        os.mkdir(decoy)
+        os.chmod(decoy, 0o700)
+        for name, rid in rids.items():
+            os.mkdir(os.path.join(decoy, rid))
+            os.chmod(os.path.join(decoy, rid), 0o700)
+            _write(os.path.join(decoy, rid, name), b"m" * 10)
+        before = self._tree_snapshot(decoy)
+        root = self._staging_root()
+        os.rename(root, root + "-aside")
+        os.symlink(decoy, root)
+        self.pub.recover_at_startup()
+        transferring = self._rec("T.mkv")
+        self.assertEqual(("transferring", "staged_invalid"), (transferring["phase"], transferring["held_reason"]))
+        p1 = self._rec("P1.mkv")
+        self.assertEqual(("transferring", "staged_invalid", {}), (p1["phase"], p1["held_reason"], p1["pending_files"]))
+        self.assertFalse(os.path.lexists(self._dl("P1.mkv")))
+        self.assertTrue(self.own.is_complete("P2.mkv"))
+        self.assertEqual("published", self._rec("P2.mkv")["phase"])
+        self.assertEqual("unverified", self._rec("P3.mkv")["phase"])
+        self.assertEqual(before, self._tree_snapshot(decoy))
+        self.assertNotIn("T.mkv", self.renamed)
+        self.assertNotIn("P1.mkv", self.renamed)
+
+    def test_recover_untrusted_record_dir_wrong_mode(self):
+        rid = self._seed_file()
+        os.chmod(self._staged(rid), 0o755)
+        self._restart(self.persist.to_str())
+        self.assertEqual([self.FILE], self.pub.recover_at_startup())
+        record = self._rec(self.FILE)
+        self.assertEqual(("transferring", "staged_invalid"), (record["phase"], record["held_reason"]))
+        for _ in range(3):
+            self.assertNotEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._file_ev()))
+        self.assertNotIn(self.FILE, self.renamed)
+        self.assertTrue(os.path.isfile(self._staged(rid, self.FILE)))
+        self.assertFalse(self.own.is_complete(self.FILE))
+
+    # Completed records whose move did not survive
+
+    def test_recover_published_with_empty_record_folder_removes_folder_only(self):
+        rid, older, newer, ev = self._published_with_snapshots(self.FILE, False)
+        os.mkdir(self._staged(rid))
+        os.chmod(self._staged(rid), 0o700)
+        self._restart(newer)
+        record = self._rec(self.FILE)
+        self.assertEqual([], self.pub.recover_at_startup())
+        self.assertFalse(os.path.lexists(self._staged(rid)))
+        self.assertEqual(record, self._rec(self.FILE))
+        self.assertIsNone(self.own.content_reason(self.FILE))
+
+    def test_recover_published_untrusted_staging_unchanged(self):
+        rid, older, newer, ev = self._published_with_snapshots(self.FILE, False)
+        self._restart(newer)
+        decoy = self._decoy_with(record_id=rid)
+        before = self._tree_snapshot(decoy)
+        root = self._staging_root()
+        os.rename(root, root + "-aside")
+        os.symlink(decoy, root)
+        record = self._rec(self.FILE)
+        warnings_before = len(self._pub_messages("warning"))
+        self.assertEqual([], self.pub.recover_at_startup())
+        self.assertEqual(record, self._rec(self.FILE))
+        self.assertEqual(1, len(self._pub_messages("warning")) - warnings_before)
+        self.assertEqual(before, self._tree_snapshot(decoy))
+        self.assertIsNone(self.own.content_reason(self.FILE))
+
+    def test_recover_published_without_record_folder_is_not_probed(self):
+        names = ["Done{}.mkv".format(i) for i in range(10)]
+        for name in names:
+            seed_staged(self.persist, self.tmp, name, False, phase="published")
+        root = self._staging_root()
+        os.makedirs(root, exist_ok=True)
+        os.chmod(root, 0o700)
+        seen = []
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            seen.append(path)
+            return real(path, *args, **kwargs)
+        with patch.object(os, "lstat", lstat):
+            self.assertEqual([], self.pub.recover_at_startup())
+        probed = [p for p in seen if isinstance(p, str) and os.path.basename(p) in names]
+        self.assertEqual([], probed)
+        for name in names:
+            self.assertEqual("published", self._rec(name)["phase"])
+
+    # The four combinations of what a power loss can keep (D-39)
+
+    def _assert_state_lost_move_survived(self, name, is_dir):
+        rid, older, newer, ev = self._published_with_snapshots(name, is_dir)
+        before = self._dest_snapshot(name)
+        self._restart(older)
+        record = self._rec(name)
+        self.assertEqual("transferring", record["phase"])
+        self.assertEqual({}, record["pending_files"])
+        self._assert_unverified_after_recover(name, self.pub.recover_at_startup())
+        self.assertEqual(before, self._dest_snapshot(name))
+
+    def test_recover_from_older_snapshot_after_lost_pending_save(self):
+        self._assert_state_lost_move_survived(self.FILE, False)
+
+    def test_recover_from_older_snapshot_move_not_survived(self):
+        rid = self._seed_file()
+        older = self.persist.to_str()
+        self._restart(older)
+        self.assertEqual([], self.pub.recover_at_startup())
+        self.assertEqual("transferring", self._rec(self.FILE)["phase"])
+        self.assertTrue(os.path.isfile(self._staged(rid, self.FILE)))
+        self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(self.FILE, self._file_ev()))
+        self.assertTrue(self.own.is_complete(self.FILE))
+
+    def test_recover_combo_state_lost_move_survived(self):
+        self._assert_state_lost_move_survived(self.PACK, True)
+
+    def test_recover_combo_state_survived_move_lost(self):
+        for name, is_dir in ((self.PACK, True), (self.FILE, False)):
+            with self.subTest(name=name):
+                rid, older, newer, ev = self._published_with_snapshots(name, is_dir)
+                self._move_back(name, rid)
+                identities = self._staged_identities(rid, name, is_dir)
+                staged = self._tree_snapshot(self._staged(rid))
+                self._restart(newer)
+                self.assertEqual([name], self.pub.recover_at_startup())
+                record = self._rec(name)
+                self.assertEqual("transferring", record["phase"])
+                self.assertFalse(record["complete"])
+                self.assertEqual({}, record["files"])
+                self.assertEqual({}, record["pending_files"])
+                self.assertIsNone(record["held_reason"])
+                self.assertEqual(rid, record["id"])
+                self.assertIsNotNone(self.own.content_reason(name))
+                self.assertEqual(staged, self._tree_snapshot(self._staged(rid)))
+                self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(name, ev))
+                record = self._rec(name)
+                self.assertTrue(record["complete"])
+                self.assertEqual({rel: self._with_run(ident) for rel, ident in identities.items()}, record["files"])
+
+    def test_recover_combo_state_survived_move_lost_destination_present(self):
+        rid, older, newer, ev = self._published_with_snapshots(self.FILE, False)
+        self._move_back(self.FILE, rid)
+        _write(self._dl(self.FILE), b"h" * 7)
+        hand = self._dest_snapshot(self.FILE)
+        self._restart(newer)
+        self.assertEqual([self.FILE], self.pub.recover_at_startup())
+        record = self._rec(self.FILE)
+        self.assertEqual(("transferring", "collision"), (record["phase"], record["held_reason"]))
+        self.assertEqual({}, record["files"])
+        self.assertFalse(record["complete"])
+        self.assertEqual(hand, self._dest_snapshot(self.FILE))
+        self.assertTrue(os.path.isfile(self._staged(rid, self.FILE)))
+
+    def test_recover_combo_publishing_state_survived_move_lost(self):
+        rid, saved = self._crash_after_move(self.FILE, False)
+        self._move_back(self.FILE, rid)
+        self._restart(saved)
+        self.assertEqual([self.FILE], self.pub.recover_at_startup())
+        record = self._rec(self.FILE)
+        self.assertEqual(("transferring", None, {}), (record["phase"], record["held_reason"], record["pending_files"]))
+        self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(self.FILE, self._file_ev()))
+        self.assertTrue(self.own.is_complete(self.FILE))
+
+    def test_recover_combo_both_lost(self):
+        rid, older, newer, ev = self._published_with_snapshots(self.FILE, False)
+        self._move_back(self.FILE, rid)
+        self._restart(older)
+        self.assertEqual([], self.pub.recover_at_startup())
+        record = self._rec(self.FILE)
+        self.assertEqual(("transferring", rid), (record["phase"], record["id"]))
+        self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(self.FILE, ev))
+        self.assertTrue(self.own.is_complete(self.FILE))
+
+    def test_recover_combo_neither_lost(self):
+        rid, older, newer, ev = self._published_with_snapshots(self.FILE, False)
+        self._restart(newer)
+        self.assertEqual([], self.pub.recover_at_startup())
+        record = self._rec(self.FILE)
+        self.assertTrue(record["complete"])
+        self.assertEqual("published", record["phase"])
+        self.assertIsNone(self.own.content_reason(self.FILE))
+
+    # Reporting, scope and robustness
+
+    def test_recover_reports_orphan_folders_once(self):
+        root = self._staging_root()
+        os.makedirs(root, exist_ok=True)
+        os.chmod(root, 0o700)
+        orphans = [uuid.uuid4().hex for _ in range(2)]
+        for orphan in orphans:
+            os.mkdir(os.path.join(root, orphan))
+            os.chmod(os.path.join(root, orphan), 0o700)
+        _write(os.path.join(root, orphans[0], "x.mkv"))
+        self.assertEqual([], self.pub.recover_at_startup())
+        warnings = self._pub_messages("warning")
+        self.assertEqual(1, len(warnings), warnings)
+        self.assertIn("2 staging folder", warnings[0])
+        for orphan in orphans:
+            self.assertTrue(os.path.isdir(os.path.join(root, orphan)))
+        self.assertTrue(os.path.isfile(os.path.join(root, orphans[0], "x.mkv")))
+
+    def test_recover_without_downloads_folder_is_noop(self):
+        rid = self._seed_file()
+        os.remove(self._staged(rid, self.FILE))
+        for value in (None, os.path.join(self.parent, "missing")):
+            with self.subTest(local_path=value):
+                self.context.config.lftp.local_path = value
+                self.assertEqual([], self.pub.recover_at_startup())
+                self.assertEqual("transferring", self._rec(self.FILE)["phase"])
+
+    def test_recover_leaves_legacy_records_alone(self):
+        self.persist.ownership_put("Legacy", self._record(complete=False))
+        seed_owned(self.persist, "Done.mkv", False)
+        records = {name: self._rec(name) for name in ("Legacy", "Done.mkv")}
+        self.assertEqual([], self.pub.recover_at_startup())
+        for name, record in records.items():
+            self.assertEqual(record, self._rec(name))
+
+    def test_recover_survives_one_bad_record(self):
+        for name in ("A.mkv", "B.mkv"):
+            self._begin_staged(name, self._seed_file(name=name), move=True)
+        self._restart(self.persist.to_str())
+        real = self.own.pending_matches_destination
+
+        def matches(name):
+            if name == "A.mkv":
+                raise RuntimeError("boom")
+            return real(name)
+        with patch.object(self.own, "pending_matches_destination", side_effect=matches):
+            changed = self.pub.recover_at_startup()
+        self.assertEqual({"A.mkv", "B.mkv"}, set(changed))
+        self.assertEqual("unverified", self._rec("A.mkv")["phase"])
+        self.assertTrue(self.own.is_complete("B.mkv"))
+        self.assertEqual(1, self.pub_log.exception.call_count)
+
+    def test_recover_saves_its_changes(self):
+        with self.subTest("changed, nothing completed"):
+            rid = self._seed_file(name="V.mkv")
+            os.remove(self._staged(rid, "V.mkv"))
+            _write(self._dl("V.mkv"))
+            self._restart(self.persist.to_str())
+            ordinary, strict = self.ordinary.n, self.strict.n
+            self.assertEqual(["V.mkv"], self.pub.recover_at_startup())
+            self.assertEqual((1, 0), (self.ordinary.n - ordinary, self.strict.n - strict))
+            self.assertEqual("unverified", self._saved_record(self.ordinary.saved[-1], "V.mkv")["phase"])
+        with self.subTest("completed"):
+            rid, saved = self._crash_after_move(self.FILE, False)
+            self._restart(saved)
+            ordinary, strict = self.ordinary.n, self.strict.n
+            self.assertEqual([self.FILE], self.pub.recover_at_startup())
+            self.assertEqual((0, 1), (self.ordinary.n - ordinary, self.strict.n - strict))
+            self.assertTrue(self._saved_record(self.strict.saved[-1], self.FILE)["complete"])
+
+    def test_recover_save_failure_reopens_completions(self):
+        rid, saved = self._crash_after_move(self.FILE, False)
+        self._restart(saved)
+        errors_before = len(self._pub_messages("error"))
+        self.strict.fail_always = True
+        self.assertEqual([], self.pub.recover_at_startup())
+        record = self._rec(self.FILE)
+        self.assertEqual("publishing", record["phase"])
+        self.assertEqual({self.FILE}, set(record["pending_files"]))
+        self.assertFalse(record["complete"])
+        self.assertEqual(1, len(self._pub_messages("error")) - errors_before)
+        self.strict.fail_always = False
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._file_ev()))
+        self.assertTrue(self.own.is_complete(self.FILE))
+
+    def test_recover_completion_needs_strict_save(self):
+        rid, saved = self._crash_after_move(self.FILE, False)
+        self._restart(saved, strict=False)
+        self.pub.recover_at_startup()
+        self.assertEqual("publishing", self._rec(self.FILE)["phase"])
+        for _ in range(3):
+            self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._file_ev()))
+        record = self._rec(self.FILE)
+        self.assertEqual("publishing", record["phase"])
+        self.assertFalse(record["complete"])
+        self.assertFalse(self.own.is_complete(self.FILE))
+
+    def test_recover_dir_fsync_failure_leaves_publishing(self):
+        rid, saved = self._crash_after_move(self.FILE, False)
+        self._restart(saved)
+        complete = MagicMock(wraps=self.own.complete_publication)
+        with patch.object(staged_publish, "fsync_dir_fd", side_effect=OSError(errno.EIO, "sync failed")), \
+                patch.object(self.own, "complete_publication", complete):
+            self.assertEqual([], self.pub.recover_at_startup())
+        complete.assert_not_called()
+        record = self._rec(self.FILE)
+        self.assertEqual("publishing", record["phase"])
+        self.assertEqual({self.FILE}, set(record["pending_files"]))
+        self.assertFalse(record["complete"])
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._file_ev()))
+        self.assertTrue(self.own.is_complete(self.FILE))
+
+    # In-run resolution of a record left in phase publishing
+
+    def test_in_run_publishing_record_is_resolved(self):
+        with self.subTest("moved, exact match"):
+            rid = self._seed_file(name="M.mkv")
+            self._begin_staged("M.mkv", rid, move=True)
+            self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish("M.mkv", self._evidence({"M.mkv": 10})))
+            self.assertTrue(self.own.is_complete("M.mkv"))
+            self.assertFalse(os.path.lexists(self._staged(rid)))
+        with self.subTest("still staged, destination present"):
+            rid = self._seed_file(name="C.mkv")
+            self._begin_staged("C.mkv", rid)
+            _write(self._dl("C.mkv"), b"h" * 3)
+            self.assertEqual(staged_publish.HELD, self.pub.try_publish("C.mkv", self._evidence({"C.mkv": 10})))
+            record = self._rec("C.mkv")
+            self.assertEqual(("transferring", "collision"), (record["phase"], record["held_reason"]))
+        with self.subTest("moved, changed"):
+            rid = self._seed_file(name="X.mkv")
+            self._begin_staged("X.mkv", rid, move=True)
+            st = os.lstat(self._dl("X.mkv"))
+            os.utime(self._dl("X.mkv"), ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+            self.assertEqual(staged_publish.HELD, self.pub.try_publish("X.mkv", self._evidence({"X.mkv": 10})))
+            self.assertEqual("unverified", self._rec("X.mkv")["phase"])
+        with self.subTest("still staged, nothing at the destination"):
+            rid = self._seed_file(name="S.mkv")
+            self._begin_staged("S.mkv", rid)
+            self.assertEqual(staged_publish.WAITING, self.pub.try_publish("S.mkv", self._evidence({"S.mkv": 10})))
+            record = self._rec("S.mkv")
+            self.assertEqual(("transferring", None), (record["phase"], record["held_reason"]))
+        for name in ("M.mkv", "C.mkv", "X.mkv", "S.mkv"):
+            self.assertNotEqual("publishing", self._rec(name)["phase"])
+
+    def _failed_completion_save(self, fail_on):
+        rid = self._seed_file()
+        self.strict.fail_on = set(fail_on)
+        self.assertEqual(staged_publish.WAITING, self._publish_twice(self.FILE, self._file_ev()))
+        self.assertEqual("publishing", self._rec(self.FILE)["phase"])
+        self.assertTrue(os.path.isfile(self._dl(self.FILE)))
+        return rid
+
+    def test_in_run_completion_after_failed_save(self):
+        self._failed_completion_save({2})
+        pending = self._rec(self.FILE)["pending_files"]
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._file_ev()))
+        record = self._rec(self.FILE)
+        self.assertTrue(record["complete"])
+        self.assertEqual(pending, record["files"])
+        self.assertEqual(1, self.renamed.count(self.FILE))
+
+    def test_in_run_completion_save_fails_again_stays_publishing(self):
+        self._failed_completion_save({2, 3})
+        self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._file_ev()))
+        record = self._rec(self.FILE)
+        self.assertEqual("publishing", record["phase"])
+        self.assertFalse(record["complete"])
+        self.assertEqual(1, self.renamed.count(self.FILE))
+
+    def test_in_run_dir_fsync_failure_retried_then_published(self):
+        rid = self._seed_file()
+        with patch.object(staged_publish, "fsync_dir_fd", self._fail_fsync_of(self._staged(rid))):
+            self.assertEqual(staged_publish.WAITING, self._publish_twice(self.FILE, self._file_ev()))
+        self.assertEqual("publishing", self._rec(self.FILE)["phase"])
+        order = []
+        rec_ino = os.lstat(self._staged(rid)).st_ino
+        dl_ino = os.lstat(self.tmp).st_ino
+
+        def sync(fd):
+            ino = os.fstat(fd).st_ino
+            order.append("staging" if ino == rec_ino else "downloads" if ino == dl_ino else "other")
+            return _REAL_FSYNC_DIR_FD(fd)
+        real_complete = self.own.complete_publication
+
+        def complete(name):
+            order.append("complete")
+            return real_complete(name)
+        with patch.object(staged_publish, "fsync_dir_fd", sync), \
+                patch.object(self.own, "complete_publication", complete):
+            self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._file_ev()))
+        self.assertIn("complete", order)
+        self.assertEqual({"staging", "downloads"}, set(order[:order.index("complete")]))
+        self.assertFalse(os.path.lexists(self._staged(rid)))
+        self.assertTrue(self.own.is_complete(self.FILE))
+        self.assertEqual(1, self.renamed.count(self.FILE))
+
+    def test_in_run_dir_fsync_still_failing_stays_publishing(self):
+        rid = self._seed_file()
+        with patch.object(staged_publish, "fsync_dir_fd", self._fail_fsync_of(self._staged(rid))):
+            self.assertEqual(staged_publish.WAITING, self._publish_twice(self.FILE, self._file_ev()))
+            self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._file_ev()))
+        record = self._rec(self.FILE)
+        self.assertEqual("publishing", record["phase"])
+        self.assertFalse(record["complete"])
+        self.assertEqual(1, self.strict.n)
+        self.assertEqual(1, len(self._messages("warning")), self._messages("warning"))
+
+    def test_in_run_resolve_takes_the_reservation(self):
+        self._failed_completion_save({2})
+        token = self.reservations.acquire(self.FILE, "delete_staged")
+        self.assertEqual(staged_publish.BUSY, self.pub.try_publish(self.FILE, self._file_ev()))
+        record = self._rec(self.FILE)
+        self.assertEqual("publishing", record["phase"])
+        self.assertFalse(record["complete"])
+        token.release()
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._file_ev()))
