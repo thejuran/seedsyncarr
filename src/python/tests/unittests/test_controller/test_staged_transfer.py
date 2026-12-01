@@ -25,6 +25,7 @@ Controller.process() on a temporary downloads folder, with lftp mocked
 (staged_scenario.StagedScenarioBase).
 """
 
+import copy
 import os
 import re
 import shutil
@@ -975,3 +976,320 @@ class TestRefusalKind(_TransferCase):
         cmd, callback = self._queue_command(MOVIE)
         callback.on_success.assert_called_once()
         self.assertIsNone(cmd.refusal_kind)
+
+
+STAGING_UNAVAILABLE = ("New transfers are paused: the staging folder in the downloads folder is unavailable. "
+                       "They resume automatically when it is back.")
+
+
+class TestStagingUnavailableQueue(_TransferCase):
+    """D-55: no transfer starts and no staging root is made while the root is missing beside staged records."""
+
+    def _queue_command(self, name, origin=Origin.USER):
+        cmd = Controller.Command(Action.QUEUE, name, origin=origin)
+        callback = MagicMock()
+        cmd.add_callback(callback)
+        self.controller.queue_command(cmd)
+        self.controller.process()
+        return cmd, callback
+
+    def _unavailable(self):
+        """Movie.mkv has a transferring record with a staged partial; Other.mkv is new; the root is removed."""
+        self._ready(MOVIE, 10)
+        rid = self._seed(MOVIE)
+        self._stage_partial(MOVIE, MOVIE, 4)
+        self._ready(OTHER, 10)
+        shutil.rmtree(self._root())
+        self.assertIs(True, self._own().staging_unavailable())
+        return rid
+
+    def _swap_downloads(self):
+        """The downloads folder set aside and an empty folder in its place (a locked or unmounted share)."""
+        self.away = self.dl + "-away"
+        os.rename(self.dl, self.away)
+        os.mkdir(self.dl)
+
+    def _restore_downloads(self):
+        os.rmdir(self.dl)
+        os.rename(self.away, self.dl)
+
+    def _partial_bytes(self, rid):
+        with open(staged_path(self.dl, rid, MOVIE + Constants.LFTP_TEMP_FILE_SUFFIX), "rb") as f:
+            return f.read()
+
+    def test_user_queue_refused_while_staging_unavailable_resumed(self):
+        self._unavailable()
+        record = copy.deepcopy(self._record(MOVIE))
+        saves = list(self.saves)
+        cmd, callback = self._queue_command(MOVIE)
+        self._assert_refused(callback, 503)
+        self.assertEqual("staging_unavailable", cmd.refusal_kind)
+        self.assertEqual(STAGING_UNAVAILABLE, self._message(callback))
+        self.assertNotIn(self.dl, self._message(callback))
+        self.mock_lftp_manager.queue.assert_not_called()
+        self.assertFalse(os.path.lexists(self._root()))
+        self.assertEqual(record, self._record(MOVIE))
+        self.assertEqual(saves, self.saves)
+
+    def test_user_queue_refused_while_staging_unavailable_fresh(self):
+        self._unavailable()
+        self.persist.stopped_file_names.add(OTHER)
+        self.persist.downloaded_file_names.add(OTHER)
+        self.persist.imported_file_names.add(OTHER)
+        cmd, callback = self._queue_command(OTHER)
+        self._assert_refused(callback, 503)
+        self.assertEqual("staging_unavailable", cmd.refusal_kind)
+        self.assertEqual(STAGING_UNAVAILABLE, self._message(callback))
+        self.assertIsNone(self._record(OTHER))
+        self.assertNotIn(OTHER, self._own().collision_markers())
+        self.assertIn(OTHER, self.persist.stopped_file_names)
+        self.assertIn(OTHER, self.persist.downloaded_file_names)
+        self.assertIn(OTHER, self.persist.imported_file_names)
+        self.mock_lftp_manager.queue.assert_not_called()
+        self.assertFalse(os.path.lexists(self._root()))
+
+    def test_auto_queue_command_skipped_while_staging_unavailable(self):
+        self._unavailable()
+        for name in (MOVIE, OTHER):
+            with self.subTest(name=name):
+                for _ in range(2):
+                    cmd, callback = self._queue_command(name, Origin.AUTO)
+                    callback.on_success.assert_called_once()
+                    callback.on_failure.assert_not_called()
+                    self.assertIsNone(cmd.refusal_kind)
+                self.assertEqual(1, len(self._skip_lines(name)))
+                self.assertEqual(1, len(self._skip_lines(name, "debug")))
+                self.assertIn("staging folder is unavailable", self._skip_lines(name)[0])
+        self.mock_lftp_manager.queue.assert_not_called()
+        self.assertFalse(os.path.lexists(self._root()))
+        self.assertIsNone(self._record(OTHER))
+
+    def test_staging_unavailable_is_checked_before_the_support_check(self):
+        self._unavailable()
+        probe = MagicMock(return_value=True)
+        with patch.object(StagedPublisher, "ensure_probed", probe):
+            cmd, callback = self._queue_command(MOVIE)
+        self._assert_refused(callback, 503)
+        probe.assert_not_called()
+
+    def test_staging_unavailable_refusal_wins_over_collision_and_publishing(self):
+        self._ready(PACK, PACK_FILES)
+        pending = {"e1.mkv": {"size": 6, "mtime_ns": 1, "ino": 1, "dev": 1, "run": "r"}}
+        self._seed(PACK, phase="publishing", pending_files=pending)
+        self._unavailable()
+        self._place(MOVIE, 3)
+        for name in (MOVIE, PACK):
+            with self.subTest(name=name):
+                cmd, callback = self._queue_command(name)
+                self._assert_refused(callback, 503)
+                self.assertEqual("staging_unavailable", cmd.refusal_kind)
+                self.assertNotIn(name, self._own().collision_markers())
+        self.mock_lftp_manager.queue.assert_not_called()
+
+    def test_queue_resumes_when_staging_root_is_back(self):
+        rid = self._unavailable()
+        self._assert_refused(self._queue_command(MOVIE)[1], 503)
+        os.mkdir(self._root())
+        os.chmod(self._root(), 0o700)
+        cmd, callback = self._queue_command(MOVIE)
+        callback.on_success.assert_called_once()
+        self.assertIsNone(cmd.refusal_kind)
+        self.assertEqual(rid, self._own().record_id(MOVIE))
+        self.mock_lftp_manager.queue.assert_called_once_with(MOVIE, False, staged_path(self.dl, rid))
+
+    def test_queue_not_refused_without_staged_records(self):
+        self._ready(MOVIE, 10)
+        self.assertFalse(os.path.lexists(self._root()))
+        cmd, callback = self._queue_command(MOVIE)
+        callback.on_success.assert_called_once()
+        self.assertIsNone(cmd.refusal_kind)
+        self.assertTrue(os.path.isdir(self._root()))
+        self.assertTrue(os.path.isdir(staged_path(self.dl, self._own().record_id(MOVIE))))
+
+    def test_staging_root_exists_and_is_synced_before_first_record_is_saved(self):
+        self._ready(MOVIE, 10)
+        self.assertFalse(os.path.lexists(self._root()))
+        events = []
+        real_sync = staged_publish.fsync_dir_fd
+
+        def sync(fd):
+            events.append("sync")
+            return real_sync(fd)
+
+        def save():
+            events.append(("save", self.persist.ownership_get(MOVIE) is not None, os.path.isdir(self._root())))
+            self._ordinary_save()
+
+        self.persist_callback.side_effect = save
+        with patch.object(staged_publish, "fsync_dir_fd", sync):
+            self._queue_command(MOVIE)[1].on_success.assert_called_once()
+        first_save = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[1])
+        self.assertTrue(events[first_save][2], events)
+        self.assertEqual(2, events[:first_save].count("sync"), events)
+
+    def test_first_transfer_refused_when_the_new_staging_root_cannot_be_synced(self):
+        self._ready(MOVIE, 10)
+        saves = list(self.saves)
+
+        def fail(fd):
+            raise OSError(5, "I/O error")
+        with patch.object(staged_publish, "fsync_dir_fd", fail):
+            callback = self._queue(MOVIE)
+            self._assert_refused(callback, 500)
+            self.assertEqual(NOT_STARTED, self._message(callback))
+            self.assertIsNone(self._record(MOVIE))
+            self.assertEqual(saves, self.saves)
+            self.mock_lftp_manager.queue.assert_not_called()
+            self._assert_no_staging_folder()
+            self._queue(MOVIE, Origin.AUTO).on_success.assert_called_once()
+            self.assertEqual(1, len(self._skip_lines(MOVIE)))
+            self.assertIsNone(self._record(MOVIE))
+            self.mock_lftp_manager.queue.assert_not_called()
+        self._queue(MOVIE).on_success.assert_called_once()
+        self.assertEqual("transferring", self._own().phase(MOVIE))
+
+    def test_unusable_staging_root_refuses_before_claim(self):
+        self._ready(MOVIE, 10)
+        decoy = self._decoy()
+        os.symlink(decoy, self._root())
+        saves = list(self.saves)
+        callback = self._queue(MOVIE)
+        self._assert_refused(callback, 500)
+        self.assertEqual(NOT_STARTED, self._message(callback))
+        self.assertIsNone(self._record(MOVIE))
+        self.assertEqual(saves, self.saves)
+        self._queue(MOVIE, Origin.AUTO).on_success.assert_called_once()
+        self.assertEqual(1, len(self._skip_lines(MOVIE)))
+        self.mock_lftp_manager.queue.assert_not_called()
+        self.assertEqual([], os.listdir(decoy))
+
+    def _mode(self, path):
+        return stat.S_IMODE(os.lstat(path).st_mode)
+
+    def test_resumed_queue_tightens_an_app_owned_staging_root_during_a_run(self):
+        rid, folder = self._stopped_partial()
+        data = self._partial_bytes(rid)
+        self.assertEqual("available", self._own().safe_publish_status)
+        os.chmod(self._root(), 0o755)
+        self.assertIs(False, self._own().staging_unavailable())
+        cmd, callback = self._queue_command(MOVIE)
+        callback.on_success.assert_called_once()
+        self.assertIsNone(cmd.refusal_kind)
+        self.assertEqual((MOVIE, False, folder), self.mock_lftp_manager.queue.call_args.args)
+        self.assertEqual(rid, self._own().record_id(MOVIE))
+        self.assertEqual(data, self._partial_bytes(rid))
+        self.assertEqual(0o700, self._mode(self._root()))
+
+    def test_resumed_queue_tightens_an_app_owned_staging_root_after_restart(self):
+        rid, folder = self._stopped_partial()
+        self._save_state()
+        os.chmod(self._root(), 0o755)
+        self._restart()
+        self.assertEqual("available", self._own().safe_publish_status)
+        self.assertEqual(rid, self._own().record_id(MOVIE))
+        self.assertEqual("transferring", self._own().phase(MOVIE))
+        self._cycle()
+        callback = self._queue(MOVIE)
+        callback.on_success.assert_called_once()
+        self.assertEqual((MOVIE, False, folder), self.mock_lftp_manager.queue.call_args.args)
+        self.assertEqual(0o700, self._mode(self._root()))
+
+    def test_resumed_queue_still_refuses_what_is_not_only_loose_bits(self):
+        rid, folder = self._stopped_partial()
+        self.assertEqual("available", self._own().safe_publish_status)
+        calls = self.mock_lftp_manager.queue.call_count
+
+        def refused():
+            callback = self._queue(MOVIE)
+            self._assert_refused(callback, 500)
+            self.assertEqual(NOT_STARTED, self._message(callback))
+            self.assertEqual(calls, self.mock_lftp_manager.queue.call_count)
+            self.assertEqual(rid, self._own().record_id(MOVIE))
+            self.assertEqual("transferring", self._own().phase(MOVIE))
+
+        with self.subTest("root of another owner"):
+            os.chmod(self._root(), 0o755)
+            with patch("controller.staged_publish.os.geteuid", return_value=os.geteuid() + 1):
+                refused()
+            self.assertEqual(0o755, self._mode(self._root()))
+            os.chmod(self._root(), 0o700)
+        with self.subTest("record folder with other bits"):
+            os.chmod(folder, 0o755)
+            refused()
+            self.assertEqual(0o755, self._mode(folder))
+            os.chmod(folder, 0o700)
+        with self.subTest("root replaced by a symbolic link"):
+            aside = os.path.join(self.outside, "root-aside")
+            os.rename(self._root(), aside)
+            decoy = self._decoy("other-folder")
+            os.symlink(decoy, self._root())
+            refused()
+            self.assertTrue(os.path.islink(self._root()))
+            self.assertEqual(decoy, os.readlink(self._root()))
+            self.assertEqual([], os.listdir(decoy))
+            self.assertEqual(0o700, self._mode(decoy))
+
+    def test_share_swapped_after_the_check_resumed_queue_creates_nothing(self):
+        rid, folder = self._queued_movie()
+        self._stage_partial(MOVIE, MOVIE, 4)
+        data = self._partial_bytes(rid)
+        self._ready(PACK, PACK_FILES)
+        self._queue(PACK).on_success.assert_called_once()
+        self.assertEqual("available", self._own().safe_publish_status)
+        records = {name: copy.deepcopy(self._record(name)) for name in (MOVIE, PACK)}
+        calls = self.mock_lftp_manager.queue.call_count
+        real = TransferOwnership.ensure_staging_root
+
+        def swapping(ownership):
+            self._swap_downloads()
+            return real(ownership)
+        with patch.object(TransferOwnership, "ensure_staging_root", swapping):
+            callback = self._queue(MOVIE)
+        self._assert_refused(callback, 500)
+        self.assertEqual(NOT_STARTED, self._message(callback))
+        self.assertEqual(calls, self.mock_lftp_manager.queue.call_count)
+        self.assertEqual([], os.listdir(self.dl))
+        for name, record in records.items():
+            self.assertEqual(record, self._record(name), name)
+        own = self._own()
+        for k in range(3):
+            self.assertEqual([], own.reconcile({}, True, True, False, set(), 10_000.0 + k * 1000.0, 100.0))
+        self.assertEqual([], os.listdir(self.dl))
+        for name, record in records.items():
+            self.assertEqual(record, self._record(name), name)
+        self._restore_downloads()
+        self.assertEqual(data, self._partial_bytes(rid))
+
+    def _fresh_queue_swapped_before_record_folder(self):
+        real = TransferOwnership.ensure_staging_dir
+        calls = self.mock_lftp_manager.queue.call_count
+
+        def swapping(ownership, name):
+            self._swap_downloads()
+            return real(ownership, name)
+        with patch.object(TransferOwnership, "ensure_staging_dir", swapping):
+            callback = self._queue(MOVIE)
+        self._assert_refused(callback, 500)
+        self.assertEqual(NOT_STARTED, self._message(callback))
+        self.assertEqual(calls, self.mock_lftp_manager.queue.call_count)
+        self.assertEqual([], os.listdir(self.dl))
+        self.assertIsNone(self._record(MOVIE))
+        self.assertIsNone(ControllerPersist.from_file(self.state_path).ownership_get(MOVIE))
+
+    def test_share_swapped_before_the_record_folder_fresh_queue_creates_nothing(self):
+        self._ready(MOVIE, 10)
+        self.assertFalse(os.path.lexists(self._root()))
+        self._fresh_queue_swapped_before_record_folder()
+        self._restore_downloads()
+
+    def test_share_swapped_before_the_record_folder_fresh_queue_keeps_an_older_record(self):
+        self._ready(PACK, PACK_FILES)
+        rid = self._seed(PACK)
+        self._stage(PACK, PACK_FILES)
+        record = copy.deepcopy(self._record(PACK))
+        self._ready(MOVIE, 10)
+        self._fresh_queue_swapped_before_record_folder()
+        self.assertEqual(record, self._record(PACK))
+        self.assertEqual(rid, ControllerPersist.from_file(self.state_path).ownership_get(PACK)["id"])
+        self._restore_downloads()
+        self.assertTrue(os.path.isfile(staged_path(self.dl, rid, PACK, "e1.mkv")))

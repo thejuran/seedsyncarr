@@ -13,6 +13,8 @@ REFUSAL_BUSY = "busy"
 # Owner decision D-55: no transfers while the staging folder is missing and
 # transfers are recorded in it; _handle_queue sets it together with code 503.
 REFUSAL_STAGING_UNAVAILABLE = "staging_unavailable"
+STAGING_UNAVAILABLE_MESSAGE = ("New transfers are paused: the staging folder in the downloads folder is "
+                               "unavailable. They resume automatically when it is back.")
 REFUSAL_KINDS = frozenset({REFUSAL_COLLISION, REFUSAL_BUSY, REFUSAL_STAGING_UNAVAILABLE})
 
 
@@ -28,8 +30,11 @@ class CommandProcessor:
     - Returning (success, error_msg, error_code) triples to the caller
       (error codes: 404 not found, 409 conflict / root busy, 428 completion
       could not be verified and the USER command did not carry
-      release_unverified, 500 lftp or internal error); a QUEUE refused with
-      409 also sets command.refusal_kind (REFUSAL_COLLISION or REFUSAL_BUSY)
+      release_unverified, 503 new transfers paused (safe moves unavailable,
+      or the staging folder missing while transfers are recorded in it,
+      D-55), 500 lftp or internal error); a QUEUE refused with 409 also sets
+      command.refusal_kind (REFUSAL_COLLISION or REFUSAL_BUSY), and one
+      refused with 503 for D-55 sets REFUSAL_STAGING_UNAVAILABLE
 
     Thread-safety: The _handle_* methods never take a Controller lock. They
     are called from Controller.__process_commands AFTER __model_lock is
@@ -181,7 +186,11 @@ class CommandProcessor:
           suppress or misrepresent the fresh lifecycle (stopped, downloaded,
           imported, per-child imports).
 
-        Inside the root reservation, in this order (D-50, D-41):
+        Inside the root reservation, in this order (D-55, D-50, D-41):
+        - while the staging folder is missing and transfers are recorded in
+          it (D-55), nothing starts: 503 with REFUSAL_STAGING_UNAVAILABLE for
+          USER, a skip logged once for AUTO; nothing is checked, claimed,
+          saved or created, and no mark is cleared;
         - safe publication must be available (the publisher's rate-limited
           re-check runs when it is not): otherwise 503 for USER, a skip
           logged once for AUTO; nothing is claimed or created;
@@ -190,6 +199,9 @@ class CommandProcessor:
           the start: 409 for USER, a skip logged once for AUTO, and a
           collision marker so the row shows Held;
         - the completion gate;
+        - the staging root, made (only when no transfer is recorded) and
+          synced to disk, or only opened and checked otherwise; a refusal
+          here claims nothing (500 for USER);
         - the claim, the save of a fresh record, the creation and
           verification of the transfer's private staging folder, and only
           then lftp, with that folder as the job's target. An unowned claim
@@ -238,6 +250,24 @@ class CommandProcessor:
             ), 409
 
         with reservation:
+            # Owner decision D-55: while the staging folder is missing and
+            # transfers are recorded in it, no transfer starts. This check is
+            # what tells the user why nothing starts; it stands before the
+            # support check and the collision check so their messages cannot
+            # be shown instead. It is not what keeps the staging root from
+            # being created: ensure_staging_root, ensure_staging_dir and the
+            # support check never create the root while staged records exist,
+            # whatever this check saw. "is True": tests that hand this class
+            # a mock ownership get a truthy mock answer.
+            if self.__ownership.staging_unavailable() is True:
+                if is_auto:
+                    self.__ownership.log_once(
+                        file.name, "staging_unavailable",
+                        "Skipping auto-queue of '{}': the staging folder is unavailable".format(
+                            sanitize_log_value(file.name)))
+                    return True, None, None
+                command.refusal_kind = REFUSAL_STAGING_UNAVAILABLE
+                return False, STAGING_UNAVAILABLE_MESSAGE, 503
             # Safe publication is a precondition of every start (D-50): a
             # status that is not "available" (not checked yet, or a check or
             # a move failed) is checked again here, at most every 30 seconds.
@@ -312,6 +342,24 @@ class CommandProcessor:
                     # staging folder is empty or absent (ended by startup
                     # recovery or the idle rule) and never a transfer without
                     # a record.
+                    #
+                    # The staging root exists and is synced before any record
+                    # of a new transfer is saved, so neither a crash nor a
+                    # power loss between the save and the creation of the
+                    # record folder can leave a record without a root; it
+                    # leaves a present root and an absent record folder,
+                    # ended by startup recovery or the idle rule as before.
+                    # With staged records the call only opens the root, so a
+                    # share that went away after the D-55 check is refused
+                    # here and nothing is created. "is False": see above.
+                    if self.__ownership.ensure_staging_root() is False:
+                        if is_auto:
+                            self.__ownership.log_once(
+                                file.name, "staging_root",
+                                "Skipping auto-queue of '{}': its transfer could not be started".format(
+                                    sanitize_log_value(file.name)))
+                            return True, None, None
+                        return False, "Transfer of '{}' could not be started".format(command.filename), 500
                     claim = self.__ownership.claim(file.name, file.is_dir)
                     if claim == ClaimResult.UNOWNED:
                         # A transfer SeedSyncarr cannot own is not started:

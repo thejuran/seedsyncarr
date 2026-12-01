@@ -757,7 +757,7 @@ class TestStartupWiring(_StagedCase):
         real_probe = staged_publish.probe_no_replace
         real_rename = staged_publish.no_replace_rename
 
-        def probe(path):
+        def probe(path, create_root=True):
             events.append("probe")
             return real_probe(path)
 
