@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 32/32 plans complete
+**Plans:** 32/34 plans complete
 
 Plans:
 **Wave 1**
@@ -258,6 +258,14 @@ Plans:
 **Wave 18** *(gap closure; blocked on Wave 17 completion)*
 
 - [x] 131.1-32-PLAN.md — Gate for plan 131.1-31: mutation checks M26 to M38 that show each test of the WR-01 fix is needed, the full local suite and ruff on its result, the validation record, and UAT items 2 and 3
+
+**Wave 19** *(gap closure; blocked on Wave 18 completion)*
+
+- [ ] 131.1-33-PLAN.md — Review warning WR-01, the path found at re-verification 2026-12-01: a staging folder that is gone or replaced when the scanner checks it during a staged scan is a failed scan, not a list of deleted folders, so a finished release waiting to be moved stays Syncing and is not queued again when the share is back. Not closed, accepted by the owner for 1.8.2 (D-57; full closure is backlog 999.11): a folder that is away and back as the same directory while one release is listed
+
+**Wave 20** *(gap closure; blocked on Wave 19 completion)*
+
+- [ ] 131.1-34-PLAN.md — Gate for plan 131.1-33: mutation checks M39 to M47 that show each test of the fix is needed, the full local suite and ruff on its result, the validation record, and the note on UAT item 3 (what is closed, and the limit that is still open)
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
@@ -430,6 +438,10 @@ Plans:
 **Disposition (2026-11-29):** Selected for v1.8.2 Pruning and Webhook Trust; promoted into Phase 133 (v1.8.2) on 2026-11-29 at roadmap creation. Retained here for provenance only; plan and track implementation in Phase 133, not as a separate backlog phase.
 
 **Captured:** 2026-11-20 (Phase 129 code review SA-02). If the web server cannot bind its port at startup (e.g. port 8800 taken by another NAS service, or the old server still holding it during a fast in-app restart), `httpserver.serve()` raises on the daemon server thread in `MyWSGIRefServer.run()` (`src/python/web/web_app_job.py`). The traceback goes to container stderr via `threading.excepthook`, not the app log, and `WebAppJob` keeps running: syncing continues but the UI is unreachable with nothing in the app log to explain it. Pre-existing (not introduced by Phase 129). **Scope:** record the startup exception in `run()` and have `WebAppJob.execute()` raise it so `Job.run` logs a clear "web server could not start" error to the app log and the existing shutdown/restart path handles it; add a test with a pre-bound port. **Owner ruling 2026-11-20:** fix as its own backlog item, not inside Phase 129; not in v1.8.1 unless the owner promotes it.
+
+### 999.11: Read the staging folder through directory handles (close the WR-01 away-and-back race)
+
+**Captured:** 2026-12-01 (Phase 131.1 gap planning, Codex review WR-01 tail rounds 1-2; owner decision D-57 in `131.1-CONTEXT.md`). After plans 131.1-33/34 the staged scanner detects a staging root that is gone or replaced when it checks, but a root that goes away and comes back as the same directory while one record folder is being listed is not seen: `SystemScanner` skips entries that vanish and returns a short or empty listing as good, so a finished, unpublished release can be submitted to lftp again (no data lost, record kept). **Scope:** a staged-scan traversal that opens the staging root once and walks record folders, file metadata and lftp status files relative to directory handles (`os.scandir`/`dir_fd`), treating ambiguous read failures as a failed scan; downloads-folder scanning unchanged; tests for recursive paths and status-file reads; validate on the NAS share (DSM/SMB behaviour). "Two consecutive good scans" in the auto-queue was considered and rejected as not a closure. **Owner ruling 2026-12-01:** backlog, not in 1.8.2; accepted limit for 1.8.2 is T-131.1-33-03.
 
 ## Following milestone: Performance and Usability (conditional)
 

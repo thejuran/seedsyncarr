@@ -2,14 +2,14 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Phase 131.1 WR-01 plans 31-32 executed; re-verification gaps_found (1 minor: mid-scan share drop), owner decision pending"
-stopped_at: "Phase 131.1 plans 31-32 executed 2026-12-01 (32/32); re-verification gaps_found 20/21, has_blocking_gaps false: staged scanner reads a mid-scan root loss as folders gone (review WR-01 round 2); owner to choose fix now or backlog; PR CI and NAS checks still pending"
-last_updated: "2026-12-01T20:30:00.000Z"
-last_activity: 2026-12-01 -- Phase 131.1 WR-01 gap plans 31-32 executed; re-verification gaps_found (1 minor)
+status: "Phase 131.1 gap plans 33-34 planned (WR-01 tail: mid-scan staging root loss); narrowed fix, residual accepted under D-57"
+stopped_at: "Phase 131.1 gap plans 131.1-33/34 planned 2026-12-01 (32/34 executed); plan-checker passed, Codex WR-01 tail round 3 READY TO EXECUTE; owner D-57: ship narrowed fix, away-and-back race accepted, full closure backlog 999.11; next /bm:execute-phase 131.1 --gaps-only; PR CI and NAS checks still pending"
+last_updated: "2026-12-01T20:13:54.000Z"
+last_activity: 2026-12-01 -- Phase 131.1 gap plans 33-34 planned (WR-01 tail, D-57)
 progress:
   total_phases: 6
   completed_phases: 1
-  total_plans: 53
+  total_plans: 55
   completed_plans: 53
   percent: 17
 ---
@@ -26,13 +26,15 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 131.1 (staging-based-transfer-ownership) — WR-01 plans 31-32 executed; re-verification gaps_found 20/21 (1 minor gap, owner decision)
-Plan: 32 of 32 executed (WR-01 plans 31-32 executed 2026-12-01)
+Plan: 32 of 34 executed (gap plans 131.1-33/34 planned 2026-12-01, not executed)
 Status: Phase 131.1 executed 2026-12-01 on branch gsd/phase-131.1-staging-based-transfer-ownership (stacked on the unmerged Phase 131 branch). Local gates green (Python 3199 passed / 62 rar skips; ruff clean; Angular 760/760; Linux arm64 image 3287 passed). Code review: 1 blocker (CR-01), 6 warnings, SA-01..SA-04 set aside for owner ruling. Verification gaps_found 8/9: CR-01 confirmed by reproduction — a present-but-empty downloads folder (locked share / unmounted volume) retires every staged record at startup and after two idle checks; nothing deleted or wrongly pruned, but Held items, resume state and ownership of moved releases are lost. Verifier recommends folding WR-03 (staged scanner fatal on race/permission error) and WR-05 (every 409 shown as collision) into the gap plan. Gap closure 2026-12-01: plans 25-30 executed (CR-01 startup, idle rule and publication; D-55 queue refusal, support-check postponement and auto-queue pause; WR-03; WR-05). Gate 131.1-28 on the merged result: Python 3292 passed / 62 skipped (macOS, five modules excluded); ruff clean; Angular 776/776, lint clean; e2e type-check clean; Linux arm64 container, native on an arm64 Docker host 3380 passed / 62 rar skips; mutations M13-M25 all caught. SECURITY.md residuals 4 and 6, docs/CONFIGURATION.md and the CHANGELOG draft aligned; limits (a)-(g) documented as accepted by the owner (D-56). Native amd64 Linux and e2e pending PR CI. Re-verification 2026-12-01: human_needed 9/9 (CR-01 closed). Owner ruling the same day: fix WR-01 now; WR-02 and WR-03 go to the backlog. Plans 131.1-31 and 131.1-32 executed 2026-12-01: Python 3320 passed / 62 skipped (macOS exclusions), ruff clean, mutations M26-M38 all caught. Code review re-review: 1 warning (staged scanner checks the root only at scan start; a share drop mid-scan reads as folders gone, so a finished unpublished release can be re-sent to lftp if the share returns within one scan interval), 4 info, SA-01 (gate waits logged at DEBUG only). Re-verification gaps_found 20/21, has_blocking_gaps false; verifier recommends fixing before the tag (owner ruling to close WR-01 fully). docs/CONFIGURATION.md:120 confirmed still accurate.
-Last activity: 2026-12-01 -- Phase 131.1 WR-01 gap plans 31-32 executed; re-verification gaps_found (1 minor)
+Last activity: 2026-12-01 -- Phase 131.1 gap plans 33-34 planned (WR-01 tail, D-57)
 
 ## Accumulated Context
 
 ### Roadmap Evolution
+
+- 2026-12-01: Phase 131.1 remaining WR-01 path (staging root lost mid-scan, after the root listing): owner started gap planning (`/bm:plan-phase 131.1 --gaps`), choosing to fix before the 1.8.2 tag rather than backlog it, consistent with the earlier ruling to close WR-01 fully. Gap plans 131.1-33 (tdd, wave 19: staged scanner keeps the root's device and inode and fails the scan if the root changed before a folder is classified absent or a good result is returned) and 131.1-34 (mutations M39-M47, full suite, VALIDATION and HUMAN-UAT records, wave 20) planned after three plan-checker and three Codex rounds (WR-01 tail rounds 1-3). Owner decision D-57 (131.1-CONTEXT.md): ship this narrowed fix in 1.8.2 and accept limit T-131.1-33-03 (a root away and back as the same directory while one record folder is listed is not detected; a finished release can be fetched again); full closure (handle-based staged traversal) is backlog 999.11. Nothing implemented.
 
 - 2026-12-01: Phase 131.1 owner ruling on the gap-closure review warnings: fix WR-01 before the 1.8.2 tag; WR-02 (non-OS errors in the staged scan stop the service) and WR-03 (repeat-outage warnings logged at DEBUG) to backlog (recorded in deferred-items.md). WR-01 plans 131.1-31 (tdd, wave 17) and 131.1-32 (mutations M26-M38, full suite, VALIDATION and HUMAN-UAT records, wave 18) planned after three plan-checker and four Codex rounds plus one owner-approved extra revision. Design: a missing staging root is a failed staged scan, so the last listing is kept; an unreadable record folder keeps its previous entry with its original scan time; automatic queueing of a name with a transferring record waits for a successful staged scan that started (monotonic clock) after the share returned, after lftp was last seen with a job for it, and after its last submission. Closes the duplicate fetch after a restart during an outage, after a share drop within one scan interval of completion, and for a resumed job that ends before its first status poll. Behaviour change: kept partials resume after the first qualifying staged scan once the share is back, not in the first auto-queue cycle. A transfer whose staging folder stays unreadable is no longer retried automatically. Queueing by hand is not held back. Nothing implemented.
 
@@ -244,7 +246,7 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 ## Session Continuity
 
 Last session: 2026-12-01T15:17:25.419Z
-Stopped at: Phase 131.1 WR-01 plans 31-32 executed (32/32 plans); re-verification gaps_found 20/21 (mid-scan root loss, minor); owner decision: fix now via /bm:plan-phase 131.1 --gaps or backlog; native amd64 Linux and e2e pending PR CI
+Stopped at: Phase 131.1 gap plans 131.1-33/34 planned (32/34 executed); owner D-57 accepts the away-and-back residual, full closure backlog 999.11; next /bm:execute-phase 131.1 --gaps-only; native amd64 Linux and e2e pending PR CI
 Next action: re-verification of Phase 131.1 (bm-verifier) on the gap-closure result; then PR CI (native amd64 Linux, e2e). Phase 131 still needs Linux PR CI at HEAD and owner rulings on WR-01 routing and wall-clock stamps.
 
 **Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
