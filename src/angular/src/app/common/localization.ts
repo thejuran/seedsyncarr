@@ -130,7 +130,9 @@ export class Localization {
         public static readonly PARTIAL_DISMISSED_NOTICE = (succeeded: number, failed: number): string =>
             `Dismissed ${succeeded} notice${succeeded === 1 ? "" : "s"}. ${failed} failed.`;
 
-        // Queue refusals: the item is already in the downloads folder, or new transfers are paused
+        // Queue refusals: the item is already in the downloads folder, the item is busy with
+        // another operation, new transfers are paused (safe moves unavailable), or the staging
+        // folder in the downloads folder is unavailable
         public static readonly COLLISION_NOT_QUEUED_ONE = (name: string): string =>
             `Not queued: ${name} is already in the downloads folder — move or delete it, then queue again`;
         public static readonly COLLISION_NOT_QUEUED_MANY = (count: number): string =>
@@ -140,6 +142,16 @@ export class Localization {
             `— move or delete them, then queue again`;
         public static readonly TRANSFERS_PAUSED_NOT_QUEUED =
             "Not queued: new transfers are paused because safe moves into the downloads folder aren't available";
+        public static readonly BUSY_NOT_QUEUED_ONE = (name: string): string =>
+            `Not queued: ${name} is busy with another operation — try again in a moment`;
+        public static readonly BUSY_NOT_QUEUED_MANY = (count: number): string =>
+            `Not queued: ${count} items are busy with another operation — try again in a moment`;
+        public static readonly BUSY_PARTIAL_QUEUED = (succeeded: number, failed: number): string =>
+            `Queued ${succeeded} file${succeeded === 1 ? "" : "s"}. ${failed} busy with another operation ` +
+            `— try again in a moment`;
+        public static readonly STAGING_UNAVAILABLE_NOT_QUEUED =
+            "Not queued: new transfers are paused because the staging folder in your downloads folder " +
+            "is unavailable — they resume automatically when it's back";
 
         // Error messages
         public static readonly ERROR = (message: string): string =>

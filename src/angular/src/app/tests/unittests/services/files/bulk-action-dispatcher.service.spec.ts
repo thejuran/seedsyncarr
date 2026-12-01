@@ -418,62 +418,154 @@ describe("BulkActionDispatcher", () => {
         }));
     });
 
-    describe("queue refusals (409 collision, 503 paused)", () => {
-        const refused = (file: string, code: number): BulkFileResult =>
-            ({file, success: false, error: "server detail", error_code: code});
+    describe("queue refusals (code and error_kind together)", () => {
+        const refused = (file: string, code: number, kind?: string): BulkFileResult =>
+            kind === undefined
+                ? {file, success: false, error: "server detail", error_code: code}
+                : {file, success: false, error: "server detail", error_code: code, error_kind: kind};
+        const GENERIC_ONE_QUEUED_TWO_FAILED = "Queued 1 file. 2 failed.";
+        const GENERIC_NONE_QUEUED_ONE_FAILED = "Queued 0 files. 1 failed.";
+        const GENERIC_NONE_QUEUED_TWO_FAILED = "Queued 0 files. 2 failed.";
+        const STAGING_TEXT =
+            "Not queued: new transfers are paused because the staging folder in your downloads folder " +
+            "is unavailable — they resume automatically when it's back";
 
         function lastToast(): Notification {
             return notification.show.calls.mostRecent().args[0];
         }
 
-        it("names the item when the only requested file collides", fakeAsync(() => {
-            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([refused("Pack", 409)])));
-            dispatcher.dispatchQueue(["Pack"]);
+        function queueWith(results: BulkFileResult[]): void {
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult(results)));
+            dispatcher.dispatchQueue(results.map(r => r.file));
             tick();
+        }
+
+        it("names the item when the only requested file collides", fakeAsync(() => {
+            queueWith([refused("Pack", 409, "collision")]);
             expect(lastToast().level).toBe(Notification.Level.WARNING);
             expect(lastToast().text).toBe(
                 "Not queued: Pack is already in the downloads folder — move or delete it, then queue again");
         }));
 
         it("counts the items when several requested files all collide", fakeAsync(() => {
-            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
-                refused("A", 409), refused("B", 409), refused("C", 409)
-            ])));
-            dispatcher.dispatchQueue(["A", "B", "C"]);
-            tick();
+            queueWith([refused("A", 409, "collision"), refused("B", 409, "collision"), refused("C", 409, "collision")]);
             expect(lastToast().text).toBe(
                 "Not queued: 3 items are already in the downloads folder — move or delete them, then queue again");
         }));
 
         it("uses the partial collision text when some were queued", fakeAsync(() => {
-            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
-                {file: "A", success: true}, refused("B", 409), refused("C", 409)
-            ])));
-            dispatcher.dispatchQueue(["A", "B", "C"]);
-            tick();
+            queueWith([{file: "A", success: true}, refused("B", 409, "collision"), refused("C", 409, "collision")]);
             expect(lastToast().level).toBe(Notification.Level.WARNING);
             expect(lastToast().text).toBe(
                 "Queued 1 file. 2 already in the downloads folder — move or delete them, then queue again");
         }));
 
-        it("shows the paused text when every failure is 503", fakeAsync(() => {
-            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
-                refused("A", 503), refused("B", 503)
-            ])));
-            dispatcher.dispatchQueue(["A", "B"]);
-            tick();
+        it("names the item when the only requested file is busy", fakeAsync(() => {
+            queueWith([refused("Pack", 409, "busy")]);
+            const toast = lastToast();
+            expect(toast.level).toBe(Notification.Level.WARNING);
+            expect(toast.text).toBe("Not queued: Pack is busy with another operation — try again in a moment");
+            expect(notification.hide).not.toHaveBeenCalled();
+            tick(5000);
+            expect(notification.hide).toHaveBeenCalledWith(toast);
+        }));
+
+        it("counts the items when several requested files are busy", fakeAsync(() => {
+            queueWith([refused("A", 409, "busy"), refused("B", 409, "busy"), refused("C", 409, "busy")]);
+            expect(lastToast().text).toBe(
+                "Not queued: 3 items are busy with another operation — try again in a moment");
+        }));
+
+        it("uses the partial busy text when some were queued", fakeAsync(() => {
+            queueWith([{file: "A", success: true}, refused("B", 409, "busy"), refused("C", 409, "busy")]);
+            expect(lastToast().level).toBe(Notification.Level.WARNING);
+            expect(lastToast().text).toBe(
+                "Queued 1 file. 2 busy with another operation — try again in a moment");
+        }));
+
+        it("WR-05 regression: a 409 without error_kind never says move or delete", fakeAsync(() => {
+            queueWith([refused("Pack", 409)]);
+            expect(lastToast().text).toBe(GENERIC_NONE_QUEUED_ONE_FAILED);
+            expect(lastToast().text).not.toContain("move or delete");
+        }));
+
+        it("uses the generic text for an unknown error_kind", fakeAsync(() => {
+            queueWith([refused("Pack", 409, "something_else")]);
+            expect(lastToast().text).toBe(GENERIC_NONE_QUEUED_ONE_FAILED);
+        }));
+
+        it("uses the generic text when collision and busy are mixed", fakeAsync(() => {
+            queueWith([refused("A", 409, "collision"), refused("B", 409, "busy")]);
+            expect(lastToast().text).toBe(GENERIC_NONE_QUEUED_TWO_FAILED);
+            expect(lastToast().text).not.toContain("move or delete");
+        }));
+
+        it("mismatch: collision with 503 uses the generic text", fakeAsync(() => {
+            queueWith([refused("Pack", 503, "collision")]);
+            expect(lastToast().text).toBe(GENERIC_NONE_QUEUED_ONE_FAILED);
+            expect(lastToast().text).not.toContain("move or delete");
+        }));
+
+        it("mismatch: collision with 500 uses the generic text", fakeAsync(() => {
+            queueWith([refused("Pack", 500, "collision")]);
+            expect(lastToast().text).toBe(GENERIC_NONE_QUEUED_ONE_FAILED);
+            expect(lastToast().text).not.toContain("move or delete");
+        }));
+
+        it("mismatch: busy with 503 uses the generic text", fakeAsync(() => {
+            queueWith([refused("Pack", 503, "busy")]);
+            expect(lastToast().text).toBe(GENERIC_NONE_QUEUED_ONE_FAILED);
+        }));
+
+        it("mismatch: staging_unavailable with 409 uses the generic text", fakeAsync(() => {
+            queueWith([refused("Pack", 409, "staging_unavailable")]);
+            expect(lastToast().text).toBe(GENERIC_NONE_QUEUED_ONE_FAILED);
+        }));
+
+        it("shows the staging-folder text for one item refused with 503 staging_unavailable", fakeAsync(() => {
+            queueWith([refused("Pack", 503, "staging_unavailable")]);
+            const toast = lastToast();
+            expect(toast.level).toBe(Notification.Level.WARNING);
+            expect(toast.text).toBe(STAGING_TEXT);
+            expect(toast.text).not.toContain("move or delete");
+            expect(toast.text).not.toContain("safe moves");
+            tick(5000);
+            expect(notification.hide).toHaveBeenCalledWith(toast);
+        }));
+
+        it("shows the staging-folder text for several items", fakeAsync(() => {
+            queueWith([
+                refused("A", 503, "staging_unavailable"), refused("B", 503, "staging_unavailable"),
+                refused("C", 503, "staging_unavailable")
+            ]);
+            expect(lastToast().text).toBe(STAGING_TEXT);
+        }));
+
+        it("shows the staging-folder text when some were queued", fakeAsync(() => {
+            queueWith([
+                {file: "A", success: true}, refused("B", 503, "staging_unavailable"),
+                refused("C", 503, "staging_unavailable")
+            ]);
+            expect(lastToast().text).toBe(STAGING_TEXT);
+            expect(lastToast().text).not.toContain("move or delete");
+            expect(lastToast().text).not.toContain("safe moves");
+        }));
+
+        it("uses the generic text when staging_unavailable and a bare 503 are mixed", fakeAsync(() => {
+            queueWith([refused("A", 503, "staging_unavailable"), refused("B", 503)]);
+            expect(lastToast().text).toBe(GENERIC_NONE_QUEUED_TWO_FAILED);
+        }));
+
+        it("shows the paused text when every failure is 503 without a reason", fakeAsync(() => {
+            queueWith([refused("A", 503), refused("B", 503)]);
             expect(lastToast().level).toBe(Notification.Level.WARNING);
             expect(lastToast().text).toBe(
                 "Not queued: new transfers are paused because safe moves into the downloads folder aren't available");
         }));
 
         it("keeps the generic partial text when 409 and 500 are mixed", fakeAsync(() => {
-            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
-                {file: "A", success: true}, refused("B", 409), refused("C", 500)
-            ])));
-            dispatcher.dispatchQueue(["A", "B", "C"]);
-            tick();
-            expect(lastToast().text).toBe("Queued 1 file. 2 failed.");
+            queueWith([{file: "A", success: true}, refused("B", 409), refused("C", 500)]);
+            expect(lastToast().text).toBe(GENERIC_ONE_QUEUED_TWO_FAILED);
         }));
 
         it("still stays quiet when every failure needs confirmation", fakeAsync(() => {
@@ -487,7 +579,7 @@ describe("BulkActionDispatcher", () => {
         }));
 
         it("applies to queue only: a delete_local 409 keeps the partial text", fakeAsync(() => {
-            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([refused("Pack", 409)])));
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([refused("Pack", 409, "collision")])));
             void dispatcher.confirmAndDispatchDeleteLocal(["Pack"], 1);
             tick();
             expect(lastToast().text).toBe("Deleted 0 local files. 1 failed.");
