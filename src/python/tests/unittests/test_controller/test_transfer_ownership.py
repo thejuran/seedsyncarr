@@ -190,6 +190,7 @@ class BaseTransferOwnershipTestCase(unittest.TestCase):
 
     def _claim_staging(self, name="Pack", is_dir=True):
         """A FRESH claim of name with its (empty) staging folder created; returns the record id."""
+        self.assertTrue(self.own.ensure_staging_root())
         self.assertEqual(ClaimResult.FRESH, self.own.claim(name, is_dir))
         self.assertIsNotNone(self.own.ensure_staging_dir(name))
         return self.own.record_id(name)

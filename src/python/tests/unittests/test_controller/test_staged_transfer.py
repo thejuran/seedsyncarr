@@ -1259,3 +1259,37 @@ class TestStagingUnavailableQueue(_TransferCase):
             self.assertEqual(record, self._record(name), name)
         self._restore_downloads()
         self.assertEqual(data, self._partial_bytes(rid))
+
+    def _fresh_queue_swapped_before_record_folder(self):
+        real = TransferOwnership.ensure_staging_dir
+        calls = self.mock_lftp_manager.queue.call_count
+
+        def swapping(ownership, name):
+            self._swap_downloads()
+            return real(ownership, name)
+        with patch.object(TransferOwnership, "ensure_staging_dir", swapping):
+            callback = self._queue(MOVIE)
+        self._assert_refused(callback, 500)
+        self.assertEqual(NOT_STARTED, self._message(callback))
+        self.assertEqual(calls, self.mock_lftp_manager.queue.call_count)
+        self.assertEqual([], os.listdir(self.dl))
+        self.assertIsNone(self._record(MOVIE))
+        self.assertIsNone(ControllerPersist.from_file(self.state_path).ownership_get(MOVIE))
+
+    def test_share_swapped_before_the_record_folder_fresh_queue_creates_nothing(self):
+        self._ready(MOVIE, 10)
+        self.assertFalse(os.path.lexists(self._root()))
+        self._fresh_queue_swapped_before_record_folder()
+        self._restore_downloads()
+
+    def test_share_swapped_before_the_record_folder_fresh_queue_keeps_an_older_record(self):
+        self._ready(PACK, PACK_FILES)
+        rid = self._seed(PACK)
+        self._stage(PACK, PACK_FILES)
+        record = copy.deepcopy(self._record(PACK))
+        self._ready(MOVIE, 10)
+        self._fresh_queue_swapped_before_record_folder()
+        self.assertEqual(record, self._record(PACK))
+        self.assertEqual(rid, ControllerPersist.from_file(self.state_path).ownership_get(PACK)["id"])
+        self._restore_downloads()
+        self.assertTrue(os.path.isfile(staged_path(self.dl, rid, PACK, "e1.mkv")))

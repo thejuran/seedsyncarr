@@ -54,6 +54,11 @@ class BaseStagingTestCase(BaseTransferOwnershipTestCase):
         shutil.rmtree(self.root)
         return record_id
 
+    def _make_staging_root(self):
+        """The staging root as SeedSyncarr makes it before a claim: a directory with mode 0700."""
+        os.mkdir(self.root, 0o700)
+        os.chmod(self.root, 0o700)
+
     def _decoy(self):
         decoy = os.path.join(self.parent, "decoy-" + uuid.uuid4().hex)
         os.mkdir(decoy)
@@ -123,6 +128,7 @@ class TestStagingPaths(BaseStagingTestCase):
         old = os.umask(0)
         self.addCleanup(os.umask, old)
         record_id = self._seed_bare("Pack")
+        self._make_staging_root()
         path = self.own.ensure_staging_dir("Pack")
         self.assertEqual(os.path.join(self.root, record_id), path)
         self.assertTrue(os.path.isdir(path))
@@ -204,6 +210,7 @@ class TestStagingPaths(BaseStagingTestCase):
 
     def test_ensure_refuses_root_swapped_for_symlink_after_verification(self):
         record_id = self._seed_bare("Pack")
+        self._make_staging_root()
         decoy, wrapper = self._swap_after(lambda rid: self.root)
         with patch("controller.staged_publish.open_record_dir", side_effect=wrapper):
             self.assertIsNone(self.own.ensure_staging_dir("Pack"))
@@ -212,6 +219,7 @@ class TestStagingPaths(BaseStagingTestCase):
 
     def test_ensure_refuses_record_dir_swapped_for_symlink_after_verification(self):
         record_id = self._seed_bare("Pack")
+        self._make_staging_root()
         decoy, wrapper = self._swap_after(lambda rid: os.path.join(self.root, rid))
         with patch("controller.staged_publish.open_record_dir", side_effect=wrapper):
             self.assertIsNone(self.own.ensure_staging_dir("Pack"))
@@ -230,6 +238,7 @@ class TestStagingPaths(BaseStagingTestCase):
     def test_staging_is_vacant(self):
         record_id = self._seed_bare("Pack")
         self.assertFalse(self.own.staging_is_vacant("Pack"))
+        self._make_staging_root()
         path = self.own.ensure_staging_dir("Pack")
         self.assertTrue(self.own.staging_is_vacant("Pack"))
         os.mkdir(os.path.join(path, "sub"))
@@ -313,6 +322,7 @@ class TestStagingPaths(BaseStagingTestCase):
 
     def test_remove_vacant_staging_dir(self):
         self._seed_bare("Pack")
+        self._make_staging_root()
         path = self.own.ensure_staging_dir("Pack")
         self.assertTrue(self.own.remove_vacant_staging_dir("Pack"))
         self.assertFalse(os.path.lexists(path))
@@ -1511,3 +1521,49 @@ class TestStagingUnavailable(BaseStagingTestCase):
         self.assertIs(True, self.own.staging_unavailable())
         self.assertFalse(self.own.finish_staged_delete("Pub", record_id))
         self.assertIs(True, self.own.staging_unavailable())
+
+    # The record-folder step only opens the staging root
+
+    def test_ensure_staging_dir_never_creates_the_root(self):
+        self._seed_bare("Pack")
+        listing = sorted(os.listdir(self.tmp))
+        self.assertIsNone(self.own.ensure_staging_dir("Pack"))
+        self.assertEqual(listing, sorted(os.listdir(self.tmp)))
+        self.assertFalse(os.path.lexists(self.root))
+        self._assert_one_warning("Pack", "missing")
+
+    def _two_transferring(self):
+        rid = self._seed("Pack", files={"e1.mkv": b"t" * 7})
+        self._seed("Second", files={"e2.mkv": b"s" * 3})
+        records = {name: dict(self.persist.ownership_get(name)) for name in ("Pack", "Second")}
+        with open(staged_path(self.tmp, rid, "Pack", "e1.mkv"), "rb") as f:
+            data = f.read()
+        return rid, records, data
+
+    def test_swap_before_ensure_staging_dir_creates_nothing(self):
+        rid, records, data = self._two_transferring()
+        wrapper = self._swap_once_wrapper(_REAL_OPEN_DOWNLOADS_DIR)
+        with patch.object(staged_publish, "open_downloads_dir", wrapper):
+            self.assertIsNone(self.own.ensure_staging_dir("Pack"))
+        self.assertEqual([], os.listdir(self.tmp))
+        self._assert_records(records)
+        for k in range(5):
+            self.assertEqual([], self._reconcile({}, 1000.0 + k, local_listing_nonempty=False))
+        for k in range(5):
+            self.assertEqual([], self._reconcile({}, 2000.0 + k, local_listing_nonempty=True))
+        self.assertEqual([], os.listdir(self.tmp))
+        for name, record in records.items():
+            self.assertEqual(record["id"], self.own.record_id(name))
+            self.assertEqual("transferring", self.own.phase(name))
+        self._remount()
+        self._assert_staged_data(rid, data)
+
+    def test_swap_after_root_open_creates_nothing_in_the_stand_in(self):
+        rid, records, data = self._two_transferring()
+        wrapper = self._swap_once_wrapper(_REAL_OPEN_RECORD_DIR)
+        with patch.object(staged_publish, "open_record_dir", wrapper):
+            self.assertIsNone(self.own.ensure_staging_dir("Pack"))
+        self.assertEqual([], os.listdir(self.tmp))
+        self._assert_records(records)
+        self._remount()
+        self._assert_staged_data(rid, data)
