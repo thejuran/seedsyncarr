@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 15/24 plans executed
+**Plans:** 16/24 plans executed
 
 Plans:
 **Wave 1**
@@ -205,7 +205,7 @@ Plans:
 
 **Wave 6** *(blocked on Wave 5 completion)*
 
-- [ ] 131.1-16-PLAN.md — The switch: every transfer starts in its own private staging folder, only after a passed safe-move check; an existing item at the destination refuses the transfer; pre-upgrade partials are collisions and stay untouched; the old downloads-folder completion and startup voiding removed in the same step
+- [x] 131.1-16-PLAN.md — The switch: every transfer starts in its own private staging folder, only after a passed safe-move check; an existing item at the destination refuses the transfer; pre-upgrade partials are collisions and stay untouched; the old downloads-folder completion and startup voiding removed in the same step
 
 **Wave 7** *(blocked on Wave 6 completion)*
 
