@@ -1,11 +1,14 @@
 """
 Contract tests for TransferOwnership, the single writer of ownership records.
 
-The collaborator decides from what is on disk whether a transfer is
-SeedSyncarr's own (empty destination), a resume of its own transfer (record
-already there) or a completion of someone else's content (never owned). These
-tests run it against a real temporary downloads folder and a real
-ControllerPersist.
+A transfer is SeedSyncarr's own only when it was claimed while nothing
+occupied its name in the downloads folder, written into a private staging
+folder and published from there: the files recorded as owned are the ones
+captured in staging, moved into the downloads folder with a no-replace move.
+Anything found in the downloads folder is never recorded. These tests run the
+collaborator against a real temporary downloads folder and a real
+ControllerPersist, and build owned releases through the real publication
+steps.
 """
 
 import collections
@@ -22,7 +25,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from common import Constants
-from controller import transfer_ownership
+from controller import staged_publish, transfer_ownership
 from controller.controller_persist import ControllerPersist
 from system import SystemScanner
 from controller.transfer_ownership import (
@@ -32,6 +35,8 @@ from controller.transfer_ownership import (
     TRANSIENT_REASONS,
 )
 
+from tests.unittests.test_controller.staging_support import staged_path
+
 
 HOUR = 3600.0
 THRESHOLD = 100.0
@@ -40,6 +45,10 @@ CAUSE_LOCAL_GONE = "local copy no longer present"
 CAUSE_ABSENT = "gone from seedbox and local folder"
 CAUSE_ABANDONED = "transfer abandoned before writing anything"
 CAUSE_LEFTOVER = getattr(transfer_ownership, "_CAUSE_LEFTOVER", "leftover lftp file next to the finished file")
+CAUSE_UNVERIFIED = "nothing staged; the copy in the downloads folder is not recorded"
+
+# Entry budget of the capture of a staged release in these tests.
+CAPTURE_NODE_LIMIT = 1000
 
 # The files lftp can leave next to a single-file destination, in probe order:
 # the temp file, the segment-status file of a transfer into the temp file, and
@@ -173,15 +182,99 @@ class BaseTransferOwnershipTestCase(unittest.TestCase):
                 "complete": complete, "files": files or {}, "extracted": {},
                 "absent_since": None}
 
+    # Staging and publication through the real primitives
+
+    def _staged(self, name, *parts):
+        """<downloads>/.seedsyncarr-transferring/<record id of name>/<parts...>."""
+        return staged_path(self.tmp, self.own.record_id(name), *parts)
+
+    @staticmethod
+    def _write_at(path, data=b"x" * 10):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def _claim_staging(self, name="Pack", is_dir=True):
+        """A FRESH claim of name with its (empty) staging folder created; returns the record id."""
+        self.assertEqual(ClaimResult.FRESH, self.own.claim(name, is_dir))
+        self.assertIsNotNone(self.own.ensure_staging_dir(name))
+        return self.own.record_id(name)
+
+    def _stage(self, name="Pack", files=("e1.mkv",), is_dir=True):
+        """
+        Claim name FRESH, create its staging folder and write the release into it.
+
+        files is a sequence of paths below the release folder (10 bytes
+        each) or a map of such paths to their bytes; for a single-file
+        release it holds the release name only. Returns the record id.
+        """
+        record_id = self._claim_staging(name, is_dir)
+        contents = files if isinstance(files, dict) else {rel: b"x" * 10 for rel in files}
+        if not is_dir:
+            self.assertEqual([name], list(contents))
+            self._write_at(self._staged(name, name), contents[name])
+            return record_id
+        os.mkdir(self._staged(name, name))
+        for rel, data in contents.items():
+            self._write_at(self._staged(name, name, *rel.split("/")), data)
+        return record_id
+
+    @contextlib.contextmanager
+    def _chain(self, name):
+        """(downloads fd, record folder fd) of name's staging folder, opened through the trusted chain."""
+        fds = []
+        try:
+            fds.append(staged_publish.open_downloads_dir(self.tmp))
+            fds.append(staged_publish.open_staging_root(fds[0]))
+            fds.append(staged_publish.open_record_dir(fds[1], self.own.record_id(name)))
+            yield fds[0], fds[2]
+        finally:
+            for fd in reversed(fds):
+                _REAL_CLOSE(fd)
+
+    def _capture(self, name="Pack"):
+        """capture_staged_tree of name's staged release, as the publisher captures it."""
+        is_dir = self.persist.ownership_get(name)["is_dir"]
+        with self._chain(name) as (_dl_fd, rec_fd):
+            return staged_publish.capture_staged_tree(rec_fd, name, is_dir, CAPTURE_NODE_LIMIT)
+
+    def _move_staged(self, name="Pack"):
+        """
+        Capture the staged release, begin its publication and move it into the
+        downloads folder with the no-replace move; returns the captured identities.
+        The record is left in phase publishing.
+        """
+        tree = self._capture(name)
+        self.assertTrue(tree.ok, tree.problem)
+        self.assertTrue(self.own.begin_publication(name, tree.files))
+        with self._chain(name) as (dl_fd, rec_fd):
+            staged_publish.no_replace_rename(rec_fd, name, dl_fd, name)
+        return tree.files
+
+    def _finish_publication(self, name="Pack"):
+        """Complete a publishing record and confirm it; returns what confirm_completion answered."""
+        self.assertTrue(self.own.complete_publication(name))
+        return self.own.confirm_completion(name)
+
+    def _publish(self, name="Pack", files=("e1.mkv",), is_dir=True):
+        """
+        An owned, completed release on disk, built by real publication: claim,
+        staging folder, staged files, captured identities, begin, no-replace
+        move, complete and confirm. Returns the captured identities.
+        """
+        self._stage(name, files, is_dir)
+        identities = self._move_staged(name)
+        self._finish_publication(name)
+        self.assertEqual("published", self.own.phase(name))
+        return identities
+
     def _owned_pack(self, name="Pack", files=("e1.mkv",)):
-        self.assertEqual(ClaimResult.FRESH, self.own.claim(name, True))
-        for rel in files:
-            self._write(name + "/" + rel)
-        self.assertTrue(self.own.mark_complete(name, list(files)))
+        self._publish(name, files)
 
     def _incomplete_with_partial(self, name="Pack"):
-        self.assertEqual(ClaimResult.FRESH, self.own.claim(name, True))
-        self._write(name + "/e1.mkv.lftp")
+        """A transferring record with a partial lftp file in its staging folder; returns the record id."""
+        return self._stage(name, {"e1.mkv.lftp": b"x" * 10})
 
     def _reconcile(self, present, now, own=None, **overrides):
         args = {"remote_scan_ok": True, "local_scan_ok": True,
@@ -222,7 +315,31 @@ class BaseTransferOwnershipTestCase(unittest.TestCase):
 
 
 class TestTransferOwnershipClaim(BaseTransferOwnershipTestCase):
-    """Claim decisions from the destination's state on disk (D-01, D-02, D-05, D-16)."""
+    """Claim decisions: FRESH only when nothing occupies the destination (D-01, D-02, D-05, D-16, D-41)."""
+
+    def test_claim_fresh_when_destination_absent(self):
+        for name, is_dir in (("Pack", True), ("a.mkv", False)):
+            with self.subTest(name=name):
+                self.assertEqual(ClaimResult.FRESH, self.own.claim(name, is_dir))
+                record = self.persist.ownership_get(name)
+                self.assertEqual("transferring", record["phase"])
+                self.assertFalse(record["complete"])
+                self.assertEqual(is_dir, record["is_dir"])
+                self.assertEqual({}, record["files"])
+                self.assertEqual({}, record["pending_files"])
+                self.assertIsNone(record["held_reason"])
+                # The claim probes the destination only; the staging folder is
+                # made afterwards by ensure_staging_dir.
+                self.assertFalse(os.path.lexists(self.own.staging_dir(name)))
+                self.assertFalse(os.path.lexists(self._path(name)))
+
+    def test_claim_unowned_over_existing_file(self):
+        for name, is_dir in (("Pack", True), ("a.mkv", False)):
+            with self.subTest(name=name):
+                self._write(name)
+                self.assertEqual(ClaimResult.UNOWNED, self.own.claim(name, is_dir))
+                self.assertFalse(self.own.has_record(name))
+        self.assertFalse(os.path.lexists(os.path.join(self.tmp, Constants.TRANSFER_STAGING_DIR_NAME)))
 
     def test_claim_fresh_dir_missing(self):
         self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
@@ -233,11 +350,12 @@ class TestTransferOwnershipClaim(BaseTransferOwnershipTestCase):
         self.assertRegex(record["id"], r"^[0-9a-f]{32}$")
         self.assertEqual({}, record["files"])
 
-    @unittest.skip("131.1 rebase pending")
-    def test_claim_fresh_dir_empty(self):
+    def test_claim_unowned_over_empty_folder(self):
+        """Any existing entry is a collision, an empty folder included (D-41)."""
         os.mkdir(self._path("Pack"))
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
-        self.assertTrue(self.own.has_record("Pack"))
+        self.assertEqual(ClaimResult.UNOWNED, self.own.claim("Pack", True))
+        self.assertFalse(self.own.has_record("Pack"))
+        self.assertEqual([], os.listdir(self._path("Pack")))
 
     def test_claim_fresh_file_root_nothing_present(self):
         self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
@@ -263,15 +381,14 @@ class TestTransferOwnershipClaim(BaseTransferOwnershipTestCase):
         self.assertEqual(ClaimResult.UNOWNED, self.own.claim("a.mkv", False))
         self.assertFalse(self.own.has_record("a.mkv"))
 
-    @unittest.skip("131.1 rebase pending")
-    def test_claim_leftover_temp_empty_only_fresh(self):
-        """An empty leftover regular file counts as nothing written (owner ruling 2026-11-29)."""
+    def test_claim_unowned_over_leftover_temp_file(self):
+        """An lftp leftover beside the name is a collision even when it is empty (D-41)."""
         for i, suffix in enumerate(LEFTOVER_SUFFIXES):
             with self.subTest(suffix=suffix):
                 name = "e{}.mkv".format(i)
                 self._write(name + suffix, data=b"")
-                self.assertEqual(ClaimResult.FRESH, self.own.claim(name, False))
-                self.assertTrue(self.own.has_record(name))
+                self.assertEqual(ClaimResult.UNOWNED, self.own.claim(name, False))
+                self.assertFalse(self.own.has_record(name))
 
     def test_claim_leftover_temp_partial_unowned(self):
         for i, suffix in enumerate(LEFTOVER_SUFFIXES):
@@ -328,23 +445,46 @@ class TestTransferOwnershipClaim(BaseTransferOwnershipTestCase):
         self.assertEqual(ClaimResult.RESUMED, self.own.claim("Pack", True))
         self.assertEqual(rid, self.own.record_id("Pack"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_claim_regrab_empty_destination_replaces_older_record(self):
+        """A published, unverified or pre-staging record is replaced by a new claim once
+        nothing is at the destination (D-16)."""
         self.assertEqual({}, self.own.owned_roots())
-        for complete in (False, True):
-            with self.subTest(complete=complete):
-                name = "Pack{}".format(int(complete))
-                self.assertEqual(ClaimResult.FRESH, self.own.claim(name, True))
-                if complete:
-                    self._write(name + "/e1.mkv")
-                    self.assertTrue(self.own.mark_complete(name, ["e1.mkv"]))
+        for kind in ("published", "unverified", "legacy_incomplete"):
+            with self.subTest(kind=kind):
+                name = "Pack-" + kind
+                if kind == "published":
+                    self._publish(name)
                     shutil.rmtree(self._path(name))
+                elif kind == "unverified":
+                    self.assertEqual(ClaimResult.FRESH, self.own.claim(name, True))
+                    self.assertTrue(self.own.mark_unverified(name))
+                else:
+                    self.persist.ownership_put(name, self._record())
+                    self.assertEqual("legacy", self.own.phase(name))
                 old_id = self.own.record_id(name)
                 self.assertEqual(ClaimResult.FRESH, self.own.claim(name, True))
                 record = self.persist.ownership_get(name)
                 self.assertNotEqual(old_id, record["id"])
                 self.assertFalse(record["complete"])
                 self.assertEqual({}, record["files"])
+                self.assertEqual("transferring", record["phase"])
+
+    def test_claim_resumed_keeps_id(self):
+        """A transferring record resumes into the same staging folder under the same id,
+        whatever is in the downloads folder."""
+        record_id = self._incomplete_with_partial("Pack")
+        self.assertEqual(ClaimResult.RESUMED, self.own.claim("Pack", True))
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+        self._write("Pack/e1.mkv")
+        self.assertEqual(ClaimResult.RESUMED, self.own.claim("Pack", True))
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+        self.assertTrue(self.own.set_held("Pack", "collision"))
+        self.assertEqual(ClaimResult.RESUMED, self.own.claim("Pack", True))
+        record = self.persist.ownership_get("Pack")
+        self.assertEqual(record_id, record["id"])
+        self.assertEqual({}, record["files"])
+        self.assertFalse(record["complete"])
+        self.assertTrue(os.path.isfile(self._staged("Pack", "Pack", "e1.mkv.lftp")))
 
     def test_claim_unsafe_names_unowned(self):
         self.assertEqual({}, self.own.owned_roots())
@@ -455,15 +595,13 @@ class TestTransferOwnershipClaim(BaseTransferOwnershipTestCase):
 
     # A release folder that holds no bytes (owner decision 2026-11-30)
 
-    @unittest.skip("131.1 rebase pending")
-    def test_claim_empty_folder_sub_folders_fresh(self):
+    def test_claim_unowned_over_folder_of_empty_sub_folders(self):
         os.makedirs(self._path("Pack/a/b/c"))
         os.makedirs(self._path("Pack/d"))
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
-        self.assertTrue(self.own.has_record("Pack"))
+        self.assertEqual(ClaimResult.UNOWNED, self.own.claim("Pack", True))
+        self.assertFalse(self.own.has_record("Pack"))
 
-    @unittest.skip("131.1 rebase pending")
-    def test_claim_empty_folder_empty_leftovers_fresh(self):
+    def test_claim_unowned_over_folder_of_empty_leftovers(self):
         i = 0
         for leftover in FOLDER_LEFTOVER_NAMES:
             for where in ("top", "sub"):
@@ -472,8 +610,8 @@ class TestTransferOwnershipClaim(BaseTransferOwnershipTestCase):
                 rel = root + "/" + leftover if where == "top" else root + "/sub/" + leftover
                 with self.subTest(leftover=leftover, where=where):
                     self._write(rel, data=b"")
-                    self.assertEqual(ClaimResult.FRESH, self.own.claim(root, True))
-                    self.assertTrue(self.own.has_record(root))
+                    self.assertEqual(ClaimResult.UNOWNED, self.own.claim(root, True))
+                    self.assertFalse(self.own.has_record(root))
 
     def test_claim_empty_folder_bytes_unowned(self):
         cases = (
@@ -516,219 +654,209 @@ class TestTransferOwnershipClaim(BaseTransferOwnershipTestCase):
                 self.assertEqual(ClaimResult.UNOWNED, self.own.claim(root, True))
                 self.assertFalse(self.own.has_record(root))
 
-    @unittest.skip("131.1 rebase pending")
-    def test_claim_empty_folder_probe_error_unowned(self):
-        os.makedirs(self._path("Pack/sub"))
-        with patch("controller.transfer_ownership.os.open", side_effect=_open_refusing("sub")):
-            self.assertEqual(ClaimResult.UNOWNED, self.own.claim("Pack", True))
-        self.assertFalse(self.own.has_record("Pack"))
-        self.assertEqual(1, len(self._not_empty_warnings()))
+    def test_claim_unowned_when_destination_check_fails(self):
+        """A destination that cannot be probed counts as occupied (fail closed)."""
+        for name, probed in (("Pack", "Pack"), ("a.mkv", "a.mkv.lftp")):
+            with self.subTest(probed=probed):
+                target = self._path(probed)
+                real_lstat = os.lstat
 
-    @unittest.skip("131.1 rebase pending")
-    def test_claim_empty_folder_entry_limit(self):
-        for sub in ("a", "b", "c"):
-            os.makedirs(self._path("Three/" + sub))
-        for sub in ("a", "b", "c", "d"):
-            os.makedirs(self._path("Four/" + sub))
-        with _entry_limit(3):
-            self.assertEqual(ClaimResult.FRESH, self.own.claim("Three", True))
-            # A fresh claim is refused when the walk could not finish.
-            self.assertEqual(ClaimResult.UNOWNED, self.own.claim("Four", True))
-        self.assertTrue(self.own.has_record("Three"))
-        self.assertFalse(self.own.has_record("Four"))
+                def fake_lstat(path, *args, _target=target, _real=real_lstat, **kwargs):
+                    if path == _target:
+                        raise PermissionError(13, "Permission denied", path)
+                    return _real(path, *args, **kwargs)
 
-    @unittest.skip("131.1 rebase pending")
-    def test_claim_empty_folder_depth_limit(self):
-        os.makedirs(self._path("Within/a/b"))
-        os.makedirs(self._path("Over/a/b/c"))
-        with _depth_limit(2):
-            self.assertEqual(ClaimResult.FRESH, self.own.claim("Within", True))
-            self.assertEqual(ClaimResult.UNOWNED, self.own.claim("Over", True))
-        self.assertTrue(self.own.has_record("Within"))
-        self.assertFalse(self.own.has_record("Over"))
-
-    @unittest.skip("131.1 rebase pending")
-    def test_claim_empty_folder_symlink_swap_unowned(self):
-        """A link swapped in for a sub-folder while the walk runs is refused,
-        not followed: following it would find an empty folder and claim."""
-        sub = self._path("Pack/sub")
-        os.makedirs(sub)
-        target = os.path.join(self.parent, "target")
-        os.mkdir(target)
-        with patch("controller.transfer_ownership.os.open", side_effect=_open_swapping(sub, target)):
-            self.assertEqual(ClaimResult.UNOWNED, self.own.claim("Pack", True))
-        self.assertFalse(self.own.has_record("Pack"))
-        self.assertEqual(1, len(self._not_empty_warnings()))
-        self.assertTrue(os.path.islink(sub))
+                with patch("controller.transfer_ownership.os.lstat", side_effect=fake_lstat):
+                    self.assertEqual(ClaimResult.UNOWNED, self.own.claim(name, name == "Pack"))
+                self.assertFalse(self.own.has_record(name))
 
 
 class TestTransferOwnershipCompletion(BaseTransferOwnershipTestCase):
-    """Identity capture at verified completion (D-19, D-22, D-06)."""
+    """Identity capture at publication: only SeedSyncarr's own staged files are recorded (D-19, D-22, D-06)."""
 
-    @unittest.skip("131.1 rebase pending")
-    def test_mark_complete_dir_captures_identity_and_run(self):
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
-        p1 = self._write("Pack/e1.mkv")
-        p2 = self._write("Pack/sub/e2.mkv", b"y" * 20)
-        self.assertTrue(self.own.mark_complete("Pack", ["e1.mkv", "sub/e2.mkv"]))
+    def _assert_not_completed(self, name):
+        self.assertFalse(self.own.is_complete(name))
+        self.assertTrue(self.own.has_record(name))
+        self.assertEqual("transferring", self.own.phase(name))
+        self.assertEqual({}, self.persist.ownership_get(name)["files"])
+        self.assertEqual(REASON_INCOMPLETE, self.own.content_reason(name))
+
+    def _stage_file_with_sibling(self, name, sibling, data):
+        """A staged single-file release with another entry beside it in its staging folder."""
+        self._stage(name, (name,), is_dir=False)
+        return self._write_at(self._staged(name, sibling), data)
+
+    def test_publication_dir_captures_identity_and_run(self):
+        self._stage("Pack", {"e1.mkv": b"x" * 10, "sub/e2.mkv": b"y" * 20})
+        self._move_staged("Pack")
+        self._finish_publication("Pack")
         record = self.persist.ownership_get("Pack")
         self.assertTrue(record["complete"])
-        for rel, path in (("e1.mkv", p1), ("sub/e2.mkv", p2)):
-            st = os.lstat(path)
+        for rel in ("e1.mkv", "sub/e2.mkv"):
+            st = os.lstat(self._path("Pack/" + rel))
             self.assertEqual({"size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino,
                               "dev": st.st_dev, "run": self.own._run_id}, record["files"][rel])
 
-    @unittest.skip("131.1 rebase pending")
-    def test_mark_complete_file_root(self):
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
-        path = self._write("a.mkv")
-        self.assertTrue(self.own.mark_complete("a.mkv", ["a.mkv"]))
+    def test_publication_file_root(self):
+        self._publish("a.mkv", ("a.mkv",), is_dir=False)
+        path = self._path("a.mkv")
         self.assertEqual({"a.mkv": self._stored(self._ident(path))},
                          self.persist.ownership_get("a.mkv")["files"])
 
-    @unittest.skip("131.1 rebase pending")
-    def test_mark_complete_leftover_temp_refused(self):
-        """A single-file record is not marked complete while any lftp leftover of the
-        file is on disk, whatever its size; the INFO line names the leftover and
-        gives no advice."""
+    def test_publication_records_only_staged_identities(self):
+        """The record holds exactly the identities captured in staging; nothing found in
+        the downloads folder is ever added to it."""
+        staged_inodes = {}
+        self._stage("Pack", ("e1.mkv", "sub/e2.mkv"))
+        for rel in ("e1.mkv", "sub/e2.mkv"):
+            staged_inodes[rel] = os.lstat(self._staged("Pack", "Pack", *rel.split("/"))).st_ino
+        captured = self._move_staged("Pack")
+        self.assertEqual({"e1.mkv", "sub/e2.mkv"}, set(captured))
+        self._write("Pack/late.nfo")
+        self._finish_publication("Pack")
+        files = self.persist.ownership_get("Pack")["files"]
+        self.assertEqual(set(captured), set(files))
+        for rel, identity in captured.items():
+            self.assertEqual(dict(identity, run=self.own._run_id), files[rel])
+            self.assertEqual(staged_inodes[rel], files[rel]["ino"])
+        self.assertEqual(REASON_UNOWNED_PREFIX + "late.nfo", self.own.content_reason("Pack"))
+
+    def test_publication_refused_with_leftover_beside_staged_file(self):
+        """A single-file release is never captured while any lftp leftover of it is in its
+        staging folder, whatever the leftover's size."""
         cases = list(itertools.product(LEFTOVER_SUFFIXES, LEFTOVER_SIZES))
         for i, (suffix, (size_label, data)) in enumerate(cases):
             with self.subTest(suffix=suffix, size=size_label):
                 name = "a{}.mkv".format(i)
-                leftover = name + suffix
-                self.assertEqual(ClaimResult.FRESH, self.own.claim(name, False))
-                self._write(name)
-                self._write(leftover, data=data)
-                self.assertFalse(self.own.mark_complete(name, [name]))
-                self.assertFalse(self.own.is_complete(name))
-                self.assertTrue(self.own.has_record(name))
-                infos = [m for m in self._messages("info")
-                         if "'{}'".format(name) in m and "'{}'".format(leftover) in m]
-                self.assertEqual(1, len(infos))
-                self.assertNotIn("remov", infos[0].lower())
-                self.assertFalse(self.own.mark_complete(name, [name]))
-                self.assertEqual(1, len([m for m in self._messages("info")
-                                         if "'{}'".format(name) in m and "'{}'".format(leftover) in m]))
-                self.assertIn(infos[0], self._messages("debug"))
+                self._stage_file_with_sibling(name, name + suffix, data)
+                tree = self._capture(name)
+                self.assertFalse(tree.ok)
+                self.assertEqual("leftover", tree.problem)
+                self._assert_not_completed(name)
 
-    @unittest.skip("131.1 rebase pending")
-    def test_mark_complete_leftover_temp_removed_completes(self):
-        """lftp finishing its own rename and cleanup: once the leftover is gone the
-        record completes (the running app voids the claim first when two checks
-        with no job find the leftover)."""
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
-        path = self._write("a.mkv")
-        self._write("a.mkv.lftp", data=b"")
-        self.assertFalse(self.own.mark_complete("a.mkv", ["a.mkv"]))
-        os.remove(self._path("a.mkv.lftp"))
-        self.assertTrue(self.own.mark_complete("a.mkv", ["a.mkv"]))
-        self.assertEqual({"a.mkv": self._stored(self._ident(path))},
+    def test_publication_completes_once_leftover_gone(self):
+        """lftp finishing its own rename and cleanup in staging: once the leftover is gone
+        the release is captured and published."""
+        leftover = self._stage_file_with_sibling("a.mkv", "a.mkv.lftp", b"")
+        self.assertEqual("leftover", self._capture("a.mkv").problem)
+        os.remove(leftover)
+        self._move_staged("a.mkv")
+        self._finish_publication("a.mkv")
+        self.assertEqual({"a.mkv": self._stored(self._ident(self._path("a.mkv")))},
                          self.persist.ownership_get("a.mkv")["files"])
 
-    @unittest.skip("131.1 rebase pending")
-    def test_mark_complete_leftover_temp_probe_error_refused(self):
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
-        self._write("a.mkv")
+    def test_publication_refused_when_staging_unreadable(self):
+        self._stage("a.mkv", ("a.mkv",), is_dir=False)
         real_lstat = os.lstat
-        leftover = self._path("a.mkv.lftp")
 
         def fake_lstat(path, *args, **kwargs):
-            if path == leftover:
+            if path == "a.mkv" and kwargs.get("dir_fd") is not None:
                 raise PermissionError(13, "Permission denied")
             return real_lstat(path, *args, **kwargs)
 
         with patch("controller.transfer_ownership.os.lstat", side_effect=fake_lstat):
-            self.assertFalse(self.own.mark_complete("a.mkv", ["a.mkv"]))
-        self.assertFalse(self.own.is_complete("a.mkv"))
+            tree = self._capture("a.mkv")
+        self.assertFalse(tree.ok)
+        self.assertEqual("unreadable", tree.problem)
+        self._assert_not_completed("a.mkv")
 
-    @unittest.skip("131.1 rebase pending")
-    def test_mark_complete_leftover_temp_dir_record_unchanged(self):
-        """Directory roots are unchanged: a stray temp file inside the folder blocks
-        pruning later as unowned content, not completion."""
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
-        self._write("Pack/e1.mkv")
-        self._write("Pack/e1.mkv.lftp")
-        self.assertTrue(self.own.mark_complete("Pack", ["e1.mkv"]))
+    def test_publication_refused_with_leftover_inside_staged_folder(self):
+        """A stray lftp file inside a staged folder keeps the release from being captured;
+        it is never published with the leftover in it."""
+        self._stage("Pack", ("e1.mkv", "e1.mkv.lftp"))
+        tree = self._capture("Pack")
+        self.assertFalse(tree.ok)
+        self.assertEqual("leftover", tree.problem)
+        self._assert_not_completed("Pack")
 
-    @unittest.skip("131.1 rebase pending")
-    def test_mark_complete_twice_after_rewrite_unchanged(self):
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
-        path = self._write("Pack/e1.mkv")
-        self.assertTrue(self.own.mark_complete("Pack", ["e1.mkv"]))
+    def test_publication_completed_record_never_recaptured(self):
+        self._publish("Pack")
+        path = self._path("Pack/e1.mkv")
         before = self.persist.ownership_get("Pack")["files"]
         st = os.lstat(path)
         with open(path, "wb") as f:
             f.write(b"z" * 30)
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
-        self.assertFalse(self.own.mark_complete("Pack", ["e1.mkv"]))
+        rewritten = {field: self._ident(path)[field] for field in IDENT_FIELDS}
+        self.assertFalse(self.own.begin_publication("Pack", {"e1.mkv": rewritten}))
+        self.assertFalse(self.own.complete_publication("Pack"))
+        self.assertFalse(self.own.confirm_completion("Pack"))
         self.assertEqual(before, self.persist.ownership_get("Pack")["files"])
+        self.assertTrue(self.own.content_reason("Pack").startswith(REASON_CHANGED_PREFIX))
 
-    @unittest.skip("131.1 rebase pending")
     def test_grown_release_after_complete_not_extended(self):
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
-        self._write("Pack/e1.mkv")
-        self._write("Pack/sub/e2.mkv")
-        self.assertTrue(self.own.mark_complete("Pack", ["e1.mkv", "sub/e2.mkv"]))
-        self._write("Pack/e3.mkv")
-        self.assertFalse(self.own.mark_complete("Pack", ["e1.mkv", "sub/e2.mkv", "e3.mkv"]))
+        self._publish("Pack", ("e1.mkv", "sub/e2.mkv"))
+        e3 = self._write("Pack/e3.mkv")
+        identities = {rel: {field: self._ident(self._path("Pack/" + rel))[field] for field in IDENT_FIELDS}
+                      for rel in ("e1.mkv", "sub/e2.mkv")}
+        identities["e3.mkv"] = {field: self._ident(e3)[field] for field in IDENT_FIELDS}
+        self.assertFalse(self.own.begin_publication("Pack", identities))
+        self.assertFalse(self.own.complete_publication("Pack"))
         files = self.persist.ownership_get("Pack")["files"]
         self.assertEqual({"e1.mkv", "sub/e2.mkv"}, set(files.keys()))
+        self.assertEqual(REASON_UNOWNED_PREFIX + "e3.mkv", self.own.content_reason("Pack"))
 
-    @unittest.skip("131.1 rebase pending")
-    def test_mark_complete_never_creates_record(self):
-        self._write("Pack/e1.mkv")
-        self.assertFalse(self.own.mark_complete("Pack", ["e1.mkv"]))
+    def test_publication_never_creates_record(self):
+        path = self._write("Pack/e1.mkv")
+        identity = {field: self._ident(path)[field] for field in IDENT_FIELDS}
+        self.assertFalse(self.own.begin_publication("Pack", {"e1.mkv": identity}))
+        self.assertFalse(self.own.complete_publication("Pack"))
+        self.assertFalse(self.own.confirm_completion("Pack"))
         self.assertFalse(self.own.has_record("Pack"))
 
-    @unittest.skip("131.1 rebase pending")
-    def test_mark_complete_unverifiable_file_stays_incomplete(self):
+    def test_publication_refuses_unverifiable_staged_entry(self):
+        """A link or a special file in the staged release is never captured, and an identity
+        that misses a field is never accepted."""
         self.assertEqual({}, self.own.owned_roots())
-        cases = ("missing", "symlink", "directory")
-        for case in cases:
+        for case, problem in (("symlink", "symlink"), ("fifo", "special")):
             with self.subTest(case=case):
                 name = "Pack_" + case
-                self.assertEqual(ClaimResult.FRESH, self.own.claim(name, True))
-                self._write(name + "/ok.mkv")
+                self._stage(name, ("ok.mkv",))
+                bad = self._staged(name, name, "bad.mkv")
                 if case == "symlink":
-                    os.symlink(self._path(name + "/ok.mkv"), self._path(name + "/bad.mkv"))
-                elif case == "directory":
-                    os.mkdir(self._path(name + "/bad.mkv"))
-                self.assertFalse(self.own.mark_complete(name, ["ok.mkv", "bad.mkv"]))
-                self.assertFalse(self.own.is_complete(name))
-                warnings = [m for m in self._messages("warning") if name in m]
-                self.assertEqual(1, len(warnings))
-                self.assertFalse(self.own.mark_complete(name, ["ok.mkv", "bad.mkv"]))
-                self.assertEqual(1, len([m for m in self._messages("warning") if name in m]))
-                self.assertIn(warnings[0], self._messages("debug"))
+                    os.symlink(self._staged(name, name, "ok.mkv"), bad)
+                else:
+                    os.mkfifo(bad)
+                tree = self._capture(name)
+                self.assertFalse(tree.ok)
+                self.assertEqual(problem, tree.problem)
+                self._assert_not_completed(name)
+        with self.subTest(case="identity_missing_field"):
+            self._stage("Pack_missing", ("ok.mkv",))
+            identity = {field: self._ident(self._staged("Pack_missing", "Pack_missing", "ok.mkv"))[field]
+                        for field in ("size", "mtime_ns", "ino")}
+            self.assertFalse(self.own.begin_publication("Pack_missing", {"ok.mkv": identity}))
+            self._assert_not_completed("Pack_missing")
 
-    @unittest.skip("131.1 rebase pending")
-    def test_mark_complete_zero_inode_fail_closed(self):
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
-        target = self._write("Pack/e1.mkv")
+    def test_publication_zero_inode_fail_closed(self):
+        """A file without an inode has no verifiable identity: it is never captured in
+        staging and never reads as an owned file in the downloads folder."""
+        self._stage("a.mkv", ("a.mkv",), is_dir=False)
+        downloads_copy = self._write("b.mkv")
         real_lstat = os.lstat
 
         def fake_lstat(path, *args, **kwargs):
             st = real_lstat(path, *args, **kwargs)
-            if path == target:
+            if (path == "a.mkv" and kwargs.get("dir_fd") is not None) or path == downloads_copy:
                 return SimpleNamespace(st_mode=st.st_mode, st_size=st.st_size,
                                        st_mtime_ns=st.st_mtime_ns, st_ino=0, st_dev=st.st_dev)
             return st
 
         with patch("controller.transfer_ownership.os.lstat", side_effect=fake_lstat):
-            self.assertIsNone(self.own._stat_identity(target))
-            self.assertFalse(self.own.mark_complete("Pack", ["e1.mkv"]))
-        self.assertFalse(self.own.is_complete("Pack"))
+            self.assertIsNone(self.own._stat_identity(downloads_copy))
+            tree = self._capture("a.mkv")
+        self.assertFalse(tree.ok)
+        self.assertEqual("special", tree.problem)
+        self._assert_not_completed("a.mkv")
 
-    @unittest.skip("131.1 rebase pending")
-    def test_mark_complete_bad_rel_paths_refused(self):
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
-        self._write("Pack/e1.mkv")
-        self._write("x")
+    def test_begin_publication_bad_rel_paths_refused(self):
+        self._stage("Pack", ("e1.mkv",))
+        identity = {field: self._ident(self._staged("Pack", "Pack", "e1.mkv"))[field] for field in IDENT_FIELDS}
         too_many = ["f{}".format(i) for i in range(ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT + 1)]
         for paths in (["../x"], ["/abs"], ["e1.mkv", "a//b"], too_many):
             with self.subTest(paths=paths[:2]):
-                self.assertFalse(self.own.mark_complete("Pack", paths))
-                self.assertFalse(self.own.is_complete("Pack"))
+                self.assertFalse(self.own.begin_publication("Pack", {rel: dict(identity) for rel in paths}))
+                self._assert_not_completed("Pack")
 
 
 class TestTransferOwnershipIdentity(BaseTransferOwnershipTestCase):
@@ -811,10 +939,9 @@ class TestTransferOwnershipExtracted(BaseTransferOwnershipTestCase):
 
     def setUp(self):
         super().setUp()
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
-        self.rar = self._write("Pack/a.rar")
-        self.e1 = self._write("Pack/e1.mkv")
-        self.assertTrue(self.own.mark_complete("Pack", ["a.rar", "e1.mkv"]))
+        self._publish("Pack", ("a.rar", "e1.mkv"))
+        self.rar = self._path("Pack/a.rar")
+        self.e1 = self._path("Pack/e1.mkv")
         self.srcs = [self._ident(self.rar), self._ident(self.e1)]
         self.rid = self.own.record_id("Pack")
         self.out = self._ident(self._write("Pack/out/v.mkv", b"v" * 50))
@@ -829,31 +956,33 @@ class TestTransferOwnershipExtracted(BaseTransferOwnershipTestCase):
                                       record_id=self.rid if record_id is None else record_id,
                                       **kwargs)
 
-    def _incomplete(self, name="Pend", own=None):
-        own = own or self.own
-        self.assertEqual(ClaimResult.FRESH, own.claim(name, True))
-        srcs = [self._ident(self._write(name + "/a.rar")), self._ident(self._write(name + "/e1.mkv"))]
+    def _incomplete(self, name="Pend"):
+        """
+        A release moved into the downloads folder whose publication is not
+        completed yet (phase publishing), with an extraction output beside its
+        files; returns (record id, sources, output).
+        """
+        self._stage(name, ("a.rar", "e1.mkv"))
+        self._move_staged(name)
+        srcs = [self._ident(self._path(name + "/a.rar")), self._ident(self._path(name + "/e1.mkv"))]
         out = self._ident(self._write(name + "/out/v.mkv", b"v" * 50))
-        return own.record_id(name), srcs, out
+        return self.own.record_id(name), srcs, out
 
     def _fake(self, name, rel, ino):
         return {"path": self._path(name + "/" + rel), "size": 1, "mtime_ns": 1, "ino": ino, "dev": 1}
 
-    @unittest.skip("131.1 rebase pending")
     def test_add_extracted_records_outputs_inside_root_only(self):
         other = self._ident(self._write("Other/x.mkv"))
         root_itself = self._ident(self._path("Pack"))
         self.assertEqual(1, self._add([self.out, other, root_itself]))
         self.assertEqual({"out/v.mkv": self._stored(self.out)}, self._extracted())
 
-    @unittest.skip("131.1 rebase pending")
     def test_add_extracted_never_creates_record(self):
         out = self._ident(self._write("Nope/v.mkv"))
         self.assertEqual(0, self.own.add_extracted("Nope", [out], sources=self.srcs,
                                                    record_id=self.rid, sources_complete=True))
         self.assertFalse(self.own.has_record("Nope"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_add_extracted_wrong_record_id_refused(self):
         with self.subTest("no record id"):
             self.assertEqual(0, self.own.add_extracted("Pack", [self.out], sources=self.srcs,
@@ -862,15 +991,14 @@ class TestTransferOwnershipExtracted(BaseTransferOwnershipTestCase):
         with self.subTest("earlier record id"):
             old = self.rid
             shutil.rmtree(self._path("Pack"))
-            self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
-            srcs = [self._ident(self._write("Pack/a.rar")), self._ident(self._write("Pack/e1.mkv"))]
-            self.assertTrue(self.own.mark_complete("Pack", ["a.rar", "e1.mkv"]))
+            self._publish("Pack", ("a.rar", "e1.mkv"))
+            self.assertNotEqual(old, self.own.record_id("Pack"))
+            srcs = [self._ident(self._path("Pack/a.rar")), self._ident(self._path("Pack/e1.mkv"))]
             out = self._ident(self._write("Pack/out/v.mkv"))
             self.assertEqual(0, self.own.add_extracted("Pack", [out], sources=srcs,
                                                        record_id=old, sources_complete=True))
             self.assertEqual({}, self._extracted())
 
-    @unittest.skip("131.1 rebase pending")
     def test_add_extracted_no_sources_refused(self):
         for sources in (None, []):
             with self.subTest(sources=sources):
@@ -878,14 +1006,12 @@ class TestTransferOwnershipExtracted(BaseTransferOwnershipTestCase):
                                                            record_id=self.rid, sources_complete=True))
                 self.assertEqual({}, self._extracted())
 
-    @unittest.skip("131.1 rebase pending")
     def test_unowned_source_incomplete_input_report(self):
         self.assertEqual(0, self._add([self.out], sources_complete=False))
         self.assertEqual(0, self.own.add_extracted("Pack", [self.out], sources=self.srcs, record_id=self.rid))
         self.assertEqual({}, self._extracted())
         self.assertEqual(1, len([m for m in self._messages("warning") if "Pack" in m]))
 
-    @unittest.skip("131.1 rebase pending")
     def test_unowned_source_multipart_companion_present(self):
         r00 = self._ident(self._write("Pack/a.r00"))
         self.assertEqual(0, self._add([self.out], sources=self.srcs + [r00]))
@@ -893,7 +1019,6 @@ class TestTransferOwnershipExtracted(BaseTransferOwnershipTestCase):
         warnings = [m for m in self._messages("warning") if "a.r00" in m]
         self.assertEqual(1, len(warnings))
 
-    @unittest.skip("131.1 rebase pending")
     def test_unowned_source_multipart_companion_removed_before_result(self):
         r00_path = self._write("Pack/a.r00")
         r00 = self._ident(r00_path)
@@ -901,7 +1026,6 @@ class TestTransferOwnershipExtracted(BaseTransferOwnershipTestCase):
         self.assertEqual(0, self._add([self.out], sources=self.srcs + [r00]))
         self.assertEqual({}, self._extracted())
 
-    @unittest.skip("131.1 rebase pending")
     def test_unowned_source_identity_changed(self):
         for field in ("size", "mtime_ns", "ino"):
             with self.subTest(field=field):
@@ -910,49 +1034,45 @@ class TestTransferOwnershipExtracted(BaseTransferOwnershipTestCase):
                 self.assertEqual(0, self._add([self.out], sources=[changed, self.srcs[1]]))
                 self.assertEqual({}, self._extracted())
 
-    @unittest.skip("131.1 rebase pending")
     def test_unowned_source_without_identity_fields(self):
         self.assertEqual(0, self._add([self.out], sources=[{"path": self.rar}, self.srcs[1]]))
         self.assertEqual({}, self._extracted())
 
-    @unittest.skip("131.1 rebase pending")
     def test_unowned_source_outside_root(self):
         other = self._ident(self._write("Other/a.rar"))
         self.assertEqual(0, self._add([self.out], sources=self.srcs + [other]))
         self.assertEqual({}, self._extracted())
 
-    @unittest.skip("131.1 rebase pending")
     def test_add_extracted_source_is_output_of_same_result(self):
         self.assertEqual(1, self._add([self.out], sources=self.srcs + [self.out]))
         self.assertEqual({"out/v.mkv": self._stored(self.out)}, self._extracted())
 
-    @unittest.skip("131.1 rebase pending")
     def test_add_extracted_source_is_earlier_output(self):
         self.assertEqual(1, self._add([self.out]))
         w = self._ident(self._write("Pack/out/w.mkv"))
         self.assertEqual(1, self._add([w], sources=self.srcs + [self.out]))
         self.assertEqual({"out/v.mkv", "out/w.mkv"}, set(self._extracted().keys()))
 
-    @unittest.skip("131.1 rebase pending")
     def test_pending_extraction_applied_on_completion(self):
         rid, srcs, out = self._incomplete()
         self.assertEqual(0, self._add([out], sources=srcs, record_id=rid, name="Pend"))
         self.assertEqual({}, self._extracted("Pend"))
-        self.assertTrue(self.own.mark_complete("Pend", ["a.rar", "e1.mkv"]))
+        self.assertTrue(self.own.complete_publication("Pend"))
+        self.assertEqual({}, self._extracted("Pend"))
+        self.assertTrue(self.own.confirm_completion("Pend"))
         self.assertEqual({"out/v.mkv": self._stored(out)}, self._extracted("Pend"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_pending_extraction_never_crosses_generations(self):
+        """A result kept for one record generation is never applied to the next one."""
         rid, srcs, out = self._incomplete()
         self.assertEqual(0, self._add([out], sources=srcs, record_id=rid, name="Pend"))
+        self.assertTrue(self.own.mark_unverified("Pend"))
         shutil.rmtree(self._path("Pend"))
-        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pend", True))
-        self._write("Pend/a.rar")
-        self._write("Pend/e1.mkv")
-        self.assertTrue(self.own.mark_complete("Pend", ["a.rar", "e1.mkv"]))
+        self._publish("Pend", ("a.rar", "e1.mkv"))
+        self.assertNotEqual(rid, self.own.record_id("Pend"))
+        self.assertIsNone(self.own._pending_extraction_id("Pend"))
         self.assertEqual({}, self._extracted("Pend"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_pending_extraction_kept_until_applied(self):
         rid, srcs, out = self._incomplete()
         self.assertEqual(0, self._add([out], sources=srcs, record_id=rid, name="Pend"))
@@ -966,28 +1086,28 @@ class TestTransferOwnershipExtracted(BaseTransferOwnershipTestCase):
             return original(*args, **kwargs)
 
         with patch.object(self.own, "_record_extracted", side_effect=wrapper):
-            self.assertTrue(self.own.mark_complete("Pend", ["a.rar", "e1.mkv"]))
+            self.assertTrue(self.own.complete_publication("Pend"))
+            self.assertTrue(self.own.confirm_completion("Pend"))
         self.assertEqual({"complete": True, "pending": rid}, seen)
         self.assertIsNone(self.own._pending_extraction_id("Pend"))
         self.assertEqual({"out/v.mkv"}, set(self._extracted("Pend").keys()))
 
-    @unittest.skip("131.1 rebase pending")
     def test_pending_extraction_kept_until_applied_application_raises(self):
         rid, srcs, out = self._incomplete()
         self.assertEqual(0, self._add([out], sources=srcs, record_id=rid, name="Pend"))
         with patch.object(self.own, "_record_extracted", side_effect=RuntimeError("boom")):
-            self.assertIs(True, self.own.mark_complete("Pend", ["a.rar", "e1.mkv"]))
+            self.assertIs(True, self.own.complete_publication("Pend"))
+            self.assertIs(False, self.own.confirm_completion("Pend"))
+        self.assertTrue(self.own.is_complete("Pend"))
         warnings = [m for m in self._messages("warning") if "RuntimeError" in m]
         self.assertEqual(1, len(warnings))
         self.assertEqual({}, self._extracted("Pend"))
         self.assertIsNone(self.own._pending_extraction_id("Pend"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_pending_extraction_id_none_when_nothing_kept(self):
         self.assertIsNone(self.own._pending_extraction_id("Pack"))
         self.assertIsNone(self.own._pending_extraction_id("Unknown"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_pending_extraction_bounded_root_count(self):
         own = TransferOwnership(self.context, ControllerPersist(max_tracked_files=1000), self.logger,
                                 persist_callback=MagicMock())
@@ -1004,7 +1124,6 @@ class TestTransferOwnershipExtracted(BaseTransferOwnershipTestCase):
         self.assertEqual(1, len([m for m in self._messages("warning") if "R000" in m]))
         self.assertEqual(1, len(self._messages("warning")))
 
-    @unittest.skip("131.1 rebase pending")
     def test_pending_extraction_bounded_per_root(self):
         rid, srcs, _out = self._incomplete()
         with patch("controller.transfer_ownership._PENDING_EXTRACTION_MAX_PER_ROOT", 3):
@@ -1017,10 +1136,10 @@ class TestTransferOwnershipExtracted(BaseTransferOwnershipTestCase):
                     self.assertLessEqual(len(entry[2]), 3)
         self.assertIsNone(self.own._pending_extraction_id("Pend"))
         self.assertEqual(1, len([m for m in self._messages("warning") if "Pend" in m]))
-        self.assertTrue(self.own.mark_complete("Pend", ["a.rar", "e1.mkv"]))
+        self.assertFalse(self._finish_publication("Pend"))
+        self.assertTrue(self.own.is_complete("Pend"))
         self.assertEqual({}, self._extracted("Pend"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_pending_extraction_bounded_total(self):
         self.logger.reset_mock()
         with patch("controller.transfer_ownership._PENDING_EXTRACTION_MAX_ENTRIES", 4):
@@ -1035,14 +1154,12 @@ class TestTransferOwnershipExtracted(BaseTransferOwnershipTestCase):
         self.assertEqual(1, len(self._messages("warning")))
         self.assertIn("A", self._messages("warning")[0])
 
-    @unittest.skip("131.1 rebase pending")
     def test_add_extracted_record_file_cap_exceeded(self):
         with patch.object(ControllerPersist, "OWNERSHIP_MAX_FILES_PER_ROOT", 2):
             self.assertEqual(0, self._add([self.out]))
         self.assertEqual({}, self._extracted())
         self.assertEqual(1, len([m for m in self._messages("warning") if "Pack" in m]))
 
-    @unittest.skip("131.1 rebase pending")
     def test_add_extracted_malformed_outputs_never_raise(self):
         for outputs in (MagicMock(), None, "x"):
             with self.subTest(outputs=type(outputs).__name__):
