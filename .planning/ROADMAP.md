@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 13/24 plans executed
+**Plans:** 14/24 plans executed
 
 Plans:
 **Wave 1**
@@ -197,7 +197,7 @@ Plans:
 
 **Wave 4** *(blocked on Wave 3 completion)*
 
-- [ ] 131.1-14-PLAN.md — Crash recovery at startup and during a run for every combination of a lost state file and a lost move (a half-published release is completed only on an exact identity match and a durable save, a release still in staging is moved again, anything else is left unowned with a notice); records with staged data survive idle checks; a just-published record is not retired before a downloads scan lists it; nothing staged is deleted at startup
+- [x] 131.1-14-PLAN.md — Crash recovery at startup and during a run for every combination of a lost state file and a lost move (a half-published release is completed only on an exact identity match and a durable save, a release still in staging is moved again, anything else is left unowned with a notice); records with staged data survive idle checks; a just-published record is not retired before a downloads scan lists it; nothing staged is deleted at startup
 
 **Wave 5** *(blocked on Wave 4 completion)*
 
