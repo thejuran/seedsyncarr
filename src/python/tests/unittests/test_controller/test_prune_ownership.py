@@ -7,23 +7,33 @@ made it prunable even though SeedSyncarr never transferred it.
 
 Contract encoded here:
 - Deletion needs SeedSyncarr's own ownership record. The record is created
-  only by a queue command whose destination is empty on disk, inside the
-  root reservation, and it is written to the state file before lftp is asked
-  to transfer. If the state file cannot be written the transfer is refused,
-  the claim is withdrawn and the user gets one generic sentence.
-- Queuing into existing content (a hand-placed copy, a pre-upgrade partial)
-  creates no record; re-queuing SeedSyncarr's own interrupted transfer keeps
-  its record, also across a restart.
+  only by a queue command whose destination is free in the downloads folder,
+  inside the root reservation; it is written to the state file, then the
+  transfer's private staging folder is made, and only then is lftp asked to
+  transfer into that folder. If the state file cannot be written the
+  transfer is refused, the claim is withdrawn and the user gets one generic
+  sentence.
+- Anything already at the destination (a hand-placed copy, a partial from
+  before transfer staging) refuses the queue: 409 for a user, a logged skip
+  for auto-queue, no record. Re-queuing SeedSyncarr's own interrupted
+  transfer keeps its record and its staging folder, also across a restart.
+- A release becomes complete only by publication: the staged files are
+  recorded and moved into the downloads folder once lftp has let go of it
+  and a seedbox scan that started after that is in use. Nothing found in
+  the downloads folder ever completes a record.
 - A fresh claim clears the item's earlier import confirmations, so an import
   from before a re-grab cannot authorize pruning the new transfer.
 - Delete Local retires the record; the downloaded list never creates one.
-- Abandoned claims (incomplete record, empty destination) are voided at
-  startup.
+- At startup the recovery table resolves staged records: a staged partial is
+  kept, a claim with nothing staged is retired (or becomes an unverified
+  notice when something is at the destination), a record from before
+  staging that never completed is retired, and nothing staged is deleted.
 - The first start on a state file from before ownership existed logs the
-  owner's upgrade notice once.
+  owner's upgrade notice once, followed by the staging advice line.
 
 These tests drive a real Controller and a real WebhookManager through
-Controller.process() on a temporary downloads folder, with lftp mocked.
+Controller.process() on a temporary downloads folder, with lftp mocked. The
+scenarios that need the real model builder use StagedScenarioBase.
 """
 
 import os
@@ -35,16 +45,20 @@ import uuid
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
+from common import Constants
 from controller import Controller
 from controller.completion_gate import Verdict
+from controller.controller import _STAGING_UPGRADE_NOTICE
 from controller.controller_persist import ControllerPersist
 from controller.extract import ExtractCompletedResult
 from controller.model_pipeline import ModelPipeline
-from controller.scan import ScannerResult
+from controller.scan import ScannerResult, StagedScanner
 from controller.webhook_manager import WebhookManager
 from lftp import LftpError
 from model import Model, ModelFile
 from tests.unittests.test_controller.base import BaseControllerTestCase
+from tests.unittests.test_controller.staged_scenario import StagedScenarioBase
+from tests.unittests.test_controller.staging_support import staged_path
 
 
 D09_NOTICE = (
@@ -64,10 +78,15 @@ LEGACY_JSON = """{
 }"""
 
 GENERIC_SAVE_ERROR = "Could not save the ownership record for '{}'; transfer not started"
+COLLISION_ERROR = "{} already exists in the downloads folder; move or delete it to download again"
 
 # The harness clock starts here. A scan result made without an explicit start
 # time carries this value, so it is never later than a release mark.
 _CLOCK_START = datetime(2026, 1, 1, 12, 0, 0)
+_MONO_START = 1000.0
+# Each _cycle moves the publisher's monotonic clock past its 10-second spacing
+# between two unsuccessful checks of the same release.
+_MONO_STEP = 11.0
 
 
 def _t(seconds):
@@ -102,15 +121,26 @@ class BaseOwnershipScenarioTestCase(BaseControllerTestCase):
         self.mock_context.config.autodelete.dry_run = False
         self.mock_context.config.autodelete.delay_seconds = 10
         self.persist_callback = MagicMock()
+        # The durable save that gates a publication; without it nothing is
+        # ever published.
+        self.strict_persist_callback = MagicMock()
+        # The publisher's monotonic clock: it spaces the checks of a release
+        # that could not be published. Every _cycle moves it past that spacing.
+        self._mono = _MONO_START
+        mono_patch = patch("controller.staged_publish._monotonic", new=lambda: self._mono)
+        mono_patch.start()
+        self.addCleanup(mono_patch.stop)
         self.wm = WebhookManager(self.mock_context)
         self.controller = Controller(
             context=self.mock_context,
             persist=self.persist,
             webhook_manager=self.wm,
             persist_callback=self.persist_callback,
+            strict_persist_callback=self.strict_persist_callback,
         )
         self._make_controller_started()
         self.mock_lftp_manager.submitted_unobserved_file_names.return_value = []
+        self.mock_scan_manager.pop_latest_staged_result.return_value = None
         # Harness clock: replaces the pipeline's wall-clock reading so that
         # scan start times and release marks are ordered exactly as a test says.
         self._clock = _CLOCK_START
@@ -137,7 +167,7 @@ class BaseOwnershipScenarioTestCase(BaseControllerTestCase):
 
     def _scan_now(self, ok=True, entries=1):
         """A scan result that started at the harness clock's current value."""
-        return self._scan(ok, entries, started=self._clock)
+        return TestOwnershipCompletionAndLifecycle._scan(ok, entries, started=self._clock)
 
     def _own(self):
         return self.controller._Controller__ownership
@@ -146,11 +176,58 @@ class BaseOwnershipScenarioTestCase(BaseControllerTestCase):
         return self.persist.ownership_get(name)
 
     def _write(self, rel, data=b"x" * 10):
+        """Write rel into the downloads folder, as a person or another tool would."""
         path = os.path.join(self.tmp, *rel.split("/"))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
             f.write(data)
         return path
+
+    def _staging(self, name):
+        """The staging folder of name's current record (<downloads>/.seedsyncarr-transferring/<record id>)."""
+        folder = self._own().staging_dir(name)
+        self.assertIsNotNone(folder, "no staging folder for {}".format(name))
+        return folder
+
+    def _stage(self, name, rel, data=b"x" * 10):
+        """Write rel of name's release into its staging folder under its final name, as lftp leaves it.
+
+        rel equal to name is the single file of a file release; any other rel
+        is a path below the release folder.
+        """
+        folder = self._staging(name)
+        if rel == name:
+            path = os.path.join(folder, name)
+        else:
+            path = os.path.join(folder, name, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        temp = path + Constants.LFTP_TEMP_FILE_SUFFIX
+        if os.path.lexists(temp):
+            os.remove(temp)
+        return path
+
+    def _staged_scan(self):
+        """A real scan of the staging folder, stamped at the harness clock."""
+        files, _, _ = StagedScanner(self.tmp).scan()
+        return ScannerResult(timestamp=self._clock, files=files)
+
+    def _publish_owned(self, name, is_dir, rel_files):
+        """Queue name, let lftp's work land in its staging folder and publish it through model cycles.
+
+        The cycles are those of TestOwnershipCompletionAndLifecycle, looked up
+        when called so that any class built on this one can use them.
+        """
+        lifecycle = TestOwnershipCompletionAndLifecycle
+        lifecycle._owned_incomplete(self, name, is_dir, rel_files)
+        if is_dir:
+            shown = lifecycle._model_dir(name, [(rel, 10, 10) for rel in rel_files])
+        else:
+            shown = lifecycle._model_file(name)
+        lifecycle._settle(self, [shown])
+        self.assertTrue(self._record(name)["complete"])
+        return shown
 
     def _put_model_file(self, f):
         model = self.controller._Controller__model
@@ -185,6 +262,7 @@ class BaseOwnershipScenarioTestCase(BaseControllerTestCase):
             persist=persist,
             webhook_manager=self.wm,
             persist_callback=self.persist_callback,
+            strict_persist_callback=self.strict_persist_callback,
         )
         self._make_controller_started()
         return self.controller
@@ -221,7 +299,11 @@ class BaseOwnershipScenarioTestCase(BaseControllerTestCase):
                 raise OSError("disk full")
             self.persist.to_file(self.state_path)
 
+        def _strict_save():
+            self.persist.to_file(self.state_path, strict_dir_fsync=True)
+
         self.persist_callback = _save
+        self.strict_persist_callback = _strict_save
         self._rebuild_controller(self.persist)
 
     def _on_disk(self):
@@ -234,74 +316,99 @@ class BaseOwnershipScenarioTestCase(BaseControllerTestCase):
 class TestOwnershipClaimAtQueue(BaseOwnershipScenarioTestCase):
 
     def _record_order(self, name):
+        """Record the order of the save, the staging folder check and the lftp call."""
         order = MagicMock()
         order.attach_mock(self.persist_callback, "persist")
+        own = self._own()
+        mkdir = patch.object(own, "ensure_staging_dir", wraps=own.ensure_staging_dir)
+        order.attach_mock(mkdir.start(), "mkdir")
+        self.addCleanup(mkdir.stop)
         order.attach_mock(self.mock_lftp_manager.queue, "queue")
         seen = []
         self.mock_lftp_manager.queue.side_effect = \
             lambda *a, **k: seen.append(self.persist.ownership_get(name) is not None)
         return order, seen
 
-    @unittest.skip("131.1 rebase pending")
+    def _staging_root_entries(self):
+        root = os.path.join(self.tmp, Constants.TRANSFER_STAGING_DIR_NAME)
+        return sorted(os.listdir(root)) if os.path.isdir(root) else []
+
+    def _assert_collision_refused(self, name, rel, data):
+        """USER queue refused with the fixed sentence and AUTO skipped; no record, lftp not asked,
+        nothing staged and the bytes at the destination unchanged."""
+        path = os.path.join(self.tmp, rel)
+        before = os.lstat(path)
+        cb = self._queue(name)
+        self.assertEqual(COLLISION_ERROR.format(name), self._assert_failed(cb, 409))
+        cb = self._queue(name, Controller.Command.Origin.AUTO)
+        cb.on_success.assert_called_once()
+        self.mock_lftp_manager.queue.assert_not_called()
+        self.assertIsNone(self._record(name))
+        self.assertFalse(self._own().has_record(name))
+        self.assertEqual([], self._staging_root_entries())
+        after = os.lstat(path)
+        self.assertEqual((before.st_ino, before.st_size, before.st_mtime_ns),
+                         (after.st_ino, after.st_size, after.st_mtime_ns))
+        with open(path, "rb") as f:
+            self.assertEqual(data, f.read())
+
     def test_auto_queue_dir_claims_and_saves_before_queue(self):
         self._remote_root("Pack", is_dir=True)
         order, seen = self._record_order("Pack")
         cb = self._queue("Pack", Controller.Command.Origin.AUTO)
         cb.on_success.assert_called_once()
-        self.assertEqual(["persist", "queue"], [c[0] for c in order.mock_calls])
-        self.mock_lftp_manager.queue.assert_called_once_with("Pack", True)
+        self.assertEqual(["persist", "mkdir", "queue"], [c[0] for c in order.mock_calls])
+        self.mock_lftp_manager.queue.assert_called_once_with("Pack", True, self._staging("Pack"))
+        self.assertTrue(os.path.isdir(self._staging("Pack")))
         self.assertEqual([True], seen)
         self.assertFalse(self._record("Pack")["complete"])
+        self.assertEqual("transferring", self._own().phase("Pack"))
 
     def test_user_queue_file_claims_and_saves_before_queue(self):
         self._remote_root("a.mkv")
         order, seen = self._record_order("a.mkv")
         cb = self._queue("a.mkv")
         cb.on_success.assert_called_once()
-        self.assertEqual(["persist", "queue"], [c[0] for c in order.mock_calls])
+        self.assertEqual(["persist", "mkdir", "queue"], [c[0] for c in order.mock_calls])
+        self.mock_lftp_manager.queue.assert_called_once_with("a.mkv", False, self._staging("a.mkv"))
         self.assertEqual([True], seen)
         self.assertIsNotNone(self._record("a.mkv"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_hand_placed_file_gets_no_record(self):
+        """D-41: a copy placed by hand under the seedbox item's name refuses the transfer."""
         self._remote_root("a.mkv")
         self._write("a.mkv")
-        cb = self._queue("a.mkv")
-        cb.on_success.assert_called_once()
-        self.mock_lftp_manager.queue.assert_called_once_with("a.mkv", False)
-        self.assertIsNone(self._record("a.mkv"))
-        self.assertFalse(self._own().has_record("a.mkv"))
-        infos = [m for m in self._messages("info") if "will not be pruned automatically" in m]
-        self.assertEqual(1, len(infos))
+        self._assert_collision_refused("a.mkv", "a.mkv", b"x" * 10)
 
-    @unittest.skip("131.1 rebase pending")
     def test_inflight_at_upgrade_partial_gets_no_record(self):
+        """D-44: a partial left by a transfer from before staging is a collision, never resumed."""
         self._remote_root("a.mkv")
-        self._write("a.mkv.lftp")
-        cb = self._queue("a.mkv", Controller.Command.Origin.AUTO)
-        cb.on_success.assert_called_once()
-        self.mock_lftp_manager.queue.assert_called_once_with("a.mkv", False)
-        self.assertIsNone(self._record("a.mkv"))
-        self.assertFalse(self._own().has_record("a.mkv"))
+        self._write("a.mkv.lftp", data=b"p" * 4)
+        self._write("a.mkv", data=b"p" * 4)
+        self._assert_collision_refused("a.mkv", "a.mkv", b"p" * 4)
+        with open(os.path.join(self.tmp, "a.mkv.lftp"), "rb") as f:
+            self.assertEqual(b"p" * 4, f.read())
 
-    @unittest.skip("131.1 rebase pending")
     def test_resume_keeps_record(self):
         self._remote_root("Pack", is_dir=True)
         self._queue("Pack", Controller.Command.Origin.AUTO)
         first_id = self._record("Pack")["id"]
-        self._write("Pack/e1.mkv")
+        staging = self._staging("Pack")
+        self._stage("Pack", "e1.mkv")
         self.persist_callback.reset_mock()
         cb = self._queue("Pack", Controller.Command.Origin.AUTO)
         cb.on_success.assert_called_once()
         self.assertEqual(first_id, self._record("Pack")["id"])
         self.persist_callback.assert_not_called()
         self.assertEqual(2, self.mock_lftp_manager.queue.call_count)
+        self.mock_lftp_manager.queue.assert_called_with("Pack", True, staging)
+        self.assertTrue(os.path.isfile(os.path.join(staging, "Pack", "e1.mkv")))
 
     def test_restart_from_saved_state_keeps_record(self):
         self._remote_root("Pack", is_dir=True)
         self._queue("Pack", Controller.Command.Origin.AUTO)
         first_id = self._record("Pack")["id"]
-        self._write("Pack/e1.mkv")
+        self._stage("Pack", "e1.mkv")
         self._rebuild_controller(ControllerPersist.from_str(self.persist.to_str()))
         self._remote_root("Pack", is_dir=True)
         self.persist_callback.reset_mock()
@@ -309,6 +416,7 @@ class TestOwnershipClaimAtQueue(BaseOwnershipScenarioTestCase):
         cb.on_success.assert_called_once()
         self.assertEqual(first_id, self._record("Pack")["id"])
         self.persist_callback.assert_not_called()
+        self.mock_lftp_manager.queue.assert_called_with("Pack", True, self._staging("Pack"))
 
     def test_queue_failure_withdraws_fresh_claim(self):
         self._remote_root("a.mkv")
@@ -317,6 +425,7 @@ class TestOwnershipClaimAtQueue(BaseOwnershipScenarioTestCase):
         self._assert_failed(cb, 500)
         self.assertIsNone(self._record("a.mkv"))
         self.assertEqual(2, self.persist_callback.call_count)
+        self.assertEqual([], self._staging_root_entries())
 
     def test_fresh_claim_time_recorded_per_item_in_order(self):
         self._remote_root("Pack", is_dir=True)
@@ -327,7 +436,7 @@ class TestOwnershipClaimAtQueue(BaseOwnershipScenarioTestCase):
         self.assertEqual({"Pack", "b.mkv"}, set(at))
         self.assertLess(at["Pack"], at["b.mkv"])
         # A resumed queue adds nothing and changes nothing
-        self._write("Pack/e1.mkv")
+        self._stage("Pack", "e1.mkv")
         self._queue("Pack", Controller.Command.Origin.AUTO)
         self.assertEqual(at, dict(self.controller._Controller__fresh_claim_at))
 
@@ -376,7 +485,7 @@ class TestOwnershipClaimAtQueue(BaseOwnershipScenarioTestCase):
         self._remote_root(root, is_dir=True)
         self._queue(root, Controller.Command.Origin.AUTO)
         first_id = self._record(root)["id"]
-        self._write("Pack/e1.mkv")
+        self._stage(root, "e1.mkv")
         self.persist.add_imported_child(root, "e1.mkv")
         self._queue(root, Controller.Command.Origin.AUTO)
         self.assertEqual(["e1.mkv"], self.persist.imported_children[root].as_list())
@@ -413,6 +522,8 @@ class TestOwnershipClaimDurability(BaseOwnershipScenarioTestCase):
                 self.assertEqual(1, len(not_started))
         # Top-level assertion so a failure inside the subtests is reported on the test
         self.mock_lftp_manager.queue.assert_not_called()
+        # No staging folder is made for a claim that was not saved
+        self.assertFalse(os.path.isdir(os.path.join(self.tmp, Constants.TRANSFER_STAGING_DIR_NAME)))
 
     def test_claim_save_generic_error(self):
         name = "a.mkv"
@@ -430,7 +541,6 @@ class TestOwnershipClaimDurability(BaseOwnershipScenarioTestCase):
         self.assertNotIn(name, self.persist.stopped_file_names)
         self.assertNotIn(name, self.persist.downloaded_file_names)
 
-    @unittest.skip("131.1 rebase pending")
     def test_claim_save_retry_after_fix(self):
         name = "a.mkv"
         self._remote_root(name)
@@ -439,10 +549,11 @@ class TestOwnershipClaimDurability(BaseOwnershipScenarioTestCase):
         cb = self._queue(name)
         self._assert_failed(cb, 500)
         self.mock_lftp_manager.queue.assert_not_called()
+        self.assertFalse(os.path.isdir(os.path.join(self.tmp, Constants.TRANSFER_STAGING_DIR_NAME)))
         cb = self._queue(name)
         cb.on_success.assert_called_once()
         self.assertEqual(["save", "save", "queue"], self.save_order)
-        self.mock_lftp_manager.queue.assert_called_once_with(name, False)
+        self.mock_lftp_manager.queue.assert_called_once_with(name, False, self._staging(name))
         self.assertEqual(self._on_disk().ownership_get(name)["id"], self._record(name)["id"])
 
     def test_claim_save_queue_failure_withdrawal_saved(self):
@@ -454,8 +565,9 @@ class TestOwnershipClaimDurability(BaseOwnershipScenarioTestCase):
         self.assertEqual(2, self.save_calls)
         self.assertIsNone(self._record(name))
         self.assertIsNone(self._on_disk().ownership_get(name))
+        root = os.path.join(self.tmp, Constants.TRANSFER_STAGING_DIR_NAME)
+        self.assertEqual([], os.listdir(root) if os.path.isdir(root) else [])
 
-    @unittest.skip("131.1 rebase pending")
     def test_abandoned_claim_failed_withdrawal_voided_at_restart(self):
         name = "a.mkv"
         self._remote_root(name)
@@ -467,16 +579,25 @@ class TestOwnershipClaimDurability(BaseOwnershipScenarioTestCase):
         stale = self._on_disk().ownership_get(name)
         self.assertIsNotNone(stale)
         self.assertFalse(stale["complete"])
-        # Restart from what the file holds, with working storage
+        self.assertEqual("transferring", self._on_disk().ownership_phase(name))
+        self.assertFalse(os.path.lexists(staged_path(self.tmp, stale["id"])))
+        # Restart from what the file holds, with working storage: startup
+        # recovery ends the claim, which has nothing staged and nothing at
+        # its destination.
         self.fail_saves = set()
         self.mock_lftp_manager.queue.side_effect = None
         self._rebuild_controller(self._on_disk())
         self.assertIsNone(self._record(name))
         self.assertIsNone(self._on_disk().ownership_get(name))
-        # A copy placed by hand afterwards never becomes owned
+        # A copy placed by hand afterwards never becomes owned: the queue is
+        # refused and no publication can start without a record.
         self._write(name)
-        self.assertFalse(self._own().mark_complete(name, [name]))
+        self._remote_root(name)
+        self.mock_lftp_manager.queue.reset_mock()
+        self._assert_failed(self._queue(name), 409)
+        self.mock_lftp_manager.queue.assert_not_called()
         self.assertIsNone(self._record(name))
+        self.assertFalse(self._own().has_record(name))
 
     def test_claim_save_success_record_on_disk(self):
         name = "a.mkv"
@@ -492,74 +613,213 @@ class TestOwnershipClaimDurability(BaseOwnershipScenarioTestCase):
         self._remote_root(name, is_dir=True)
         self._queue(name, Controller.Command.Origin.AUTO)
         first_id = self._record(name)["id"]
-        self._write("Pack/e1.mkv")
+        self._stage(name, "e1.mkv")
         self._rebuild_controller(self._on_disk())
         self._remote_root(name, is_dir=True)
         cb = self._queue(name, Controller.Command.Origin.AUTO)
         cb.on_success.assert_called_once()
         self.assertEqual(first_id, self._record(name)["id"])
         self.assertEqual(first_id, self._on_disk().ownership_get(name)["id"])
+        self.mock_lftp_manager.queue.assert_called_with(name, True, self._staging(name))
 
 
-class TestOwnershipStartupVoiding(BaseOwnershipScenarioTestCase):
+class TestOwnershipStartupRecovery(StagedScenarioBase):
+    """Startup recovery of the records a previous run left (STAGE-03, D-39, D-44, D-49, D-51).
 
-    def _persist_with(self, name, record):
-        persist = ControllerPersist(max_tracked_files=100)
-        persist.ownership_put(name, record)
-        return persist
+    Each test builds what the previous run left on disk and in the saved
+    state, then starts a new controller from the saved file (_restart): lftp
+    starts empty and the recovery table runs before any command. A real model
+    builder and real scans show what reaches the browser.
+    """
 
-    @unittest.skip("131.1 rebase pending")
-    def test_abandoned_claim_voided_at_startup(self):
-        persist = self._persist_with("a.mkv", _incomplete_record(False))
-        self.persist_callback.reset_mock()
-        self.controller.logger.reset_mock()
-        self._rebuild_controller(persist)
+    def _legacy(self, name, is_dir, complete=False):
+        """A record from before transfer staging (no phase), saved to the state file."""
+        record = _incomplete_record(is_dir)
+        record["complete"] = complete
+        self.persist.ownership_put(name, record)
+        self._save_state()
+        return record
+
+    def _snapshot(self, *paths):
+        """(inode, size, mtime_ns, bytes) of each path."""
+        out = {}
+        for path in paths:
+            st = os.lstat(path)
+            with open(path, "rb") as f:
+                out[path] = (st.st_ino, st.st_size, st.st_mtime_ns, f.read())
+        return out
+
+    def _on_disk_record(self, name):
+        return ControllerPersist.from_file(self.state_path).ownership_get(name)
+
+    def _never_pruned(self, name):
+        """A legitimate and a forged import, then the Timer: nothing is deleted."""
+        self.wm.enqueue_import("Sonarr", name, "eventType=Download, episodeFile.sourcePath")
+        self.wm.enqueue_import("Sonarr", name, "forged request, authentication off")
+        self.controller.process()
+        self._fire(name)
+        self.mock_file_op_manager.delete_local.assert_not_called()
+
+    def test_startup_keeps_staged_partial_and_bytes(self):
+        """A transfer interrupted by the restart keeps its record, its id and every staged byte."""
+        self._remote("Pack", {"e1.mkv": 10, "e2.mkv": 10})
+        rid = self._seed("Pack", is_dir=True)
+        self._stage("Pack", {"e1.mkv": 10})
+        partial = self._stage_partial("Pack", "e2.mkv", 4)
+        before = self._snapshot(self._staged_file("Pack", "e1.mkv"), partial)
+        self._restart()
+        self.assertEqual(rid, self._own().record_id("Pack"))
+        self.assertEqual("transferring", self._own().phase("Pack"))
+        self.assertEqual(rid, self._on_disk_record("Pack")["id"])
+        self.assertEqual(before, self._snapshot(*before))
+        self._cycles(3)
+        self.assertEqual(rid, self._own().record_id("Pack"))
+        self.assertFalse(self._own().is_complete("Pack"))
+        self.assertFalse(os.path.lexists(self._path("Pack")))
+        self.assertEqual(before, self._snapshot(*before))
+
+    def test_startup_keeps_held_record(self):
+        """D-36: a held release keeps its id, its reason and its staged bytes across a restart."""
+        self._remote("Movie.mkv", 10)
+        rid = self._seed("Movie.mkv", held_reason="collision")
+        self._stage("Movie.mkv", 10)
+        self._place("Movie.mkv", 7)
+        before = self._snapshot(self._staged_file("Movie.mkv"), self._path("Movie.mkv"))
+        self._restart()
+        self.assertEqual(rid, self._own().record_id("Movie.mkv"))
+        self.assertEqual("collision", self._own().held_reason("Movie.mkv"))
+        self._cycles(3)
+        self.assertEqual(ModelFile.State.HELD, self._state("Movie.mkv"))
+        self.assertEqual("collision", self._row("Movie.mkv").staged_reason)
+        self.assertEqual(before, self._snapshot(*before))
+        self._never_pruned("Movie.mkv")
+
+    def test_startup_retires_legacy_incomplete_record(self):
+        """D-44: an incomplete record from before staging is retired at startup and a copy at its
+        name is never recorded."""
+        self._remote("a.mkv", 10)
+        self._legacy("a.mkv", False)
+        self._place("a.mkv", 10)
+        before = self._snapshot(self._path("a.mkv"))
+        self._restart()
         self.assertIsNone(self._record("a.mkv"))
-        self.assertEqual(1, self.persist_callback.call_count)
-        abandoned = [m for m in self._messages("info") if "abandoned" in m]
-        self.assertEqual(1, len(abandoned))
+        self.assertIsNone(self._on_disk_record("a.mkv"))
+        retired = [m for m in self._messages("info")
+                   if m.startswith("Ownership record for 'a.mkv' retired") and "not owned" in m]
+        self.assertEqual(1, len(retired))
+        self._cycles(3)
+        self.assertIsNone(self._record("a.mkv"))
+        self._never_pruned("a.mkv")
+        self.assertEqual(before, self._snapshot(*before))
 
-    @unittest.skip("131.1 rebase pending")
-    def test_abandoned_claim_with_partial_kept_at_startup(self):
-        record = _incomplete_record(True)
-        persist = self._persist_with("Pack", record)
-        self._write("Pack/e1.mkv")
-        self.persist_callback.reset_mock()
-        self._rebuild_controller(persist)
-        self.assertEqual(record["id"], self._record("Pack")["id"])
-        self.persist_callback.assert_not_called()
-        self.assertTrue(self._own().has_record("Pack"))
+    def test_startup_retires_vacant_claim_without_destination(self):
+        """A claim whose transfer staged nothing and left nothing at the destination is retired."""
+        self._remote("a.mkv", 10)
+        rid = self._seed("a.mkv")
+        self._restart()
+        self.assertIsNone(self._record("a.mkv"))
+        self.assertIsNone(self._on_disk_record("a.mkv"))
+        self.assertFalse(os.path.lexists(staged_path(self.dl, rid)))
 
     def test_abandoned_claim_complete_record_kept_at_startup(self):
-        record = _incomplete_record(False)
-        record["complete"] = True
-        persist = self._persist_with("a.mkv", record)
-        self._rebuild_controller(persist)
+        """A completed record from before staging is kept: its files were verified then."""
+        record = self._legacy("a.mkv", False, complete=True)
+        self._restart()
         self.assertEqual(record["id"], self._record("a.mkv")["id"])
         self.assertTrue(self._own().is_complete("a.mkv"))
 
-    @unittest.skip("131.1 rebase pending")
-    def test_abandoned_claim_empty_folder_voided_at_startup(self):
-        """A release folder holding only an empty sub-folder and an empty lftp
-        leftover counts as nothing written (owner decision 2026-11-30)."""
-        persist = self._persist_with("Pack", _incomplete_record(True))
-        os.makedirs(os.path.join(self.tmp, "Pack", "sub"))
-        self._write("Pack/e1.mkv.lftp", data=b"")
-        self.controller.logger.reset_mock()
-        self._rebuild_controller(persist)
-        self.assertIsNone(self._record("Pack"))
-        abandoned = [m for m in self._messages("info") if "abandoned" in m]
-        self.assertEqual(1, len(abandoned))
+    def test_startup_vacant_claim_with_hand_copy_is_notice_not_owned(self):
+        """D-51: nothing staged and a copy at the destination: an unverified notice, Held at every
+        size (the full seedbox size included), never Downloaded and never pruned."""
+        for name, size in (("Movie.mkv", 10), ("Other.mkv", 6)):
+            self._remote(name, 10)
+            self._seed(name)
+            self._place(name, size)
+        before = self._snapshot(self._path("Movie.mkv"), self._path("Other.mkv"))
+        self._restart()
+        for name in ("Movie.mkv", "Other.mkv"):
+            self.assertEqual("unverified", self._own().phase(name))
+            self.assertEqual({}, self._record(name)["files"])
+            self.assertFalse(self._own().is_complete(name))
+        self._cycles(3)
+        for name in ("Movie.mkv", "Other.mkv"):
+            with self.subTest(name=name):
+                row = self._row(name)
+                self.assertEqual(ModelFile.State.HELD, row.state)
+                self.assertEqual("unverified", row.staged_reason)
+                self.assertNotIn(name, self.persist.downloaded_file_names)
+        self._never_pruned("Movie.mkv")
+        self._never_pruned("Other.mkv")
+        self.assertEqual(before, self._snapshot(*before))
 
-    @unittest.skip("131.1 rebase pending")
-    def test_abandoned_claim_empty_folder_with_ordinary_empty_file_kept_at_startup(self):
-        """A zero-byte file under an ordinary name is still a file (owner ruling 2026-11-30)."""
-        record = _incomplete_record(True)
-        persist = self._persist_with("Pack", record)
-        self._write("Pack/e1.mkv", data=b"")
-        self._rebuild_controller(persist)
-        self.assertIsNotNone(self._record("Pack"))
-        self.assertEqual(record["id"], self._record("Pack")["id"])
+    def test_startup_never_deletes_staged_data(self):
+        """Nothing staged is deleted at startup or by the cycles after it: a partial, a held
+        release and a staging folder that belongs to no record all stay as they are."""
+        self._remote("Pack", {"e1.mkv": 10, "e2.mkv": 10})
+        self._seed("Pack", is_dir=True)
+        self._stage("Pack", {"e1.mkv": 10})
+        partial = self._stage_partial("Pack", "e2.mkv", 4)
+        self._remote("Movie.mkv", 10)
+        self._seed("Movie.mkv", held_reason="collision")
+        self._stage("Movie.mkv", 10)
+        self._place("Movie.mkv", 7)
+        orphan = staged_path(self.dl, "0" * 32)
+        os.makedirs(orphan)
+        os.chmod(orphan, 0o700)
+        orphan_file = self._write(os.path.join(orphan, "Lost.mkv"), 5)
+        kept = (self._staged_file("Pack", "e1.mkv"), partial, self._staged_file("Movie.mkv"), orphan_file)
+        before = self._snapshot(*kept)
+        self._restart()
+        self.assertEqual(before, self._snapshot(*kept))
+        self._cycles(3)
+        self.assertEqual(before, self._snapshot(*kept))
+        self.mock_file_op_manager.delete_staged.assert_not_called()
+
+    def test_startup_interrupted_partial_is_not_user_stopped(self):
+        """D-49: a staged partial interrupted by a restart reaches the browser as not stopped by the
+        user (staged_stopped False); one the user stopped shows as stopped."""
+        self._remote("Movie.mkv", 10)
+        self._seed("Movie.mkv")
+        self._stage_partial("Movie.mkv", "Movie.mkv", 4)
+        self._restart()
+        self._cycle()
+        row = self._row("Movie.mkv")
+        self.assertEqual(ModelFile.State.DEFAULT, row.state)
+        self.assertEqual(4, row.staged_size)
+        self.assertIs(False, row.staged_stopped)
+        self.persist.stopped_file_names.add("Movie.mkv")
+        self._cycle()
+        self.assertIs(True, self._row("Movie.mkv").staged_stopped)
+
+    def test_startup_keeps_empty_staged_release_folder_idle_rule_retires_it(self):
+        """A staged release folder holding only an empty sub-folder is kept at startup, which deletes
+        nothing staged; such a release can never be published, so the idle rule ends the claim
+        after two idle checks and removes only the empty folders."""
+        self._remote("Pack", {"e1.mkv": 10})
+        rid = self._seed("Pack", is_dir=True)
+        os.makedirs(os.path.join(self._record_dir("Pack"), "Pack", "sub"))
+        self._restart()
+        self.assertEqual(rid, self._own().record_id("Pack"))
+        self.assertTrue(os.path.isdir(os.path.join(self._record_dir("Pack"), "Pack", "sub")))
+        self.controller.logger.reset_mock()
+        self._cycles(3)
+        self.assertIsNone(self._record("Pack"))
+        abandoned = [m for m in self._messages("info") if "abandoned" in m and "'Pack'" in m]
+        self.assertEqual(1, len(abandoned))
+        self.assertFalse(os.path.lexists(self._path("Pack")))
+
+    def test_startup_keeps_claim_with_empty_staged_file(self):
+        """A zero-byte file under an ordinary name is still a file (owner ruling 2026-11-30): the claim
+        is kept at startup and by the idle rule, and the release is not published short."""
+        self._remote("Pack", {"e1.mkv": 10})
+        rid = self._seed("Pack", is_dir=True)
+        empty = self._write(self._staged_file("Pack", "e1.mkv"), b"")
+        self._restart()
+        self.assertEqual(rid, self._own().record_id("Pack"))
+        self._cycles(4)
+        self.assertEqual(rid, self._own().record_id("Pack"))
+        self.assertFalse(self._own().is_complete("Pack"))
+        self.assertTrue(os.path.isfile(empty))
 
 
 class TestOwnershipDeleteLocal(BaseOwnershipScenarioTestCase):
@@ -571,14 +831,10 @@ class TestOwnershipDeleteLocal(BaseOwnershipScenarioTestCase):
         f.state = ModelFile.State.DOWNLOADED
         return self._put_model_file(f)
 
-    @unittest.skip("131.1 rebase pending")
     def test_delete_local_retire_owned_record(self):
         name = "a.mkv"
-        self._remote_root(name)
-        self._queue(name)
-        self.assertIsNotNone(self._record(name))
-        self._write(name)
-        self.assertTrue(self._own().mark_complete(name, [name]))
+        self._publish_owned(name, False, [name])
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, name)))
         self._downloaded(name)
         cb = self._command(Controller.Command.Action.DELETE_LOCAL, name)
         cb.on_success.assert_called_once()
@@ -596,11 +852,20 @@ class TestOwnershipDeleteLocal(BaseOwnershipScenarioTestCase):
         self.assertFalse(self._own().has_record(name))
         self.assertIn(name, self.persist.downloaded_file_names)
 
+    # Delete Local of a row that only has a staged copy is refused:
+    # test_staged_commands.py, TestStagedGuardsOnOldCommands.test_delete_local_refused_for_staged_only_default.
+
 
 class TestPruningUpgradeNotice(BaseOwnershipScenarioTestCase):
 
     def _notices(self):
         return [m for m in self._messages("warning") if m == D09_NOTICE]
+
+    def _assert_staging_advice_follows(self):
+        """The staging advice line is logged once, right after the D-09 notice."""
+        warnings = self._messages("warning")
+        self.assertEqual(1, warnings.count(_STAGING_UPGRADE_NOTICE))
+        self.assertEqual(warnings.index(D09_NOTICE) + 1, warnings.index(_STAGING_UPGRADE_NOTICE))
 
     def test_upgrade_notice_logged_once_on_legacy_state(self):
         persist = ControllerPersist.from_str(LEGACY_JSON)
@@ -609,6 +874,7 @@ class TestPruningUpgradeNotice(BaseOwnershipScenarioTestCase):
         self.controller.logger.reset_mock()
         self._rebuild_controller(persist)
         self.assertEqual(1, len(self._notices()))
+        self._assert_staging_advice_follows()
         self.assertFalse(persist.legacy_upgrade)
         self.assertEqual(1, self.persist_callback.call_count)
 
@@ -619,12 +885,14 @@ class TestPruningUpgradeNotice(BaseOwnershipScenarioTestCase):
         self.controller.logger.reset_mock()
         self._rebuild_controller(ControllerPersist.from_str(persist.to_str()))
         self.assertEqual([], self._notices())
+        self.assertNotIn(_STAGING_UPGRADE_NOTICE, self._messages("warning"))
 
     def test_upgrade_notice_not_logged_on_fresh_install(self):
         self.persist_callback.reset_mock()
         self.controller.logger.reset_mock()
         self._rebuild_controller(ControllerPersist())
         self.assertEqual([], self._notices())
+        self.assertNotIn(_STAGING_UPGRADE_NOTICE, self._messages("warning"))
         self.persist_callback.assert_not_called()
         self.assertIsNotNone(self._own())
 
@@ -634,14 +902,60 @@ class TestPruningUpgradeNotice(BaseOwnershipScenarioTestCase):
         self.controller.logger.reset_mock()
         self._rebuild_controller(persist)
         self.assertEqual(1, len(self._notices()))
+        self._assert_staging_advice_follows()
         failures = [m for m in self._messages("warning") if m.startswith("Saving the pruning-upgrade marker failed")]
         self.assertEqual(1, len(failures))
         self.assertNotIn("disk full", failures[0])
+
+    # --- partials left by a transfer from before staging (STAGE-06, D-44, D-45) ---
+
+    def _assert_upgrade_partial_untouched(self, name, is_dir, paths):
+        """USER queue 409, AUTO skipped, no record; bytes and inode unchanged after ten cycles;
+        an import and the Timer never delete."""
+        lifecycle = TestOwnershipCompletionAndLifecycle
+        self._rebuild_controller(ControllerPersist.from_str(LEGACY_JSON))
+        self._remote_root(name, is_dir=is_dir)
+        before = {}
+        for rel in paths:
+            st = os.lstat(os.path.join(self.tmp, *rel.split("/")))
+            before[rel] = (st.st_ino, st.st_size, st.st_mtime_ns)
+        self._assert_failed(self._queue(name), 409)
+        self._queue(name, Controller.Command.Origin.AUTO).on_success.assert_called_once()
+        self.mock_lftp_manager.queue.assert_not_called()
+        self.assertIsNone(self._record(name))
+        if is_dir:
+            shown = lifecycle._model_dir(name, [("e1.mkv", 10, 4)], state=ModelFile.State.DEFAULT)
+        else:
+            shown = lifecycle._model_file(name, state=ModelFile.State.DEFAULT, local_size=4)
+        for _ in range(10):
+            self._tick()
+            lifecycle._cycle(self, [shown], remote_scan=self._scan_now(), local_scan=self._scan_now())
+        self.wm.enqueue_import("Sonarr", name, "eventType=Download, episodeFile.sourcePath")
+        self.controller.process()
+        self.controller._Controller__execute_auto_delete(name)
+        self.mock_file_op_manager.delete_local.assert_not_called()
+        self.assertIsNone(self._record(name))
+        self.assertFalse(self._own().has_record(name))
+        for rel, numbers in before.items():
+            st = os.lstat(os.path.join(self.tmp, *rel.split("/")))
+            self.assertEqual(numbers, (st.st_ino, st.st_size, st.st_mtime_ns), rel)
+
+    def test_upgrade_partial_folder_is_collision_untouched(self):
+        self._write("Pack/e1.mkv.lftp", data=b"p" * 4)
+        self._write("Pack/e1.mkv.lftp-pget-status", data=b"size=10")
+        self._assert_upgrade_partial_untouched(
+            "Pack", True, ["Pack/e1.mkv.lftp", "Pack/e1.mkv.lftp-pget-status"])
+
+    def test_upgrade_partial_single_file_is_collision_untouched(self):
+        self._write("a.mkv.lftp", data=b"p" * 4)
+        self._assert_upgrade_partial_untouched("a.mkv", False, ["a.mkv.lftp"])
 
 
 DL = ModelFile.State.DOWNLOADED
 # Default of _cycle's lftp_statuses: status available, no job listed.
 _NO_JOBS = object()
+# Default of _cycle's staged_scan: a real scan of the staging folder, stamped now.
+_STAGED_NOW = object()
 PACK_FILES = [("e1.mkv", 10, 10), ("sub/e2.mkv", 10, 10)]
 PACK_REMOTE_ONLY = [("e1.mkv", 10, None), ("sub/e2.mkv", 10, None)]
 
@@ -705,15 +1019,22 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         return f
 
     def _cycle(self, files, remote_scan=None, local_scan=None, lftp_statuses=_NO_JOBS, changed=True,
-               active_scan=None):
-        """One build-and-apply pass.
+               active_scan=None, staged_scan=_STAGED_NOW):
+        """One feed-build-and-apply pass, in the order Controller.process() runs them.
 
         lftp_statuses omitted means lftp status was available and listed no
         job; None means lftp status was unavailable in that cycle. active_scan
         is an active-scanner result passed on with the other scan results.
+        staged_scan omitted feeds a real scan of the staging folder stamped at
+        the harness clock; None feeds no staged result. Every cycle moves the
+        publisher's monotonic clock past its spacing between two checks of a
+        release, so the next check is never postponed.
         """
         if lftp_statuses is _NO_JOBS:
             lftp_statuses = []
+        if staged_scan is _STAGED_NOW:
+            staged_scan = self._staged_scan()
+        self._mono += _MONO_STEP
         if changed:
             model = Model()
             for f in files:
@@ -727,25 +1048,41 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         kwargs = {}
         if active_scan is not None:
             kwargs["latest_active_scan"] = active_scan
-        self.controller._build_and_apply_model(
-            remote_scan, latest_local_scan=local_scan, lftp_statuses=lftp_statuses, **kwargs)
+        self.mock_scan_manager.pop_latest_staged_result.return_value = staged_scan
+        try:
+            self.controller._feed_model_builder(remote_scan, local_scan, active_scan, lftp_statuses, None, [])
+            self.controller._build_and_apply_model(
+                remote_scan, latest_local_scan=local_scan, lftp_statuses=lftp_statuses, **kwargs)
+        finally:
+            self.mock_scan_manager.pop_latest_staged_result.return_value = None
 
     def _settle(self, files=None):
-        """Let the pipeline see that lftp has let go, then supply scans that started after that.
+        """Let the pipeline see that lftp has let go, publish what is finished, and list it.
 
         One cycle with no jobs (with files: that model, changed; without:
         no model change and ok scans stamped at the current clock, which are
-        not later than the release mark that cycle sets), the clock moves one
-        second, then one cycle with no model change, no jobs and ok remote and
-        local scans started at the new clock value. Scenarios call it
-        explicitly, so tests that count idle cycles are not affected.
+        not later than the release mark that cycle sets): the publisher's
+        first idle check. The clock moves one second, then one cycle with no
+        model change, no jobs and ok remote and local scans started at the new
+        clock value: the second idle check, with a seedbox scan that started
+        after the release, publishes every finished staged release. The clock
+        moves again and one more cycle rebuilds the model as it stands, with
+        scans started after the publication: the downloads scan lists the
+        published release (which ends its Syncing bridge) and the release is
+        counted as downloaded. Scenarios call it explicitly, so tests that
+        count idle cycles are not affected.
         """
+        cycle = TestOwnershipCompletionAndLifecycle._cycle
         if files is not None:
-            self._cycle(files)
+            cycle(self, files)
         else:
-            self._cycle([], remote_scan=self._scan_now(), local_scan=self._scan_now(), changed=False)
+            cycle(self, [], remote_scan=self._scan_now(), local_scan=self._scan_now(), changed=False)
         self._tick()
-        self._cycle([], remote_scan=self._scan_now(), local_scan=self._scan_now(), changed=False)
+        cycle(self, [], remote_scan=self._scan_now(), local_scan=self._scan_now(), changed=False)
+        self._tick()
+        model = self.controller._Controller__model
+        shown = [model.get_file(name) for name in sorted(model.get_file_names())]
+        cycle(self, shown, remote_scan=self._scan_now(), local_scan=self._scan_now())
 
     @staticmethod
     def _job(name):
@@ -754,12 +1091,13 @@ class TestOwnershipCompletionAndLifecycle(BaseOwnershipScenarioTestCase):
         return job
 
     def _owned_incomplete(self, name, is_dir, rel_files):
+        """Queue name and let lftp's work land in its staging folder: rel_files with 10 bytes each."""
         self._remote_root(name, is_dir=is_dir)
         self._queue(name, Controller.Command.Origin.AUTO)
         self.assertIsNotNone(self._record(name))
         self.assertFalse(self._record(name)["complete"])
         for rel in rel_files:
-            self._write(rel if not is_dir else name + "/" + rel)
+            self._stage(name, rel)
 
     def _identity(self, rel):
         st = os.lstat(os.path.join(self.tmp, *rel.split("/")))
