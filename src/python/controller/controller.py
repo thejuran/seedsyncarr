@@ -610,6 +610,20 @@ class Controller:
         """
         return filename in self.__persist.stopped_file_names
 
+    def is_staging_unavailable(self) -> bool:
+        """
+        Check whether new transfers must not start because the staging folder is missing.
+
+        Owner decision D-55: True while at least one transfer is recorded in
+        the staging folder (phase transferring or publishing) and that folder
+        is missing from an existing downloads folder, as with an unmounted or
+        locked share. The AutoQueue uses it to send nothing while the staging
+        folder is unavailable.
+
+        :return: True exactly when the D-55 condition holds
+        """
+        return self.__ownership.staging_unavailable() is True
+
     def is_file_downloaded(self, filename: str) -> bool:
         """
         Check if a file was previously downloaded successfully.
