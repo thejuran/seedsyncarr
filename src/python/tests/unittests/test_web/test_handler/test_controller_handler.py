@@ -997,3 +997,89 @@ class TestControllerHandlerPathTraversal(unittest.TestCase):
         # queue is not path-guarded — should succeed
         self.assertTrue(body["results"][0]["success"])
         self.mock_controller.queue_command.assert_called_once()
+
+
+class TestControllerHandlerStagedActions(unittest.TestCase):
+    """Delete staged copy and Dismiss notice routes and bulk actions."""
+
+    def setUp(self):
+        self.mock_controller = MagicMock(spec=Controller)
+        self.handler = ControllerHandler(self.mock_controller, MagicMock(), local_path="/tmp/test_downloads")
+
+    def _capture(self, error=None, error_code=400):
+        captured = []
+
+        def side_effect(command):
+            captured.append(command)
+            for callback in command.callbacks:
+                if error is None:
+                    callback.on_success()
+                else:
+                    callback.on_failure(error, error_code)
+
+        self.mock_controller.queue_command.side_effect = side_effect
+        return captured
+
+    def _call_bulk_handler(self, json_body):
+        with patch('web.handler.controller.request') as mock_request:
+            mock_request.json = json_body
+            return self.handler._ControllerHandler__handle_bulk_command()
+
+    def test_routes_registered(self):
+        web_app = MagicMock()
+        self.handler.add_routes(web_app)
+        delete_paths = [c.args[0] for c in web_app.add_delete_handler.call_args_list]
+        post_paths = [c.args[0] for c in web_app.add_post_handler.call_args_list]
+        self.assertIn("/server/command/delete_staged/<file_name>", delete_paths)
+        self.assertIn("/server/command/dismiss_notice/<file_name>", post_paths)
+
+    def test_delete_staged_queues_action_for_unquoted_name(self):
+        captured = self._capture()
+        response = self.handler._ControllerHandler__handle_action_delete_staged("My%20Show")
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(1, len(captured))
+        self.assertEqual(Controller.Command.Action.DELETE_STAGED, captured[0].action)
+        self.assertEqual("My Show", captured[0].filename)
+
+    def test_delete_staged_failure_returns_callback_code(self):
+        self._capture("File 'Show' has an operation in progress (publish); retry shortly", 409)
+        response = self.handler._ControllerHandler__handle_action_delete_staged("Show")
+        self.assertEqual(409, response.status_code)
+
+    def test_delete_staged_traversal_returns_400(self):
+        response = self.handler._ControllerHandler__handle_action_delete_staged("../../etc/passwd")
+        self.assertEqual(400, response.status_code)
+        self.mock_controller.queue_command.assert_not_called()
+
+    def test_dismiss_notice_queues_action(self):
+        captured = self._capture()
+        response = self.handler._ControllerHandler__handle_action_dismiss_notice("Movie.mkv")
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(Controller.Command.Action.DISMISS_NOTICE, captured[0].action)
+        self.assertEqual("Movie.mkv", captured[0].filename)
+
+    def test_bulk_delete_staged_and_dismiss_notice(self):
+        for action_name, action in (("delete_staged", Controller.Command.Action.DELETE_STAGED),
+                                    ("dismiss_notice", Controller.Command.Action.DISMISS_NOTICE)):
+            with self.subTest(action_name):
+                captured = self._capture()
+                response = self._call_bulk_handler({"action": action_name, "files": ["a", "b"]})
+                self.assertEqual(200, response.status_code)
+                self.assertEqual(2, len(captured))
+                self.assertTrue(all(c.action == action for c in captured))
+
+    def test_bulk_unknown_action_still_refused(self):
+        response = self._call_bulk_handler({"action": "delete_everything", "files": ["a"]})
+        self.assertEqual(400, response.status_code)
+
+    def test_delete_staged_is_guarded(self):
+        self.assertIn(Controller.Command.Action.DELETE_STAGED, ControllerHandler._GUARDED_ACTIONS)
+
+    def test_bulk_delete_staged_traversal_rejected(self):
+        self._capture()
+        response = self._call_bulk_handler({"action": "delete_staged", "files": ["../../etc/passwd", "good"]})
+        body = json.loads(response.body)
+        self.assertFalse(body["results"][0]["success"])
+        self.assertEqual(400, body["results"][0]["error_code"])
+        self.assertTrue(body["results"][1]["success"])
+        self.assertEqual(1, self.mock_controller.queue_command.call_count)
