@@ -503,6 +503,34 @@ _TREE_WAIT_PROBLEMS = frozenset({"missing", "leftover", "unreadable"})
 
 _IDENTITY_KEYS = ("ino", "size", "mtime_ns", "dev")
 
+# What a record folder holds, as recovery reads it through the trusted chain.
+_STAGED_YES = "yes"
+_STAGED_OTHER = "other"
+_STAGED_EMPTY = "empty"
+_STAGED_ABSENT = "absent"
+_STAGED_UNTRUSTED = "untrusted"
+
+# Outcomes of resolving one record.
+_UNCHANGED = "unchanged"
+_CHANGED = "changed"
+_COMPLETED = "completed"
+
+_CAUSE_PUBLICATION_LOST = "publication interrupted; nothing was found"
+_CAUSE_ABANDONED_STARTUP = "transfer abandoned before writing anything (found at startup)"
+
+
+class _Resolution(NamedTuple):
+    """
+    Outcome of resolving one staged record: _UNCHANGED, _CHANGED or
+    _COMPLETED (provisional, the caller saves and confirms it); text is the
+    log line for a change (sanitized, no path); staging_trusted is False when
+    the staging chain could not be trusted, so that nothing in staging is
+    touched afterwards.
+    """
+    outcome: str
+    text: Optional[str]
+    staging_trusted: bool
+
 
 class PublishEvidence(NamedTuple):
     """
@@ -578,8 +606,12 @@ class StagedPublisher:
     boundary).
 
     A record left in phase publishing (by a failed sync, a failed completing
-    save or a crash) is resolved by recover_at_startup and the in-run
-    resolution of publishing records, not by try_publish.
+    save or a crash) is never moved again. It is resolved by the recovery
+    table: at startup by recover_at_startup, during a run by try_publish
+    under the publish reservation. A pending publication is completed only
+    when what is at the destination matches its pending identities exactly
+    (pending_matches_destination), after the folder syncs and through the
+    strict save; otherwise the copy in the downloads folder is left unowned.
 
     All per-record counters are used only on the controller thread.
     """
@@ -659,6 +691,8 @@ class StagedPublisher:
         view = self._ownership.staged_view()
         self._drop_stale({record.id for record in view.values()})
         record = view.get(name)
+        if record is not None and record.phase == "publishing":
+            return self._resolve_in_run(name)
         if record is None or record.phase != "transferring":
             return WAITING
         record_id = record.id
@@ -766,16 +800,8 @@ class StagedPublisher:
             except OSError as err:
                 return self._move_failed(name, record, err)
 
-            for folder, fd in (("staging", rec_fd), ("downloads", dl_fd)):
-                try:
-                    fsync_dir_fd(fd)
-                except OSError as err:
-                    self._ownership.log_once(
-                        name, "publish-sync",
-                        "Publication of '{}' is not confirmed yet: the {} folder could not be synced ({})".format(
-                            sanitize_log_value(name), folder, _errno_text(err)[0]),
-                        level="warning")
-                    return WAITING
+            if not self._sync_folders(name, (("staging", rec_fd), ("downloads", dl_fd))):
+                return WAITING
 
             moved = capture_staged_tree(dl_fd, name, record.is_dir, _NODE_LIMIT, check_siblings=False)
             if not self._matches(tree.files, moved):
@@ -847,3 +873,387 @@ class StagedPublisher:
         self._ownership.remove_vacant_staging_dir(name)
         self._forget(record_id)
         return PUBLISHED
+
+    def _sync_folders(self, name: str, targets) -> bool:
+        """fsync every (label, descriptor) in order; the first failure is logged once and answers False."""
+        for folder, fd in targets:
+            try:
+                fsync_dir_fd(fd)
+            except OSError as err:
+                self._ownership.log_once(
+                    name, "publish-sync",
+                    "Publication of '{}' is not confirmed yet: the {} folder could not be synced ({})".format(
+                        sanitize_log_value(name), folder, _errno_text(err)[0]),
+                    level="warning")
+                return False
+        return True
+
+    # Recovery of pending publications (STAGE-03, D-39)
+
+    @staticmethod
+    def _downloads_present(downloads: Optional[str]) -> bool:
+        return bool(downloads) and os.path.isdir(downloads)
+
+    @staticmethod
+    def _destination_exists(downloads: str, name: str) -> bool:
+        """True when lstat of <downloads>/<name> succeeds or fails with anything but not-found."""
+        try:
+            _check_component(name)
+        except ValueError:
+            return True
+        try:
+            os.lstat(os.path.join(downloads, name))
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            return True
+        return True
+
+    @staticmethod
+    def _staged_state(downloads: str, record_id: str, name: str) -> str:
+        """
+        What name's record folder holds, read only through the trusted chain.
+
+        _STAGED_YES: the release entry is there. _STAGED_OTHER: the folder
+        holds other entries only. _STAGED_EMPTY: the folder is empty.
+        _STAGED_ABSENT: the staging root or the record folder does not
+        exist. _STAGED_UNTRUSTED: a link, another type, owner or permission
+        bits anywhere in the chain, or any read error. Every descriptor is
+        closed on every path.
+        """
+        dl_fd = root_fd = rec_fd = None
+        try:
+            try:
+                dl_fd = open_downloads_dir(downloads)
+                root_fd = open_staging_root(dl_fd)
+                rec_fd = open_record_dir(root_fd, record_id)
+            except StagingTrustError as e:
+                return _STAGED_ABSENT if e.problem == "missing" else _STAGED_UNTRUSTED
+            _check_component(name)
+            try:
+                os.lstat(name, dir_fd=rec_fd)
+                return _STAGED_YES
+            except FileNotFoundError:
+                pass
+            with os.scandir(rec_fd) as entries:
+                return _STAGED_EMPTY if next(entries, None) is None else _STAGED_OTHER
+        except (OSError, ValueError):
+            return _STAGED_UNTRUSTED
+        finally:
+            for fd in (rec_fd, root_fd, dl_fd):
+                if fd is not None:
+                    _close_quietly(fd)
+
+    def _sync_after_move(self, name: str, record_id: str, downloads: str) -> bool:
+        """
+        Sync what a publication's move changed before it is completed.
+
+        The staging record folder when it opens through the trusted chain
+        (the staging root in its place when the record folder is absent),
+        then the downloads folder. An untrusted chain leaves the downloads
+        folder alone to sync. Any failed sync answers False.
+        """
+        dl_fd = root_fd = rec_fd = None
+        try:
+            try:
+                dl_fd = open_downloads_dir(downloads)
+            except StagingTrustError as e:
+                self.logger.debug("Downloads folder not synced for '{}': {}".format(
+                    sanitize_log_value(name), e.problem))
+                return False
+            targets = []
+            try:
+                root_fd = open_staging_root(dl_fd)
+            except StagingTrustError:
+                root_fd = None
+            if root_fd is not None:
+                try:
+                    rec_fd = open_record_dir(root_fd, record_id)
+                    targets.append(("staging", rec_fd))
+                except StagingTrustError as e:
+                    if e.problem == "missing":
+                        targets.append(("staging", root_fd))
+            targets.append(("downloads", dl_fd))
+            return self._sync_folders(name, targets)
+        finally:
+            for fd in (rec_fd, root_fd, dl_fd):
+                if fd is not None:
+                    _close_quietly(fd)
+
+    def _resolve(self, name: str, record, downloads: str) -> "_Resolution":
+        """
+        Apply the recovery table to one record in phase transferring, publishing or unverified.
+
+        Records in phase transferring are only resolved at startup, when no
+        lftp job can be running. A completion is never made without its
+        folder syncs, and it is provisional: the caller saves it through the
+        strict save and confirms or reopens it. Nothing staged is deleted;
+        the only removal is rmdir of an empty record folder whose record is
+        retired.
+        """
+        phase = record.phase
+        sname = sanitize_log_value(name)
+        if phase not in ("transferring", "publishing"):
+            return _Resolution(_UNCHANGED, None, True)
+        staged = self._staged_state(downloads, record.id, name)
+        own = self._ownership
+
+        if phase == "transferring":
+            if staged in (_STAGED_YES, _STAGED_OTHER):
+                return _Resolution(_UNCHANGED, None, True)
+            if staged == _STAGED_UNTRUSTED:
+                if record.held_reason == _HELD_STAGED_INVALID or not own.set_held(name, _HELD_STAGED_INVALID):
+                    return _Resolution(_UNCHANGED, None, False)
+                return _Resolution(_CHANGED, "'{}': its staging folder cannot be trusted; it is held".format(sname),
+                                   False)
+            if self._destination_exists(downloads, name):
+                if not own.mark_unverified(name):
+                    return _Resolution(_UNCHANGED, None, True)
+                return _Resolution(_CHANGED, "'{}': nothing staged and a copy in the downloads folder; the copy "
+                                             "is not recorded".format(sname), True)
+            own.remove_vacant_staging_dir(name)
+            if not own.retire(name, _CAUSE_ABANDONED_STARTUP):
+                return _Resolution(_UNCHANGED, None, True)
+            return _Resolution(_CHANGED, "'{}': nothing staged and nothing in the downloads folder; its record "
+                                         "was removed".format(sname), True)
+
+        destination = self._destination_exists(downloads, name)
+        trusted = staged != _STAGED_UNTRUSTED
+        if staged == _STAGED_YES:
+            held = REASON_COLLISION if destination else None
+            if not own.abort_publication(name, held):
+                return _Resolution(_UNCHANGED, None, True)
+            text = ("'{}': the release is still in staging and something else is in the downloads folder; it is "
+                    "held" if destination else "'{}': the release is still in staging; it will be moved again")
+            return _Resolution(_CHANGED, text.format(sname), True)
+        if not destination:
+            if not trusted:
+                if not own.abort_publication(name, _HELD_STAGED_INVALID):
+                    return _Resolution(_UNCHANGED, None, False)
+                return _Resolution(_CHANGED, "'{}': its staging folder cannot be trusted and nothing is in the "
+                                             "downloads folder; it is held".format(sname), False)
+            own.remove_vacant_staging_dir(name)
+            if not own.retire(name, _CAUSE_PUBLICATION_LOST):
+                return _Resolution(_UNCHANGED, None, True)
+            return _Resolution(_CHANGED, "'{}': neither the staged release nor a moved copy was found; its "
+                                         "record was removed".format(sname), True)
+        if not own.pending_matches_destination(name):
+            if not own.mark_unverified(name):
+                return _Resolution(_UNCHANGED, None, trusted)
+            return _Resolution(_CHANGED, "'{}': the copy in the downloads folder does not match what was "
+                                         "staged; it is not recorded".format(sname), trusted)
+        if not self._sync_after_move(name, record.id, downloads):
+            return _Resolution(_UNCHANGED, None, trusted)
+        if not own.complete_publication(name):
+            own.log_once(name, "publish-complete",
+                         "Publication of '{}' could not be completed; it stays pending".format(sname),
+                         level="warning")
+            return _Resolution(_UNCHANGED, None, trusted)
+        return _Resolution(_COMPLETED, None, trusted)
+
+    def _resolve_in_run(self, name: str) -> str:
+        """
+        Resolve a record left in phase publishing during a run (a failed
+        folder sync or a failed completing save), inside the publish
+        reservation. The answer is PUBLISHED only after the folder syncs and
+        the strict save of the completion succeeded.
+        """
+        reservation = self._root_reservations.acquire(name, "publish")
+        if reservation is None:
+            return BUSY
+        try:
+            record = self._ownership.staged_view().get(name)
+            if record is None or record.phase != "publishing":
+                return WAITING
+            downloads = self._ownership.downloads_dir()
+            if not self._downloads_present(downloads):
+                return WAITING
+            resolution = self._resolve(name, record, downloads)
+            if resolution.outcome == _COMPLETED:
+                if not self._ownership.persist_now(strict=True):
+                    self._ownership.reopen_publication(name)
+                    self._ownership.log_once(
+                        name, "publish-complete",
+                        "Completion of '{}' could not be saved durably; it stays pending".format(
+                            sanitize_log_value(name)),
+                        level="error")
+                    return WAITING
+                if self._ownership.confirm_completion(name):
+                    self._ownership.persist_now()
+                if resolution.staging_trusted:
+                    self._ownership.remove_vacant_staging_dir(name)
+                self._forget(record.id)
+                return PUBLISHED
+            if resolution.outcome == _CHANGED:
+                self.logger.info("Pending publication of {}".format(resolution.text))
+                self._ownership.persist_now()
+                if self._ownership.phase(name) == "unverified" or self._ownership.held_reason(name) is not None:
+                    return HELD
+            return WAITING
+        finally:
+            reservation.release()
+
+    # The extraction staging cleanup (ExtractDispatch.__remove_stale_staging)
+    # deletes stale folders at startup. That pattern must never be copied
+    # here: startup recovery deletes no staged data (D-36). The only removal
+    # below is rmdir of an empty record folder, through
+    # TransferOwnership.remove_vacant_staging_dir.
+
+    def recover_at_startup(self) -> List[str]:
+        """
+        Resolve every staged record left by the previous run; returns the names whose record changed.
+
+        Called once at startup, before any transfer is queued. Records in
+        phase transferring, publishing and unverified follow the recovery
+        table (_resolve); then the staging root is listed once, completed
+        records whose id-named folder is still there are checked (the move
+        of a completed publication may not have survived a power loss), and
+        staging folders that belong to no record are reported, never
+        deleted. Changes are saved here: through the strict save when a
+        publication was completed (every completion of the pass is put back
+        to publishing when it fails), the ordinary save otherwise.
+        """
+        downloads = self._ownership.downloads_dir()
+        if not self._downloads_present(downloads):
+            return []
+        changed: List[str] = []
+        completed: List[str] = []
+        untrusted: set = set()
+        for name, record in self._ownership.staged_view().items():
+            try:
+                resolution = self._resolve(name, record, downloads)
+            except Exception:
+                self.logger.exception("Startup recovery of '{}' failed".format(sanitize_log_value(name)))
+                resolution = _Resolution(_UNCHANGED, None, True)
+                if record.phase == "publishing" and self._ownership.mark_unverified(name):
+                    resolution = _Resolution(_CHANGED, "'{}': it could not be checked; the copy in the downloads "
+                                                       "folder is not recorded".format(sanitize_log_value(name)),
+                                             True)
+            if not resolution.staging_trusted:
+                untrusted.add(name)
+            if resolution.outcome == _COMPLETED:
+                completed.append(name)
+            elif resolution.outcome == _CHANGED:
+                changed.append(name)
+                self.logger.info("Startup recovery of {}".format(resolution.text))
+
+        changed.extend(self._recover_published(downloads, set(completed)))
+
+        confirmed: List[str] = []
+        if completed:
+            if self._ownership.persist_now(strict=True):
+                outputs = False
+                for name in completed:
+                    if self._ownership.confirm_completion(name):
+                        outputs = True
+                if outputs:
+                    self._ownership.persist_now()
+                for name in completed:
+                    if name not in untrusted:
+                        self._ownership.remove_vacant_staging_dir(name)
+                    self.logger.info("Startup recovery of '{}': the interrupted publication was completed".format(
+                        sanitize_log_value(name)))
+                confirmed = completed
+            else:
+                for name in completed:
+                    self._ownership.reopen_publication(name)
+                self.logger.error(
+                    "{} interrupted publication(s) could not be completed at startup because the state file could "
+                    "not be saved durably; they stay pending and are tried again".format(len(completed)))
+                if changed:
+                    self._ownership.persist_now()
+        elif changed:
+            self._ownership.persist_now()
+        return changed + confirmed
+
+    def _recover_published(self, downloads: str, skip) -> List[str]:
+        """
+        The startup rows for completed records, and the orphan report, from one listing of the staging root.
+
+        Only completed records whose id-named folder is in the staging root
+        are looked at. Returns the names whose record was put back to
+        transferring.
+        """
+        changed: List[str] = []
+        dl_fd = root_fd = None
+        try:
+            try:
+                dl_fd = open_downloads_dir(downloads)
+                root_fd = open_staging_root(dl_fd)
+            except StagingTrustError as e:
+                if e.problem != "missing":
+                    self.logger.warning(
+                        "The staging folder cannot be trusted ({}); completed transfers and leftover staging "
+                        "folders were not checked".format(e.problem))
+                return changed
+            try:
+                with os.scandir(root_fd) as entries:
+                    folder_ids = {entry.name for entry in entries
+                                  if is_record_id(entry.name) and entry.is_dir(follow_symlinks=False)}
+            except OSError as e:
+                self.logger.warning("The staging folder could not be listed ({})".format(type(e).__name__))
+                return changed
+
+            record_ids = set()
+            for name in self._ownership.owned_roots():
+                record_id = self._ownership.record_id(name)
+                if record_id is None:
+                    continue
+                record_ids.add(record_id)
+                if name in skip or record_id not in folder_ids or self._ownership.phase(name) != "published":
+                    continue
+                try:
+                    text = self._recover_one_published(name, record_id, downloads, root_fd)
+                except Exception:
+                    self.logger.exception("Startup recovery of '{}' failed".format(sanitize_log_value(name)))
+                    continue
+                if text is not None:
+                    changed.append(name)
+                    self.logger.info("Startup recovery of {}".format(text))
+
+            orphans = len(folder_ids - record_ids)
+            if orphans:
+                self.logger.warning(
+                    "{} staging folder(s) in {} belong to no transfer; they are kept and can be removed by "
+                    "hand".format(orphans, os.path.join(downloads, Constants.TRANSFER_STAGING_DIR_NAME)))
+            return changed
+        finally:
+            for fd in (root_fd, dl_fd):
+                if fd is not None:
+                    _close_quietly(fd)
+
+    def _recover_one_published(self, name: str, record_id: str, downloads: str, root_fd: int) -> Optional[str]:
+        """A completed record whose record folder exists; the log text when its record changed, else None."""
+        sname = sanitize_log_value(name)
+        try:
+            rec_fd = open_record_dir(root_fd, record_id)
+        except StagingTrustError as e:
+            if e.problem != "missing":
+                self.logger.warning(
+                    "Staging folder of '{}' cannot be trusted ({}); its completed record is kept as it is".format(
+                        sname, e.problem))
+            return None
+        try:
+            _check_component(name)
+            try:
+                os.lstat(name, dir_fd=rec_fd)
+                staged = True
+            except FileNotFoundError:
+                staged = False
+            empty = False
+            if not staged:
+                with os.scandir(rec_fd) as entries:
+                    empty = next(entries, None) is None
+        finally:
+            _close_quietly(rec_fd)
+        if not staged:
+            if empty:
+                self._ownership.remove_vacant_staging_dir(name)
+            return None
+        destination = self._destination_exists(downloads, name)
+        if not self._ownership.revert_lost_publication(name, REASON_COLLISION if destination else None):
+            return None
+        if destination:
+            return ("'{}': recorded as moved but still in staging, and something else is in the downloads folder; "
+                    "it is held".format(sname))
+        return "'{}': recorded as moved but still in staging; it will be moved again".format(sname)
