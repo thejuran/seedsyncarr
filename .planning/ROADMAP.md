@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 30/32 plans executed
+**Plans:** 31/32 plans executed
 
 Plans:
 **Wave 1**
@@ -253,7 +253,7 @@ Plans:
 
 **Wave 17** *(gap closure; blocked on Wave 16 completion)*
 
-- [ ] 131.1-31-PLAN.md — Review warning WR-01 (owner ruling 2026-12-01): the automatic queue waits for a fresh staged scan before it queues a transfer recorded in staging, a missing staging folder is a failed staged scan and a staging folder that cannot be read is reported as unread, so a finished release waiting to be moved is not queued again after an outage, a restart or the end of its job
+- [x] 131.1-31-PLAN.md — Review warning WR-01 (owner ruling 2026-12-01): the automatic queue waits for a fresh staged scan before it queues a transfer recorded in staging, a missing staging folder is a failed staged scan and a staging folder that cannot be read is reported as unread, so a finished release waiting to be moved is not queued again after an outage, a restart or the end of its job
 
 **Wave 18** *(gap closure; blocked on Wave 17 completion)*
 
