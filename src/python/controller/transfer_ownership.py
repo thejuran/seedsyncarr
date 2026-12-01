@@ -792,6 +792,76 @@ class TransferOwnership:
         finally:
             self._close_all(rec_fd, root_fd, dl_fd)
 
+    def staged_release_has_no_files(self, name: str) -> bool:
+        """
+        True when name's staging folder holds only its release folder and that folder holds no file at all.
+
+        Only empty sub-folders, at any depth, may be below the release
+        folder; any file (an empty one and an lftp leftover included), any
+        link and any other entry answers False, and so does a walk that hits
+        _EMPTY_PROBE_MAX_ENTRIES or _EMPTY_PROBE_MAX_DEPTH, an untrusted
+        chain, a file record and any read error. Such a release can never be
+        published (a publication needs at least one file identity), so the
+        idle rule ends its claim like that of a vacant staging folder. Works
+        by descriptor from the verified staging root, never follows a link
+        and never creates or removes anything.
+        """
+        record = self._persist.ownership_get(name)
+        record_id = self._staging_id(name)
+        if record is None or record_id is None or not record["is_dir"]:
+            return False
+        dl_fd, root_fd, problem = self._open_staging_root_quietly()
+        rec_fd = None
+        try:
+            if problem is not None:
+                return False
+            rec_fd = staged_publish.open_record_dir(root_fd, record_id)
+            with os.scandir(rec_fd) as entries:
+                names = [entry.name for _, entry in zip(range(2), entries)]
+            if names != [name]:
+                return False
+            return self._holds_only_folders(rec_fd, name)
+        except StagingTrustError:
+            return False
+        except (OSError, ValueError) as e:
+            self.logger.debug("Staged release of '{}' not checked: {}".format(
+                sanitize_log_value(name), type(e).__name__))
+            return False
+        finally:
+            self._close_all(rec_fd, root_fd, dl_fd)
+
+    def _holds_only_folders(self, parent_fd: int, name: str) -> bool:
+        """True when the real folder name below parent_fd has only real folders below it, within the walk limits."""
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        seen = 0
+
+        def walk(fd: int, depth: int) -> bool:
+            nonlocal seen
+            sub_names: List[str] = []
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    seen += 1
+                    if seen > _EMPTY_PROBE_MAX_ENTRIES or entry.is_symlink() \
+                            or not entry.is_dir(follow_symlinks=False):
+                        return False
+                    sub_names.append(entry.name)
+            if sub_names and depth + 1 > _EMPTY_PROBE_MAX_DEPTH:
+                return False
+            for sub_name in sub_names:
+                sub_fd = os.open(sub_name, flags, dir_fd=fd)
+                try:
+                    if not walk(sub_fd, depth + 1):
+                        return False
+                finally:
+                    os.close(sub_fd)
+            return True
+
+        release_fd = os.open(name, flags, dir_fd=parent_fd)
+        try:
+            return walk(release_fd, 0)
+        finally:
+            os.close(release_fd)
+
     def remove_vacant_staging_dir(self, name: str) -> bool:
         """
         Remove name's staging folder when it is empty; True when it is gone afterwards.
@@ -1851,7 +1921,9 @@ class TransferOwnership:
         - transferring: kept through any number of idle checks while its
           staging folder holds anything, held or not, whether or not the
           seedbox copy is still there. A staging folder that is absent or
-          empty on _ABANDONED_STRIKES consecutive checks (lftp status known
+          empty, or whose release folder holds no file at all (such a release
+          can never be published), on _ABANDONED_STRIKES consecutive checks
+          (lftp status known
           and no job for the name, the local scan successful, the name's root
           reservation not held) ends the record: with something at the
           destination it becomes an unverified notice, otherwise the empty
@@ -2056,7 +2128,7 @@ class TransferOwnership:
         """
         if in_flight is None or name in in_flight or name in busy or not local_folder_ok:
             return None
-        if not self.staging_is_vacant(name):
+        if not self.staging_is_vacant(name) and not self.staged_release_has_no_files(name):
             return None
         count = previous_strikes.get(record_id, 0) + 1
         if count < _ABANDONED_STRIKES:
