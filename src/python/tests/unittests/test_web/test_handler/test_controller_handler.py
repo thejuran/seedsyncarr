@@ -758,6 +758,51 @@ class TestControllerHandlerBulkCommand(unittest.TestCase):
         self.assertEqual("Completion could not be verified: Sonarr unavailable", body["results"][0]["error"])
         self.assertFalse(body["results"][0]["success"])
 
+    # =========================================================================
+    # Refusal kind (error_kind) Tests
+    # =========================================================================
+
+    def _refuse_with_kind(self, kind, error, error_code):
+        """The controller sets refusal_kind on the command before its callback fails."""
+        def side_effect(command):
+            command.refusal_kind = kind
+            for callback in command.callbacks:
+                callback.on_failure(error, error_code)
+
+        self.mock_controller.queue_command.side_effect = side_effect
+        response = self._call_bulk_handler({"action": "queue", "files": ["file1"]})
+        self.assertEqual(200, response.status_code)
+        return json.loads(response.body)["results"][0]
+
+    def test_bulk_collision_refusal_carries_error_kind(self):
+        error = "file1 already exists in the downloads folder; move or delete it to download again"
+        result = self._refuse_with_kind("collision", error, 409)
+        self.assertEqual({"file": "file1", "success": False, "error": error,
+                          "error_code": 409, "error_kind": "collision"}, result)
+
+    def test_bulk_busy_refusal_carries_error_kind(self):
+        error = "File 'file1' has an operation in progress (delete); retry shortly"
+        result = self._refuse_with_kind("busy", error, 409)
+        self.assertEqual({"file": "file1", "success": False, "error": error,
+                          "error_code": 409, "error_kind": "busy"}, result)
+
+    def test_bulk_staging_unavailable_refusal_carries_error_kind(self):
+        result = self._refuse_with_kind("staging_unavailable", "paused", 503)
+        self.assertEqual({"file": "file1", "success": False, "error": "paused",
+                          "error_code": 503, "error_kind": "staging_unavailable"}, result)
+
+    def test_bulk_refusal_without_kind_has_no_error_kind(self):
+        result = self._refuse_with_kind(None, "conflict", 409)
+        self.assertEqual({"file": "file1", "success": False, "error": "conflict",
+                          "error_code": 409}, result)
+
+    def test_bulk_refusal_unknown_kind_is_dropped(self):
+        for kind in ("x<script>", 409, ["collision"], object()):
+            with self.subTest(kind=repr(kind)):
+                result = self._refuse_with_kind(kind, "conflict", 409)
+                self.assertNotIn("error_kind", result)
+                self.assertEqual(409, result["error_code"])
+
 
 class TestControllerHandlerRateLimit(unittest.TestCase):
     """Rate limit integration tests for bulk endpoint using the decorator pattern."""

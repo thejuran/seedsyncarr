@@ -21,12 +21,17 @@ const NOTIFICATION_DISMISS_MS = 5000;
 // Per-file error code the backend returns when a queue request needs the
 // user's explicit confirmation because download completion is unverified.
 const ERROR_CODE_NEEDS_CONFIRMATION = 428;
-// Per-file error code for a queue refused because the item is already in the
-// downloads folder (or its root is busy with another operation).
-const ERROR_CODE_COLLISION = 409;
-// Per-file error code for a queue refused because new transfers are paused
-// while safe moves into the downloads folder are unavailable.
+// Per-file error code for a queue refused because of a conflict. On its own it
+// does not say why: only together with an error_kind does it select a text.
+const ERROR_CODE_CONFLICT = 409;
+// Per-file error code for a queue refused because new transfers are paused:
+// without an error_kind while safe moves into the downloads folder are
+// unavailable, with ERROR_KIND_STAGING_UNAVAILABLE while the staging folder is.
 const ERROR_CODE_TRANSFERS_PAUSED = 503;
+// Per-file refusal reasons (error_kind) the server sends for a queue.
+const ERROR_KIND_COLLISION = "collision";
+const ERROR_KIND_BUSY = "busy";
+const ERROR_KIND_STAGING_UNAVAILABLE = "staging_unavailable";
 
 interface DispatchOptions {
     // Called after the result is handled and the concurrency gate is released.
@@ -267,15 +272,23 @@ export class BulkActionDispatcher {
     }
 
     /**
-     * Fixed text for a queue whose failures all share one refusal reason
-     * (collision or transfers paused); null when the generic partial text applies.
-     * The server's error text is never shown.
+     * Fixed text for a queue whose failures all share one refusal reason; null
+     * when the generic partial text applies. Code and reason must agree on
+     * every failure:
+     *   - 409 with error_kind "collision": the collision texts;
+     *   - 409 with error_kind "busy": the busy texts;
+     *   - 503 with error_kind "staging_unavailable": the staging-folder text;
+     *   - 503 with no error_kind: the transfers-paused text.
+     * A bare 409, a reason with another code, an unknown reason and any mix of
+     * reasons select no special text. The server's error text is never shown.
      */
     private static _queueRefusalText(summary: BulkSummary, failures: BulkFileResult[]): string | null {
         if (failures.length === 0) {
             return null;
         }
-        if (failures.every(r => r.error_code === ERROR_CODE_COLLISION)) {
+        const all = (code: number, kind: string | undefined): boolean =>
+            failures.every(r => r.error_code === code && r.error_kind === kind);
+        if (all(ERROR_CODE_CONFLICT, ERROR_KIND_COLLISION)) {
             if (summary.succeeded === 0) {
                 return summary.total === 1
                     ? Localization.Bulk.COLLISION_NOT_QUEUED_ONE(failures[0].file)
@@ -283,7 +296,18 @@ export class BulkActionDispatcher {
             }
             return Localization.Bulk.COLLISION_PARTIAL_QUEUED(summary.succeeded, summary.failed);
         }
-        if (failures.every(r => r.error_code === ERROR_CODE_TRANSFERS_PAUSED)) {
+        if (all(ERROR_CODE_CONFLICT, ERROR_KIND_BUSY)) {
+            if (summary.succeeded === 0) {
+                return summary.total === 1
+                    ? Localization.Bulk.BUSY_NOT_QUEUED_ONE(failures[0].file)
+                    : Localization.Bulk.BUSY_NOT_QUEUED_MANY(summary.failed);
+            }
+            return Localization.Bulk.BUSY_PARTIAL_QUEUED(summary.succeeded, summary.failed);
+        }
+        if (all(ERROR_CODE_TRANSFERS_PAUSED, ERROR_KIND_STAGING_UNAVAILABLE)) {
+            return Localization.Bulk.STAGING_UNAVAILABLE_NOT_QUEUED;
+        }
+        if (all(ERROR_CODE_TRANSFERS_PAUSED, undefined)) {
             return Localization.Bulk.TRANSFERS_PAUSED_NOT_QUEUED;
         }
         return null;

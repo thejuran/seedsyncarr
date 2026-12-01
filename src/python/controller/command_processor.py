@@ -5,6 +5,16 @@ from model import ModelFile
 from lftp import LftpError, LftpJobStatusParserError
 from .transfer_ownership import ClaimResult
 
+# Reasons a USER queue is refused, set on the command as refusal_kind so the
+# web UI can tell them apart without parsing the error text. Only values in
+# REFUSAL_KINDS ever leave the server.
+REFUSAL_COLLISION = "collision"
+REFUSAL_BUSY = "busy"
+# Owner decision D-55: no transfers while the staging folder is missing and
+# transfers are recorded in it; _handle_queue sets it together with code 503.
+REFUSAL_STAGING_UNAVAILABLE = "staging_unavailable"
+REFUSAL_KINDS = frozenset({REFUSAL_COLLISION, REFUSAL_BUSY, REFUSAL_STAGING_UNAVAILABLE})
+
 
 class CommandProcessor:
     """
@@ -18,7 +28,8 @@ class CommandProcessor:
     - Returning (success, error_msg, error_code) triples to the caller
       (error codes: 404 not found, 409 conflict / root busy, 428 completion
       could not be verified and the USER command did not carry
-      release_unverified, 500 lftp or internal error)
+      release_unverified, 500 lftp or internal error); a QUEUE refused with
+      409 also sets command.refusal_kind (REFUSAL_COLLISION or REFUSAL_BUSY)
 
     Thread-safety: The _handle_* methods never take a Controller lock. They
     are called from Controller.__process_commands AFTER __model_lock is
@@ -221,6 +232,7 @@ class CommandProcessor:
                     )
                 )
                 return True, None, None
+            command.refusal_kind = REFUSAL_BUSY
             return False, "File '{}' has an operation in progress ({}); retry shortly".format(
                 command.filename, holder
             ), 409
@@ -246,6 +258,7 @@ class CommandProcessor:
             if self.__ownership.phase(file.name) == "publishing":
                 if is_auto:
                     return True, None, None
+                command.refusal_kind = REFUSAL_BUSY
                 return False, "File '{}' is being moved into the downloads folder; retry shortly".format(
                     command.filename), 409
             # Anything already at the destination name (a file, a folder, a
@@ -260,6 +273,7 @@ class CommandProcessor:
                         "Skipping auto-queue of '{}': already in the downloads folder".format(
                             sanitize_log_value(file.name)))
                     return True, None, None
+                command.refusal_kind = REFUSAL_COLLISION
                 return False, "{} already exists in the downloads folder; move or delete it to download again".format(
                     command.filename), 409
             # Completion re-check at execution time, taken while the root is

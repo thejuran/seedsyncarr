@@ -9,7 +9,7 @@ from urllib.parse import unquote
 from bottle import HTTPResponse, request
 
 from common import Context, overrides
-from controller import Controller
+from controller import Controller, REFUSAL_KINDS
 from ..web_app import IHandler, WebApp
 from ..rate_limit import rate_limit
 
@@ -232,14 +232,20 @@ class ControllerHandler(IHandler):
         {
             "results": [
                 {"file": "file1", "success": true},
-                {"file": "file2", "success": false, "error": "error message", "error_code": 404}
+                {"file": "file2", "success": false, "error": "error message", "error_code": 404},
+                {"file": "file3", "success": false, "error": "error message", "error_code": 409,
+                 "error_kind": "collision"}
             ],
             "summary": {
-                "total": 2,
+                "total": 3,
                 "succeeded": 1,
-                "failed": 1
+                "failed": 2
             }
         }
+
+        "error_kind" is optional: present only on a failure whose command
+        carries a refusal kind from the fixed REFUSAL_KINDS set ("collision",
+        "busy" or "staging_unavailable").
         """
         # Parse JSON body
         try:
@@ -381,7 +387,7 @@ class ControllerHandler(IHandler):
         )
 
         # Queue all commands (parallel queuing)
-        commands_with_callbacks: list[tuple[str, WebResponseActionCallback]] = []
+        commands_with_callbacks: list[tuple[str, Controller.Command, WebResponseActionCallback]] = []
         results = []
         succeeded = 0
         failed = 0
@@ -403,7 +409,7 @@ class ControllerHandler(IHandler):
             callback = WebResponseActionCallback()
             command.add_callback(callback)
             self.__controller.queue_command(command)
-            commands_with_callbacks.append((file_name, callback))
+            commands_with_callbacks.append((file_name, command, callback))
 
         queue_time = time.time()
         self.logger.debug("Bulk {}: queued {} commands in {:.3f}s".format(
@@ -415,7 +421,7 @@ class ControllerHandler(IHandler):
         # so waiting for all at once is much faster than waiting one-by-one.
         timed_out = 0
 
-        for file_name, callback in commands_with_callbacks:
+        for file_name, command, callback in commands_with_callbacks:
             remaining_timeout = max(0.1, timeout - (time.time() - start_time))
             completed = callback.wait(timeout=remaining_timeout)
 
@@ -436,12 +442,20 @@ class ControllerHandler(IHandler):
                 })
                 succeeded += 1
             else:
-                results.append({
+                result = {
                     "file": file_name,
                     "success": False,
                     "error": callback.error,
                     "error_code": callback.error_code
-                })
+                }
+                # refusal_kind is written on the controller thread before the
+                # callback's event is set and read here only after wait()
+                # returned, so no lock is needed. Only a value from the fixed
+                # REFUSAL_KINDS set is passed on to the client.
+                refusal_kind = getattr(command, "refusal_kind", None)
+                if isinstance(refusal_kind, str) and refusal_kind in REFUSAL_KINDS:
+                    result["error_kind"] = refusal_kind
+                results.append(result)
                 failed += 1
 
         total_time = time.time() - start_time

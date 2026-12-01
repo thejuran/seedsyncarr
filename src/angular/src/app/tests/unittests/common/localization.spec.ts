@@ -64,6 +64,23 @@ describe("Localization", () => {
             expect(Localization.Bulk.TRANSFERS_PAUSED_NOT_QUEUED).toBe(
                 "Not queued: new transfers are paused because safe moves into the downloads folder aren't available");
         });
+
+        it("explains a busy refusal", () => {
+            expect(Localization.Bulk.BUSY_NOT_QUEUED_ONE("Pack")).toBe(
+                "Not queued: Pack is busy with another operation \u2014 try again in a moment");
+            expect(Localization.Bulk.BUSY_NOT_QUEUED_MANY(3)).toBe(
+                "Not queued: 3 items are busy with another operation \u2014 try again in a moment");
+            expect(Localization.Bulk.BUSY_PARTIAL_QUEUED(1, 2)).toBe(
+                "Queued 1 file. 2 busy with another operation \u2014 try again in a moment");
+            expect(Localization.Bulk.BUSY_PARTIAL_QUEUED(2, 1)).toBe(
+                "Queued 2 files. 1 busy with another operation \u2014 try again in a moment");
+        });
+
+        it("explains an unavailable staging folder", () => {
+            expect(Localization.Bulk.STAGING_UNAVAILABLE_NOT_QUEUED).toBe(
+                "Not queued: new transfers are paused because the staging folder in your downloads folder " +
+                "is unavailable \u2014 they resume automatically when it's back");
+        });
     });
 
     describe("Delete staged confirm", () => {
