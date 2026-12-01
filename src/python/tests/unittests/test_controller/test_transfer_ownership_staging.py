@@ -23,7 +23,7 @@ from controller.transfer_ownership import ClaimResult, REASON_INCOMPLETE, REASON
 from tests.unittests.test_controller.ownership_support import seed_legacy_owned
 from tests.unittests.test_controller.staging_support import seed_staged, staged_path
 from tests.unittests.test_controller.test_transfer_ownership import (
-    BaseTransferOwnershipTestCase, CAUSE_ABANDONED, CAUSE_LOCAL_GONE, IDENT_FIELDS, THRESHOLD,
+    _DescriptorLog, BaseTransferOwnershipTestCase, CAUSE_ABANDONED, CAUSE_LOCAL_GONE, IDENT_FIELDS, THRESHOLD,
 )
 
 
@@ -69,6 +69,18 @@ class BaseStagingTestCase(BaseTransferOwnershipTestCase):
         self.assertIn(code, warnings[0])
         self.assertNotIn(self.tmp, warnings[0])
         self.assertNotIn(self.parent, warnings[0])
+
+    def _unmount(self):
+        """The downloads folder set aside and an empty folder in its place (a locked or unmounted share)."""
+        self.away = self.tmp + "-away"
+        os.rename(self.tmp, self.away)
+        os.mkdir(self.tmp)
+        return self.away
+
+    def _remount(self):
+        """The real downloads folder back; fails when anything was created in the stand-in."""
+        os.rmdir(self.tmp)
+        os.rename(self.away, self.tmp)
 
     def _begin(self, name="Pack", pending=None):
         if pending is None:
@@ -217,7 +229,7 @@ class TestStagingPaths(BaseStagingTestCase):
 
     def test_staging_is_vacant(self):
         record_id = self._seed_bare("Pack")
-        self.assertTrue(self.own.staging_is_vacant("Pack"))
+        self.assertFalse(self.own.staging_is_vacant("Pack"))
         path = self.own.ensure_staging_dir("Pack")
         self.assertTrue(self.own.staging_is_vacant("Pack"))
         os.mkdir(os.path.join(path, "sub"))
@@ -230,6 +242,67 @@ class TestStagingPaths(BaseStagingTestCase):
         os.rmdir(path)
         os.symlink(self._decoy(), os.path.join(self.root, record_id))
         self.assertFalse(self.own.staging_is_vacant("Pack"))
+
+    def _assert_vacancy(self, expected, name="Pack"):
+        self.assertEqual(expected, self.own.staging_vacancy(name))
+        self.assertEqual(expected in ("absent", "empty"), self.own.staging_is_vacant(name))
+
+    def test_staging_vacancy_states(self):
+        record_id = self._seed("Pack")
+        record_dir = staged_path(self.tmp, record_id)
+        self._assert_vacancy("occupied")
+        shutil.rmtree(staged_path(self.tmp, record_id, "Pack"))
+        self._assert_vacancy("empty")
+        os.mkdir(os.path.join(record_dir, "sub"))
+        self._assert_vacancy("occupied")
+        os.rmdir(os.path.join(record_dir, "sub"))
+        with open(os.path.join(record_dir, "file"), "wb"):
+            pass
+        self._assert_vacancy("occupied")
+        os.remove(os.path.join(record_dir, "file"))
+        os.rmdir(record_dir)
+        self._assert_vacancy("absent")
+        self._assert_vacancy("unknown", name="Unknown")
+        os.rmdir(self.root)
+        self._assert_vacancy("unknown")
+        decoy = self._decoy()
+        os.mkdir(os.path.join(decoy, record_id), 0o700)
+        os.symlink(decoy, self.root)
+        self._assert_vacancy("unknown")
+
+    def _root_missing_checked(self):
+        """staging_root_missing(), with the descriptors it opened and closed and the downloads listing."""
+        listing = sorted(os.listdir(self.tmp)) if os.path.isdir(self.tmp) else None
+        log = _DescriptorLog()
+        with patch("controller.transfer_ownership.os.open", side_effect=log.open), \
+                patch("controller.transfer_ownership.os.close", side_effect=log.close):
+            result = self.own.staging_root_missing()
+        self.assertEqual(sorted(log.opened), sorted(log.closed))
+        if listing is not None:
+            self.assertEqual(listing, sorted(os.listdir(self.tmp)))
+        return result
+
+    def test_staging_root_missing_states(self):
+        self._seed_bare("Pack")
+        self.assertTrue(self._root_missing_checked())
+        os.mkdir(self.root, 0o700)
+        os.chmod(self.root, 0o700)
+        self.assertFalse(self._root_missing_checked())
+        os.rmdir(self.root)
+        os.symlink(self._decoy(), self.root)
+        self.assertFalse(self._root_missing_checked())
+        os.remove(self.root)
+        with open(self.root, "wb"):
+            pass
+        self.assertFalse(self._root_missing_checked())
+        os.remove(self.root)
+        self.assertTrue(self._root_missing_checked())
+        for value in (os.path.join(self.parent, "missing"), None):
+            with self.subTest(local_path=value):
+                self.context.config.lftp.local_path = value
+                self.assertFalse(self._root_missing_checked())
+                if value is not None:
+                    self.assertFalse(os.path.lexists(value))
 
     def test_staging_is_vacant_refuses_root_symlink(self):
         record_id = self._seed_bare("Pack")
@@ -978,6 +1051,74 @@ class TestReconcileStagedRecords(BaseStagingTestCase):
         for k in range(3):
             self.assertEqual([], self._reconcile({}, 1000.0 + k))
         self.assertEqual(record_id, self.own.record_id("Pack"))
+
+    # A missing staging root is not "nothing staged" (CR-01, STAGE-03)
+
+    def test_reconcile_missing_staging_root_keeps_transferring_and_held(self):
+        plain = self._seed("Plain")
+        held = self._seed("Held", held_reason="collision")
+        self._unmount()
+        now = 1000.0
+        for nonempty in (False, True):
+            for _ in range(5):
+                now += 1
+                self.assertEqual([], self._reconcile({}, now, local_listing_nonempty=nonempty))
+        self.assertEqual(plain, self.own.record_id("Plain"))
+        self.assertEqual(held, self.own.record_id("Held"))
+        self.assertEqual(("transferring", None), (self.own.phase("Plain"), self.own.held_reason("Plain")))
+        self.assertEqual(("transferring", "collision"), (self.own.phase("Held"), self.own.held_reason("Held")))
+        self.assertEqual([], os.listdir(self.tmp))
+        for name in ("Plain", "Held"):
+            warnings = [m for m in self._messages("warning") if "'{}'".format(name) in m]
+            self.assertEqual(1, len(warnings), warnings)
+            self.assertNotIn(self.parent, warnings[0])
+        self._remount()
+        self.assertTrue(os.path.isdir(staged_path(self.tmp, plain, "Plain")))
+
+    def test_reconcile_missing_staging_root_with_destination_not_marked_unverified(self):
+        record_id = self._seed("Pack")
+        self._unmount()
+        path = self._write("Pack/e1.mkv")
+        for k in range(5):
+            self.assertEqual([], self._reconcile({"Pack": 10}, 1000.0 + k))
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+        self.assertEqual("transferring", self.own.phase("Pack"))
+        self.assertEqual({}, self.persist.ownership_get("Pack")["files"])
+        self.assertEqual(["Pack"], os.listdir(self.tmp))
+        self.assertTrue(os.path.isfile(path))
+
+    def _absent_record_folder(self):
+        record_id = self._seed("Pack")
+        shutil.rmtree(staged_path(self.tmp, record_id))
+        self.assertTrue(os.path.isdir(self.root))
+        return record_id
+
+    def test_reconcile_absent_record_folder_kept_while_listing_empty(self):
+        record_id = self._absent_record_folder()
+        for k in range(5):
+            self.assertEqual([], self._reconcile({}, 1000.0 + k, local_listing_nonempty=False))
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+        self.assertEqual("transferring", self.own.phase("Pack"))
+
+    def test_reconcile_absent_record_folder_retired_once_listing_nonempty(self):
+        record_id = self._absent_record_folder()
+        for k in range(5):
+            self.assertEqual([], self._reconcile({}, 1000.0 + k, local_listing_nonempty=False))
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+        self.assertEqual([], self._reconcile({}, 2000.0, local_listing_nonempty=True))
+        self.assertTrue(self.own.has_record("Pack"))
+        self.assertEqual([("Pack", CAUSE_ABANDONED)], self._reconcile({}, 2001.0, local_listing_nonempty=True))
+        self.assertFalse(self.own.has_record("Pack"))
+        self.assertTrue(os.path.isdir(self.root))
+
+    def test_reconcile_empty_record_folder_retired_on_empty_listing(self):
+        """D-20: a present, empty record folder exists only where SeedSyncarr made it."""
+        record_id = self._vacant()
+        self.assertEqual([], self._reconcile({}, 1000.0, local_listing_nonempty=False))
+        self.assertEqual([("Pack", CAUSE_ABANDONED)],
+                         self._reconcile({}, 1001.0, local_listing_nonempty=False))
+        self.assertFalse(self.own.has_record("Pack"))
+        self.assertFalse(os.path.lexists(staged_path(self.tmp, record_id)))
 
     def test_reconcile_unverified_kept_while_copy_present(self):
         record_id = self._seed("Pack", phase="unverified")

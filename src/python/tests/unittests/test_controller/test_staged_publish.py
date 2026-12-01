@@ -7,6 +7,7 @@ that moves a finished staged release into the downloads folder.
 Every test runs against real temporary folders.
 """
 
+import copy
 import errno
 import importlib
 import itertools
@@ -2391,6 +2392,150 @@ class TestStagedPublisherCrashRecovery(_PublisherCase):
         self.assertFalse(record["complete"])
         self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._file_ev()))
         self.assertTrue(self.own.is_complete(self.FILE))
+
+    # A downloads folder that is present but empty (CR-01, STAGE-03)
+
+    def _unmount(self):
+        """The downloads folder set aside and an empty folder in its place (a locked or unmounted share)."""
+        self.away = self.tmp + "-away"
+        os.rename(self.tmp, self.away)
+        os.mkdir(self.tmp)
+        return self.away
+
+    def _remount(self):
+        """The real downloads folder back; fails when anything was created in the stand-in."""
+        os.rmdir(self.tmp)
+        os.rename(self.away, self.tmp)
+
+    def _three_staged_records(self):
+        """A transferring partial, a transferring folder held for a collision and a publishing folder."""
+        rid_partial = self._seed_file(name="Partial.mkv")
+        os.remove(self._staged(rid_partial, "Partial.mkv"))
+        _write(self._staged(rid_partial, "Partial.mkv.lftp"), b"p" * 4)
+        seed_staged(self.persist, self.tmp, "HeldPack", True, held_reason="collision")
+        rid_pub = self._seed_pack(name="Pub")
+        self.assertTrue(self.own.begin_publication("Pub", self._staged_identities(rid_pub, "Pub", True)))
+        self._restart(self.persist.to_str())
+        return {name: copy.deepcopy(self._rec(name)) for name in ("Partial.mkv", "HeldPack", "Pub")}
+
+    def _assert_records_unchanged(self, records):
+        for name, record in records.items():
+            self.assertEqual(record, self._rec(name), name)
+            self.assertIsNotNone(record["id"])
+
+    def test_recover_empty_downloads_folder_keeps_staged_held_and_publishing_records(self):
+        records = self._three_staged_records()
+        self.assertEqual("publishing", records["Pub"]["phase"])
+        self.assertTrue(records["Pub"]["pending_files"])
+        before = self._tree_snapshot(self.tmp)
+        saves = (self.ordinary.n, self.strict.n)
+        self._unmount()
+        self.assertEqual([], self.pub.recover_at_startup())
+        self._assert_records_unchanged(records)
+        self.assertEqual(saves, (self.ordinary.n, self.strict.n))
+        self.assertEqual(before, self._tree_snapshot(self.away))
+        self.assertEqual([], os.listdir(self.tmp))
+        warnings = self._pub_messages("warning")
+        self.assertEqual(1, len(warnings), warnings)
+        self.assertIn("3", warnings[0])
+        self.assertNotIn(self.parent, warnings[0])
+        self.assertNotIn(self.tmp, warnings[0])
+        self.assertEqual([], [m for m in self._messages("warning") if "staging" in m.lower()])
+        self._remount()
+        self.assertEqual(before, self._tree_snapshot(self.tmp))
+
+    def test_recover_missing_staging_root_with_destination_keeps_records(self):
+        records = self._three_staged_records()
+        before = self._tree_snapshot(self.tmp)
+        self._unmount()
+        _write(self._dl("Partial.mkv"), b"h" * 10)
+        _write(self._dl("HeldPack", "e1.mkv"), b"h" * 10)
+        for rel, data in self.PACK_FILES.items():
+            _write(self._dl("Pub", *rel.split("/")), data)
+        placed = self._tree_snapshot(self.tmp)
+        self.assertEqual([], self.pub.recover_at_startup())
+        self._assert_records_unchanged(records)
+        for name in records:
+            self.assertNotEqual("unverified", self._rec(name)["phase"])
+            self.assertFalse(self._rec(name)["complete"])
+        self.assertEqual(placed, self._tree_snapshot(self.tmp))
+        self.assertEqual(before, self._tree_snapshot(self.away))
+
+    def test_recover_absent_record_folder_under_present_root_still_retired(self):
+        rid = self._seed_file()
+        shutil.rmtree(self._staged(rid))
+        self._restart(self.persist.to_str())
+        self.assertEqual([self.FILE], self.pub.recover_at_startup())
+        self.assertFalse(self.own.has_record(self.FILE))
+        self.assertTrue(os.path.isdir(self._staging_root()))
+        self.assertEqual([], self._pub_messages("warning"))
+
+    def test_resolve_in_run_missing_staging_root_keeps_publishing_record(self):
+        rids = {}
+        for name, moved in (("Staged.mkv", False), ("Moved.mkv", True)):
+            rids[name] = self._seed_file(name=name)
+            self._begin_staged(name, rids[name], move=moved)
+        records = {name: copy.deepcopy(self._rec(name)) for name in rids}
+        before = self._tree_snapshot(self.tmp)
+        saves = (self.ordinary.n, self.strict.n)
+        self._unmount()
+        for _ in range(3):
+            for name in rids:
+                outcome = self.pub.try_publish(name, self._evidence({name: 10}))
+                self.assertNotIn(outcome, (staged_publish.PUBLISHED, staged_publish.HELD), name)
+        self._assert_records_unchanged(records)
+        for name in rids:
+            self.assertEqual("publishing", self._rec(name)["phase"])
+            self.assertTrue(self._rec(name)["pending_files"])
+            warnings = [m for m in self._messages("warning") if "'{}'".format(name) in m]
+            self.assertEqual(1, len(warnings), warnings)
+            self.assertNotIn(self.parent, warnings[0])
+        self.assertEqual(saves, (self.ordinary.n, self.strict.n))
+        self.assertEqual([], self.renamed)
+        self.assertEqual(before, self._tree_snapshot(self.away))
+        self.assertEqual([], os.listdir(self.tmp))
+
+    def test_try_publish_missing_staging_root_changes_no_held_reason(self):
+        gone = self._seed_file(name="Gone.mkv")
+        back = seed_staged(self.persist, self.tmp, "Back.mkv", False, files=b"m" * 10, held_reason="source_gone")
+        coll = self._seed_file(name="Coll.mkv")
+        many = self._seed_file(name="Many.mkv")
+        records = {name: copy.deepcopy(self._rec(name)) for name in ("Gone.mkv", "Back.mkv", "Coll.mkv", "Many.mkv")}
+        before = self._tree_snapshot(self.tmp)
+        saves = (self.ordinary.n, self.strict.n)
+        self._unmount()
+        with self.subTest("release gone from the seedbox on different scans"):
+            for scan_id in (1.0, 2.0, 3.0, 4.0):
+                self.assertEqual(staged_publish.WAITING,
+                                 self.pub.try_publish("Gone.mkv", self._evidence(None, scan_id=scan_id)))
+            self.assertIsNone(self.own.held_reason("Gone.mkv"))
+        with self.subTest("source_gone kept while the release is listed again"):
+            for _ in range(3):
+                self.assertEqual(staged_publish.WAITING,
+                                 self.pub.try_publish("Back.mkv", self._evidence({"Back.mkv": 10})))
+            self.assertEqual("source_gone", self.own.held_reason("Back.mkv"))
+        with self.subTest("entry at the release's name in the stand-in folder"):
+            _write(self._dl("Coll.mkv"), b"h" * 7)
+            for _ in range(3):
+                self.assertEqual(staged_publish.WAITING,
+                                 self.pub.try_publish("Coll.mkv", self._evidence({"Coll.mkv": 10})))
+            self.assertIsNone(self.own.held_reason("Coll.mkv"))
+        with self.subTest("too many files"):
+            for _ in range(3):
+                self.assertEqual(staged_publish.WAITING,
+                                 self.pub.try_publish("Many.mkv", self._evidence({"Many.mkv": 10}, too_many=True)))
+            self.assertIsNone(self.own.held_reason("Many.mkv"))
+        self._assert_records_unchanged(records)
+        self.assertEqual(saves, (self.ordinary.n, self.strict.n))
+        self.assertEqual([], self.renamed)
+        self.assertEqual(before, self._tree_snapshot(self.away))
+        os.remove(self._dl("Coll.mkv"))
+        self._remount()
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish("Coll.mkv", self._evidence({"Coll.mkv": 10})))
+        self.assertTrue(self.own.is_complete("Coll.mkv"))
+        for name, rid in (("Gone.mkv", gone), ("Back.mkv", back), ("Many.mkv", many)):
+            self.assertEqual(rid, self.own.record_id(name))
+        self.assertEqual(coll, records["Coll.mkv"]["id"])
 
     # In-run resolution of a record left in phase publishing
 
