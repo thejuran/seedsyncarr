@@ -509,6 +509,9 @@ _STAGED_OTHER = "other"
 _STAGED_EMPTY = "empty"
 _STAGED_ABSENT = "absent"
 _STAGED_UNTRUSTED = "untrusted"
+# The staging root (or the downloads folder itself) is not there: this is not
+# the folder the transfers were written to, so nothing is known about them.
+_STAGED_ROOT_MISSING = "root_missing"
 
 # Outcomes of resolving one record.
 _UNCHANGED = "unchanged"
@@ -519,6 +522,11 @@ _CAUSE_PUBLICATION_LOST = "publication interrupted; nothing was found"
 _CAUSE_ABANDONED_STARTUP = "transfer abandoned before writing anything (found at startup)"
 _CAUSE_LEGACY_NOT_OWNED = "started before transfer staging; not owned"
 
+# The in-run line for a release kept because the staging root is missing; the
+# name is filled in sanitized, and the text names no path.
+_ROOT_MISSING_TEXT = ("The staging folder is missing from the downloads folder; the record of '{}' is kept "
+                      "unchanged until it is back")
+
 
 class _Resolution(NamedTuple):
     """
@@ -526,11 +534,13 @@ class _Resolution(NamedTuple):
     _COMPLETED (provisional, the caller saves and confirms it); text is the
     log line for a change (sanitized, no path); staging_trusted is False when
     the staging chain could not be trusted, so that nothing in staging is
-    touched afterwards.
+    touched afterwards; root_missing is True when the record was left
+    unchanged because the staging root was missing.
     """
     outcome: str
     text: Optional[str]
     staging_trusted: bool
+    root_missing: bool = False
 
 
 class PublishEvidence(NamedTuple):
@@ -722,6 +732,14 @@ class StagedPublisher:
 
     def _publish_reserved(self, name: str, record, evidence: PublishEvidence) -> str:
         record_id = record.id
+        # Before anything below can set or clear a held reason: without the
+        # staging root the downloads folder is not the one the release was
+        # staged in, so neither the seedbox listing nor the destination says
+        # anything about it.
+        if self._ownership.staging_root_missing():
+            self._ownership.log_once(name, "staging-root-missing",
+                                     _ROOT_MISSING_TEXT.format(sanitize_log_value(name)), level="warning")
+            return self._unsuccessful(record_id, WAITING, False)
         if evidence.too_many:
             return self._hold(name, record, _HELD_STAGED_INVALID, False)
         if not evidence.remote_ok:
@@ -917,16 +935,22 @@ class StagedPublisher:
 
         _STAGED_YES: the release entry is there. _STAGED_OTHER: the folder
         holds other entries only. _STAGED_EMPTY: the folder is empty.
-        _STAGED_ABSENT: the staging root or the record folder does not
-        exist. _STAGED_UNTRUSTED: a link, another type, owner or permission
-        bits anywhere in the chain, or any read error. Every descriptor is
-        closed on every path.
+        _STAGED_ABSENT: the staging root is there and the record folder is
+        not. _STAGED_ROOT_MISSING: the downloads folder or the staging root
+        is not there; SeedSyncarr never removes the staging root while
+        records exist, so this says nothing about the record.
+        _STAGED_UNTRUSTED: a link, another type, owner or permission bits
+        anywhere in the chain, or any read error. Every descriptor is closed
+        on every path.
         """
         dl_fd = root_fd = rec_fd = None
         try:
             try:
                 dl_fd = open_downloads_dir(downloads)
                 root_fd = open_staging_root(dl_fd)
+            except StagingTrustError as e:
+                return _STAGED_ROOT_MISSING if e.problem == "missing" else _STAGED_UNTRUSTED
+            try:
                 rec_fd = open_record_dir(root_fd, record_id)
             except StagingTrustError as e:
                 return _STAGED_ABSENT if e.problem == "missing" else _STAGED_UNTRUSTED
@@ -990,13 +1014,17 @@ class StagedPublisher:
         folder syncs, and it is provisional: the caller saves it through the
         strict save and confirms or reopens it. Nothing staged is deleted;
         the only removal is rmdir of an empty record folder whose record is
-        retired.
+        retired. A missing staging root leaves the record unchanged in both
+        phases (flagged root_missing); nothing is logged here for it, the
+        callers do.
         """
         phase = record.phase
         sname = sanitize_log_value(name)
         if phase not in ("transferring", "publishing"):
             return _Resolution(_UNCHANGED, None, True)
         staged = self._staged_state(downloads, record.id, name)
+        if staged == _STAGED_ROOT_MISSING:
+            return _Resolution(_UNCHANGED, None, True, root_missing=True)
         own = self._ownership
 
         if phase == "transferring":
@@ -1070,6 +1098,9 @@ class StagedPublisher:
             if not self._downloads_present(downloads):
                 return WAITING
             resolution = self._resolve(name, record, downloads)
+            if resolution.root_missing:
+                self._ownership.log_once(name, "staging-root-missing",
+                                         _ROOT_MISSING_TEXT.format(sanitize_log_value(name)), level="warning")
             if resolution.outcome == _COMPLETED:
                 if not self._ownership.persist_now(strict=True):
                     self._ownership.reopen_publication(name)
@@ -1113,7 +1144,9 @@ class StagedPublisher:
         from a copy that appears once the folder is mounted; complete records
         from before staging are kept. Then, with the downloads folder present,
         records in phase transferring, publishing and unverified follow the
-        recovery table (_resolve); then the staging root is listed once, completed
+        recovery table (_resolve), except that every such record is left
+        unchanged while the staging root is missing (one WARNING with their
+        count for the whole pass); then the staging root is listed once, completed
         records whose id-named folder is still there are checked (the move
         of a completed publication may not have survived a power loss), and
         staging folders that belong to no record are reported, never
@@ -1129,6 +1162,7 @@ class StagedPublisher:
             return changed
         completed: List[str] = []
         untrusted: set = set()
+        root_missing = 0
         for name, record in self._ownership.staged_view().items():
             try:
                 resolution = self._resolve(name, record, downloads)
@@ -1139,6 +1173,8 @@ class StagedPublisher:
                     resolution = _Resolution(_CHANGED, "'{}': it could not be checked; the copy in the downloads "
                                                        "folder is not recorded".format(sanitize_log_value(name)),
                                              True)
+            if resolution.root_missing:
+                root_missing += 1
             if not resolution.staging_trusted:
                 untrusted.add(name)
             if resolution.outcome == _COMPLETED:
@@ -1146,6 +1182,10 @@ class StagedPublisher:
             elif resolution.outcome == _CHANGED:
                 changed.append(name)
                 self.logger.info("Startup recovery of {}".format(resolution.text))
+        if root_missing:
+            self.logger.warning(
+                "The staging folder is missing from the downloads folder while {} transfer(s) are recorded in it; "
+                "their records are kept unchanged until it is back".format(root_missing))
 
         changed.extend(self._recover_published(downloads, set(completed)))
 

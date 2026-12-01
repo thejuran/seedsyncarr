@@ -1287,7 +1287,15 @@ class TestTransferOwnershipRetirement(BaseTransferOwnershipTestCase):
 
     # Abandoned claims (D-20)
 
+    def _ensure_staging_root(self):
+        """The staging root a real installation has once a transfer was started (mode 0700)."""
+        path = os.path.join(self.tmp, Constants.TRANSFER_STAGING_DIR_NAME)
+        if not os.path.lexists(path):
+            os.mkdir(path, 0o700)
+            os.chmod(path, 0o700)
+
     def _abandoned(self):
+        self._ensure_staging_root()
         self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
 
     def test_abandoned_claim_first_check_kept(self):
@@ -1334,6 +1342,7 @@ class TestTransferOwnershipRetirement(BaseTransferOwnershipTestCase):
         self.assertTrue(self.own.has_record("Pack"))
 
     def test_abandoned_claim_hand_placed(self):
+        self._ensure_staging_root()
         self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
         self.assertEqual([], self._reconcile({"a.mkv": None}, 1000.0))
         self.assertEqual([("a.mkv", CAUSE_ABANDONED)], self._reconcile({"a.mkv": None}, 1001.0))
@@ -1440,6 +1449,7 @@ class TestTransferOwnershipRetirement(BaseTransferOwnershipTestCase):
 
     def test_reconcile_leftover_temp_empty_voided(self):
         """The local scanner shows an empty temp file as a local copy of size 0."""
+        self._ensure_staging_root()
         self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
         self._write("a.mkv.lftp", data=b"")
         self.assertEqual([], self._reconcile({"a.mkv": 0}, 1000.0))
@@ -1621,6 +1631,7 @@ class TestTransferOwnershipRetirement(BaseTransferOwnershipTestCase):
     # A leftover next to the final file while lftp has no job (owner decision 2026-11-30)
 
     def _beside_final(self, name="a.mkv", suffix=".lftp", data=b"x" * 4):
+        self._ensure_staging_root()
         self.assertEqual(ClaimResult.FRESH, self.own.claim(name, False))
         self._write(name)
         self._write(name + suffix, data=data)
@@ -1725,6 +1736,7 @@ class TestTransferOwnershipRetirement(BaseTransferOwnershipTestCase):
         return sizes[0]
 
     def test_reconcile_leftover_temp_scanner_empty_temp_voided(self):
+        self._ensure_staging_root()
         self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
         self._write("a.mkv.lftp", data=b"")
         size = self._scanned_size()
@@ -1734,6 +1746,7 @@ class TestTransferOwnershipRetirement(BaseTransferOwnershipTestCase):
 
     def test_reconcile_leftover_temp_scanner_empty_temp_and_status_voided(self):
         """Two empty leftovers are still nothing written."""
+        self._ensure_staging_root()
         self.assertEqual(ClaimResult.FRESH, self.own.claim("a.mkv", False))
         self._write("a.mkv.lftp", data=b"")
         self._write("a.mkv.lftp.lftp-pget-status", data=b"")

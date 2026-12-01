@@ -110,6 +110,15 @@ _SAFE_PUBLISH_UNAVAILABLE = "unavailable"
 # Consecutive qualifying checks before an abandoned claim is ended.
 _ABANDONED_STRIKES = 2
 
+# What a transferring record's staging folder holds (staging_vacancy).
+VACANCY_OCCUPIED = "occupied"
+VACANCY_EMPTY = "empty"
+VACANCY_ABSENT = "absent"
+VACANCY_UNKNOWN = "unknown"
+
+_ROOT_MISSING_TEXT = ("The staging folder is missing from the downloads folder; the record of '{}' is kept "
+                      "unchanged until it is back")
+
 # The walk that decides whether a staged release folder holds any file runs
 # on the controller thread at each idle check of a transferring record, so it
 # is bounded (entries read below the release folder, and depth with the
@@ -618,46 +627,76 @@ class TransferOwnership:
             raise
         return dl_fd, root_fd, None
 
-    def staging_is_vacant(self, name: str) -> bool:
+    def staging_root_missing(self) -> bool:
         """
-        True when name's staging folder is absent or is a real directory with no entries.
+        True exactly when the downloads folder opens and the staging root is absent from it.
 
-        False when anything is in it, when it is not a trusted directory (a
-        link, another type, other bits or owner), when the staging root
-        exists but cannot be opened as a trusted folder, on any probe error,
-        and when the name has no record whose id can name a folder. Works by
-        descriptor relative to the verified staging root; never creates.
+        False for every other answer: the root present (trusted or not), the
+        downloads folder absent or not configured. Never creates, never
+        raises; every descriptor opened is closed.
+        """
+        dl_fd = root_fd = None
+        try:
+            dl_fd, root_fd, problem = self._open_staging_root_quietly()
+            return problem == "missing"
+        except Exception as e:
+            self.logger.debug("Staging root not checked: {}".format(type(e).__name__))
+            return False
+        finally:
+            self._close_all(root_fd, dl_fd)
+
+    def staging_vacancy(self, name: str) -> str:
+        """
+        What name's staging folder holds: VACANCY_OCCUPIED, _EMPTY, _ABSENT or _UNKNOWN.
+
+        Absent: the staging root is open and trusted and the record folder is
+        not in it. Empty: the record folder is a trusted directory with no
+        entries. Occupied: it holds anything. Unknown: the name has no record
+        whose id can name a folder, the staging root is missing (SeedSyncarr
+        never removes it while records exist, so its absence says nothing
+        about them), the chain cannot be trusted, the record entry is not a
+        directory, or any probe error. Works by descriptor relative to the
+        verified staging root; never creates.
         """
         record_id = self._staging_id(name)
         if record_id is None:
-            return False
+            return VACANCY_UNKNOWN
         dl_fd, root_fd, problem = self._open_staging_root_quietly()
         rec_fd = None
         try:
-            if problem == "missing":
-                return True
             if problem is not None:
                 self.logger.debug("Staging folder of '{}' not checked: {}".format(
                     sanitize_log_value(name), problem))
-                return False
+                return VACANCY_UNKNOWN
             try:
                 st = os.lstat(record_id, dir_fd=root_fd)
             except FileNotFoundError:
-                return True
+                return VACANCY_ABSENT
             if not stat.S_ISDIR(st.st_mode):
-                return False
+                return VACANCY_UNKNOWN
             rec_fd = staged_publish.open_record_dir(root_fd, record_id)
             with os.scandir(rec_fd) as entries:
-                return next(entries, None) is None
+                return VACANCY_EMPTY if next(entries, None) is None else VACANCY_OCCUPIED
         except StagingTrustError as e:
             self.logger.debug("Staging folder of '{}' not vacant: {}".format(sanitize_log_value(name), e.problem))
-            return False
+            return VACANCY_UNKNOWN
         except (OSError, ValueError) as e:
             self.logger.debug("Staging folder of '{}' not vacant: {}".format(
                 sanitize_log_value(name), type(e).__name__))
-            return False
+            return VACANCY_UNKNOWN
         finally:
             self._close_all(rec_fd, root_fd, dl_fd)
+
+    def staging_is_vacant(self, name: str) -> bool:
+        """
+        True when name's record folder is absent under a present staging root, or is empty.
+
+        A missing staging root is not vacant: it means the downloads folder
+        is not the one the transfer was written to. False as well when
+        anything is in the record folder, when the chain cannot be trusted,
+        on any probe error, and when the name has no usable record id.
+        """
+        return self.staging_vacancy(name) in (VACANCY_EMPTY, VACANCY_ABSENT)
 
     def staged_release_has_no_files(self, name: str) -> bool:
         """
@@ -1700,14 +1739,18 @@ class TransferOwnership:
         judged by the downloads folder:
         - transferring: kept through any number of idle checks while its
           staging folder holds anything, held or not, whether or not the
-          seedbox copy is still there. A staging folder that is absent or
-          empty, or whose release folder holds no file at all (such a release
-          can never be published), on _ABANDONED_STRIKES consecutive checks
-          (lftp status known
-          and no job for the name, the local scan successful, the name's root
-          reservation not held) ends the record: with something at the
-          destination it becomes an unverified notice, otherwise the empty
-          staging folder is removed and the record retired as abandoned.
+          seedbox copy is still there, and while the staging root is missing
+          or cannot be trusted (nothing is known then). A record folder that
+          is empty, or whose release folder holds no file at all (such a
+          release can never be published), counts on any downloads listing
+          (D-20: such a folder exists only where SeedSyncarr made it); a
+          record folder absent under a present staging root counts only on a
+          non-empty listing (D-21). _ABANDONED_STRIKES consecutive counting
+          checks (lftp status known and no job for the name, the local scan
+          successful, the name's root reservation not held) end the record:
+          with something at the destination it becomes an unverified notice,
+          otherwise the empty staging folder is removed and the record
+          retired as abandoned.
         - publishing: untouched here (resolved by the publisher).
         - unverified: retired once its copy is absent from the downloads
           folder on _ABANDONED_STRIKES consecutive checks with a successful
@@ -1755,7 +1798,7 @@ class TransferOwnership:
             phase = self._persist.ownership_phase(name)
             if phase == "transferring":
                 outcome = self._staged_idle_check(name, record_id, in_flight, busy_names, local_folder_ok,
-                                                  previous_strikes, strikes)
+                                                  local_listing_nonempty, previous_strikes, strikes)
                 if outcome is not None:
                     retired.append((name, outcome))
                 continue
@@ -1783,7 +1826,10 @@ class TransferOwnership:
             # until step 4 retires it, which needs the item gone from both
             # sides, so there is no fixed time limit while the seedbox copy
             # remains. That is acceptable only because the identity check
-            # (D-19) fails closed for any later same-named file.
+            # (D-19) fails closed for any later same-named file. The same
+            # signal keeps a transferring record whose record folder is
+            # absent (_staged_idle_check), except for a present, empty record
+            # folder, which is direct evidence (D-20).
             if complete and local_scan_ok and local_listing_nonempty and local_size is None:
                 if self.retire(name, _CAUSE_LOCAL_GONE):
                     retired.append((name, _CAUSE_LOCAL_GONE))
@@ -1838,7 +1884,7 @@ class TransferOwnership:
             return True
 
     def _staged_idle_check(self, name: str, record_id: str, in_flight: Optional[Set[str]], busy: Collection[str],
-                           local_folder_ok: bool, previous_strikes: Dict[str, int],
+                           local_folder_ok: bool, local_listing_nonempty: bool, previous_strikes: Dict[str, int],
                            strikes: Dict[str, int]) -> Optional[str]:
         """
         The idle rule of a transferring record: the cause when it ended the record, else None.
@@ -1847,10 +1893,26 @@ class TransferOwnership:
         strikes: a staged delete under way during a collision empties the
         staging folder while a destination exists, and the reservation holder
         finishes or fails that delete; this rule must not race it.
+
+        A staging folder whose state is unknown (the staging root missing,
+        untrusted or unreadable) never counts. A record folder absent under a
+        present root counts only on a non-empty downloads listing (D-21: an
+        empty listing is what an unavailable folder looks like). A present,
+        empty record folder, or a release folder with no file at all, counts
+        on any listing (D-20): that folder exists only where SeedSyncarr made
+        it. A check that does not count resets the strikes.
         """
         if in_flight is None or name in in_flight or name in busy or not local_folder_ok:
             return None
-        if not self.staging_is_vacant(name) and not self.staged_release_has_no_files(name):
+        vacancy = self.staging_vacancy(name)
+        if vacancy == VACANCY_UNKNOWN:
+            if self.staging_root_missing():
+                self.log_once(name, "staging-root-missing", _ROOT_MISSING_TEXT.format(sanitize_log_value(name)),
+                              level="warning")
+            return None
+        if vacancy == VACANCY_ABSENT and not local_listing_nonempty:
+            return None
+        if vacancy == VACANCY_OCCUPIED and not self.staged_release_has_no_files(name):
             return None
         count = previous_strikes.get(record_id, 0) + 1
         if count < _ABANDONED_STRIKES:
