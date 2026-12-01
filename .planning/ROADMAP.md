@@ -57,7 +57,7 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
 **CI gate (every phase):** full Python suite green AND whole-tree `ruff check src/python/` clean (CI runs ruff as a separate gate from pytest, so build-verify must run it on the whole tree, not just touched files); Python `fail_under` ≥ 88 holds; every targeted regression shown to fail before its fix and pass after.
 
 - [ ] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion (19/21 plans executed, 2 superseded; plans 01–11 executed 2026-11-29; gap-closure plans 12–17 executed 2026-11-30; gap-closure plans 18 and 19 executed 2026-11-30 (folder form of SA-01 closed, owner decision D-28); plans 20 and 21 SUPERSEDED by owner decision D-30 and not executed, so the guarantee of owner decision D-29 stays open and is carried by Phase 131.1, which blocks the 1.8.2 tag; re-verification 2026-11-30 human_needed: Linux PR CI at HEAD and two carried owner rulings pending)
-- [ ] **Phase 131.1: Staging-based transfer ownership** (INSERTED) - Completion records only files SeedSyncarr wrote: transfers land in a private staging folder and SeedSyncarr publishes them into the downloads folder, recording identity at the move (owner decisions D-29, D-30); blocks the 1.8.2 tag (30/30 plans executed; plans 01–24 executed 2026-12-01; verification 2026-12-01 gaps_found: an empty-but-present downloads folder retired staged records (criterion 3); gap-closure plans 25–30 executed 2026-12-01 (owner decisions D-55, D-56; gate 131.1-28 green locally, native amd64 Linux and e2e pending PR CI); re-verification 2026-12-01 human_needed: 9/9 criteria, CR-01 closed; Linux PR CI and owner decision on review warnings WR-01..WR-03 pending)
+- [x] **Phase 131.1: Staging-based transfer ownership** (INSERTED) - Completion records only files SeedSyncarr wrote: transfers land in a private staging folder and SeedSyncarr publishes them into the downloads folder, recording identity at the move (owner decisions D-29, D-30); blocks the 1.8.2 tag (30/30 plans executed; plans 01–24 executed 2026-12-01; verification 2026-12-01 gaps_found: an empty-but-present downloads folder retired staged records (criterion 3); gap-closure plans 25–30 executed 2026-12-01 (owner decisions D-55, D-56; gate 131.1-28 green locally, native amd64 Linux and e2e pending PR CI); re-verification 2026-12-01 human_needed: 9/9 criteria, CR-01 closed; Linux PR CI and owner decision on review warnings WR-01..WR-03 pending) (completed 2026-12-01)
 - [ ] **Phase 132: Arr-Compatible Webhook Authentication** - Sonarr/Radarr can authenticate import webhooks with credentials they can send, alongside the existing body HMAC, with clear setup and rejection messages
 - [ ] **Phase 133: Startup Failure Visibility** - A web server that cannot start (for example port 8800 in use) says so in the app log and the app shuts down in an orderly way
 - [ ] **Phase 134: Release 1.8.2** - Release gate on the exact image digest, publication with the upgrade notice, and NAS production deploy pinned to that digest
@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 31/32 plans executed
+**Plans:** 32/32 plans complete
 
 Plans:
 **Wave 1**
@@ -257,7 +257,7 @@ Plans:
 
 **Wave 18** *(gap closure; blocked on Wave 17 completion)*
 
-- [ ] 131.1-32-PLAN.md — Gate for plan 131.1-31: mutation checks M26 to M38 that show each test of the WR-01 fix is needed, the full local suite and ruff on its result, the validation record, and UAT items 2 and 3
+- [x] 131.1-32-PLAN.md — Gate for plan 131.1-31: mutation checks M26 to M38 that show each test of the WR-01 fix is needed, the full local suite and ruff on its result, the validation record, and UAT items 2 and 3
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
