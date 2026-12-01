@@ -19,29 +19,36 @@ Contract encoded here:
 - An import event received before the item's current claim is ignored.
 - Items SeedSyncarr transferred, resumed or extracted are still pruned.
 
+Under transfer staging a release reaches the downloads folder only by
+publication: its files are written into a private staging folder, recorded
+and moved to <downloads>/<name> once lftp has let go of it. Every gate above
+applies to releases that became complete that way; a release that is only
+staged is never deleted, and nothing placed in the downloads folder by hand
+ever gains an identity on a record.
+
 These tests drive a real Controller and a real WebhookManager through
-Controller.process() on a temporary downloads folder, with lftp mocked; one
-class also runs the real ModelBuilder.
+Controller.process() on a temporary downloads folder, with lftp mocked. The
+gate classes build the model by hand; TestPruneOwnershipRealModel runs the
+real ModelBuilder on real scans of the downloads and staging folders.
 """
 
 import os
 import shutil
 import tempfile
 import threading
-import unittest
 from collections import OrderedDict
+from datetime import datetime
 from unittest.mock import ANY, patch
 
 from common import Constants
 from controller import Controller
 from controller.controller_persist import ControllerPersist
+from controller.extract import ExtractCompletedResult
 from controller.model_builder import ModelBuilder
-from controller.scan import ScannerResult
 from controller.staged_publish import BUSY, PUBLISHED, WAITING
 from model import ModelFile
-from lftp import LftpJobStatus
-from system import SystemFile, SystemScanner
 from tests.unittests.test_controller import test_prune_ownership as _scenarios
+from tests.unittests.test_controller.staged_scenario import StagedScenarioBase
 from tests.unittests.test_controller.test_prune_ownership import (
     COLLISION_ERROR, LEGACY_JSON, BaseOwnershipScenarioTestCase)
 
@@ -49,19 +56,17 @@ DL = ModelFile.State.DOWNLOADED
 DEFAULT = ModelFile.State.DEFAULT
 EXTRACTED = ModelFile.State.EXTRACTED
 EXTRACTING = ModelFile.State.EXTRACTING
+HELD = ModelFile.State.HELD
 AUTO = Controller.Command.Origin.AUTO
-
+Action = Controller.Command.Action
+MOVIE = "a.mkv"
+OTHER = "Other.mkv"
+# The folder release Pack: one 10-byte file e1.mkv.
+PACK = {"e1.mkv": 10}
 
 
 def _skip_line(name, reason):
     return "Auto-delete skipped for '{}': {}; local copy left in place".format(name, reason)
-
-
-def _remote_pack():
-    """The seedbox listing of the folder release Pack: one file e1.mkv of 10 bytes."""
-    pack = SystemFile("Pack", 10, True)
-    pack.add_child(SystemFile("e1.mkv", 10, False))
-    return pack
 
 
 class GateScenarioBase(BaseOwnershipScenarioTestCase):
@@ -1201,254 +1206,464 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._assert_not_deleted("a.mkv")
 
 
-class TestPruneOwnershipRealModel(GateScenarioBase):
-    """The real ModelBuilder, fed scan results, builds the model the gates judge."""
+class TestPruneOwnershipRealModel(StagedScenarioBase):
+    """The real ModelBuilder builds the model the gates judge, fed every cycle with a real
+    LocalScanner scan of the downloads folder and a real StagedScanner scan of the staging
+    folder (StagedScenarioBase); lftp is mocked. A release reaches the downloads folder, at
+    <downloads>/<name> where Sonarr and Radarr see it, only by publication."""
 
-    def setUp(self):
-        super().setUp()
-        self.patcher_mb.stop()
-        # The base tearDown stops this patcher again; give it something to stop.
-        self.patcher_mb = patch("controller.controller.ModelBuilder", ModelBuilder)
-        self.patcher_mb.start()
-        self._rebuild_controller(self.persist)
-        self.mock_lftp_manager.status.return_value = []
+    _snapshot = _scenarios.TestStagedOwnershipRegressions._snapshot
+    _not_owned = _scenarios.TestStagedOwnershipRegressions._not_owned
+    _owned_published = _scenarios.TestStagedOwnershipRegressions._owned_published
+    _queue_release = _scenarios.TestStagedOwnershipRegressions._queue_release
+    _spy_publications = _scenarios.TestOwnershipCompletionAndLifecycle._spy_publications
 
-    def _feed(self, remote, local):
-        def _result(entries):
-            return ScannerResult(timestamp=self._clock,
-                                 files=[SystemFile(n, s, False) for n, s in entries], failed=False)
-        self.mock_scan_manager.pop_latest_results.return_value = (_result(remote), _result(local), None)
-        try:
-            self.controller.process()
-        finally:
-            self.mock_scan_manager.pop_latest_results.return_value = (None, None, None)
+    # --- helpers -------------------------------------------------------------
 
-    def _state(self, name):
-        return self.controller._Controller__model.get_file(name).state
+    def _deferred(self, name):
+        prefix = "Auto-delete deferred for '{}'".format(name)
+        return [m for m in self._messages("info") if m.startswith(prefix)]
 
-    @unittest.skip("131.1 rebase pending")
-    def test_real_model_builder(self):
-        self.assertIsInstance(self.controller._Controller__model_builder, ModelBuilder)
-        remote = [("a.mkv", 10), ("Hand.mkv", 10)]
-        self._write("Hand.mkv")
-        self._feed(remote, [("Hand.mkv", 10)])
-        self.assertEqual(DL, self._state("Hand.mkv"))
-        self._queue("a.mkv", AUTO)
-        self.assertIsNotNone(self._record("a.mkv"))
-        self._write("a.mkv")
-        self._feed(remote, [("a.mkv", 10), ("Hand.mkv", 10)])
-        # Scans that started after lftp let go of a.mkv.
-        self._tick()
-        self._feed(remote, [("a.mkv", 10), ("Hand.mkv", 10)])
-        self.assertEqual(DL, self._state("a.mkv"))
-        self.assertEqual(DL, self._state("Hand.mkv"))
-        self.assertTrue(self._record("a.mkv")["complete"])
-        self.assertIsNone(self._record("Hand.mkv"))
-        self._import("a.mkv", "Hand.mkv")
-        self._fire("a.mkv")
-        self._fire("Hand.mkv")
-        self._assert_deleted_once("a.mkv")
-        self.assertTrue(os.path.exists(self._path("Hand.mkv")))
-
-    # --- folder releases whose folder holds no bytes (owner decision 2026-11-30) ---
-
-    def _feed_tree(self, remote, local):
-        """_feed with SystemFile listings passed through unchanged (folders included)."""
-        def _result(files):
-            return ScannerResult(timestamp=self._clock, files=list(files), failed=False)
-        self.mock_scan_manager.pop_latest_results.return_value = (_result(remote), _result(local), None)
-        try:
-            self.controller.process()
-        finally:
-            self.mock_scan_manager.pop_latest_results.return_value = (None, None, None)
-
-    def _local_listing(self):
-        """What the real local scanner reports for the downloads folder."""
-        scanner = SystemScanner(self.tmp)
-        scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
-        return scanner.scan()
-
-    def _step(self):
-        """One scan cycle: the clock moves on, then the real listings are fed."""
-        self._tick()
-        self._feed_tree([_remote_pack()], self._local_listing())
-
-    def _local_size(self, name):
-        return self.controller._Controller__model.get_file(name).local_size
+    def _pending(self):
+        return self.controller._Controller__pending_auto_deletes
 
     def _queue_pack(self):
-        self._step()
-        self._queue("Pack", AUTO)
+        """Pack (one 10-byte e1.mkv) listed on the seedbox and queued: a fresh, incomplete record."""
+        self._remote("Pack", PACK)
+        self._cycle()
+        self._queue_release("Pack", AUTO)
         record = self._record("Pack")
         self.assertIsNotNone(record)
         self.assertFalse(record["complete"])
+        self.assertEqual("transferring", self._own().phase("Pack"))
         return record["id"]
 
-    def _assert_hand_copy_never_pruned(self, leave_behind):
-        """Abandon a folder transfer with leave_behind() on disk, then copy e1.mkv in by hand."""
-        self._queue_pack()
-        leave_behind()
-        self._step()
-        self.assertIsNotNone(self._record("Pack"))
-        self._step()
-        # The cause: the scanner reports a folder with the sum of what is
-        # inside it, so the model shows a local copy of size 0.
-        self.assertEqual(0, self._local_size("Pack"))
-        self.assertIsNone(self._record("Pack"))
-        self._write("Pack/e1.mkv")
-        for _ in range(4):
-            self._step()
-        self._import("e1.mkv")
-        self._fire("Pack")
-        self.assertIsNone(self._record("Pack"))
-        self._assert_not_deleted("Pack/e1.mkv")
-        self.assertIn(_skip_line("Pack", "no SeedSyncarr ownership record"), self._skips("Pack"))
+    def _staged_release(self, name="Pack"):
+        """The release folder of name in its staging folder (made when absent)."""
+        path = os.path.join(self._ensure_record_dir(name), name)
+        os.makedirs(path, exist_ok=True)
+        return path
 
-    def _complete_and_prune(self):
-        """Feeds until the record is complete, then import and fire: Pack is deleted once."""
-        self._step()
-        self._step()
-        self.assertTrue(self._record("Pack")["complete"])
-        self._import("e1.mkv")
-        self._fire("Pack")
-        self._assert_deleted_once("Pack")
+    def _not_downloaded(self, name):
+        if self._has_row(name):
+            self.assertNotIn(self._state(name), (DL, EXTRACTED))
+        self.assertNotIn(name, self.persist.downloaded_file_names)
+        self.assertFalse(self.controller.is_file_downloaded(name))
 
-    @unittest.skip("131.1 rebase pending")
-    def test_empty_folder_hand_placed_not_pruned(self):
-        """A folder transfer abandoned with an empty Pack/ left on disk, then a hand
-        copy of Pack/e1.mkv and an import: before the fix the claim was kept, sealed
-        on the hand copy, and the hand copy was deleted."""
-        self._assert_hand_copy_never_pruned(lambda: os.makedirs(self._path("Pack")))
+    def _publish_and_prune(self, answers, name="Pack", imports=("e1.mkv",)):
+        """lftp has let go of name: it is published once, listed at <downloads>/<name> as Downloaded,
+        and pruned once after the import."""
+        self._jobs()
+        self._until_published(name)
+        self._cycle()
+        self.assertEqual(1, answers.count((name, PUBLISHED)))
+        self.assertEqual(DL, self._state(name))
+        self.assertIn(name, self.persist.downloaded_file_names)
+        self.assertTrue(os.path.isfile(self._path(name + "/e1.mkv")))
+        self.assertEqual(os.path.join(self.dl, name), self._path(name))
+        self._import(*imports)
+        self.assertIn(name, self._pending())
+        self.mock_file_op_manager.delete_local.assert_not_called()
+        self._fire(name)
+        self._assert_deleted_once(name)
 
-    @unittest.skip("131.1 rebase pending")
-    def test_empty_folder_sub_folders_hand_placed_not_pruned(self):
-        """The same with only empty sub-folders left in Pack/; before the fix the
-        hand copy was deleted."""
-        def leave_behind():
-            os.makedirs(self._path("Pack/Season 1/Extras"))
-            os.makedirs(self._path("Pack/Sample"))
-        self._assert_hand_copy_never_pruned(leave_behind)
+    # --- the main path ---------------------------------------------------------
 
-    @unittest.skip("131.1 rebase pending")
-    def test_empty_folder_empty_leftovers_hand_placed_not_pruned(self):
-        """The same with only empty lftp leftover files left in Pack/, still there
-        when the hand copy is made; before the fix the hand copy was deleted."""
-        def leave_behind():
-            self._write("Pack/e1.mkv.lftp", data=b"")
-            self._write("Pack/sub/e2.mkv.lftp.lftp-pget-status", data=b"")
-        self._assert_hand_copy_never_pruned(leave_behind)
+    def test_real_model_builder(self):
+        """PRUNE-07: queue, stage, publish, import, fire: deleted once. A hand-placed name/size
+        match beside it is Downloaded too, has no record and is never pruned."""
+        self.assertIsInstance(self.controller._Controller__model_builder, ModelBuilder)
+        self._remote(MOVIE, 10)
+        self._remote("Hand.mkv", 10)
+        self._place("Hand.mkv", 10)
+        self._cycle()
+        self.assertEqual(DL, self._state("Hand.mkv"))
+        self._queue_release(MOVIE, AUTO)
+        self.assertIsNotNone(self._record(MOVIE))
+        answers = self._spy_publications()
+        self._jobs(MOVIE)
+        self._stage(MOVIE, 10)
+        self._cycle()
+        self.assertFalse(os.path.lexists(self._path(MOVIE)))
+        self._not_downloaded(MOVIE)
+        # Feeds with the job gone until the release is published.
+        self._jobs()
+        self._until_published(MOVIE)
+        self._cycle()
+        self.assertEqual(1, answers.count((MOVIE, PUBLISHED)))
+        self.assertTrue(os.path.isfile(os.path.join(self.dl, MOVIE)))
+        self.assertEqual(DL, self._state(MOVIE))
+        self.assertEqual(DL, self._state("Hand.mkv"))
+        self.assertTrue(self._record(MOVIE)["complete"])
+        self.assertIsNone(self._record("Hand.mkv"))
+        self._import(MOVIE, "Hand.mkv")
+        self._fire(MOVIE)
+        self._fire("Hand.mkv")
+        self._assert_deleted_once(MOVIE)
+        self.assertTrue(os.path.exists(self._path("Hand.mkv")))
 
-    @unittest.skip("131.1 rebase pending")
-    def test_empty_folder_depth_33_hand_placed_not_pruned(self):
-        """A claim kept because the folder was too deep to check to the end could
-        later seal a hand copy: an abandoned transfer that left a chain of 33 empty
-        folders loses its claim (production limits, nothing patched); before the
-        fix the hand copy was deleted."""
-        self._assert_hand_copy_never_pruned(
-            lambda: os.makedirs(self._path("Pack/" + "/".join(["d"] * 33))))
+    # --- folder transfers, stopped, resumed and queued again (PRUNE-07) -------
 
-    @unittest.skip("131.1 rebase pending")
-    def test_empty_folder_1001_siblings_hand_placed_not_pruned(self):
-        """A claim kept because the folder was too wide to check to the end could
-        later seal a hand copy: an abandoned transfer that left 1,001 empty
-        sub-folders loses its claim (production limits, nothing patched); before
-        the fix the hand copy was deleted."""
-        def leave_behind():
-            for i in range(1001):
-                os.makedirs(self._path("Pack/s{:04d}".format(i)))
-        self._assert_hand_copy_never_pruned(leave_behind)
-
-    def test_empty_folder_partial_inside_claim_kept(self):
-        """A partial temp file is content: the claim survives for a resume."""
-        record_id = self._queue_pack()
-        self._write("Pack/e1.mkv.lftp", data=b"x" * 4)
-        for _ in range(4):
-            self._step()
-        self.assertEqual(record_id, self._record("Pack")["id"])
-
-    @unittest.skip("131.1 rebase pending")
     def test_empty_folder_normal_transfer_pruned(self):
-        """PRUNE-07: a normal folder transfer still completes and is pruned."""
+        """PRUNE-07: a normal folder transfer is published once and pruned."""
+        answers = self._spy_publications()
         self._queue_pack()
-        self._write("Pack/e1.mkv")
-        self._complete_and_prune()
+        self._jobs("Pack")
+        self._stage("Pack", PACK)
+        self._cycle()
+        self.assertFalse(os.path.lexists(self._path("Pack")))
+        self._publish_and_prune(answers)
 
-    @unittest.skip("131.1 rebase pending")
     def test_empty_folder_stopped_resumed_pruned(self):
-        """PRUNE-07: a folder transfer stopped with a partial inside and resumed
-        keeps its record, completes and is pruned."""
+        """PRUNE-07: a folder transfer stopped with a partial in its staging folder and resumed
+        keeps its record (the same id), is published once and is pruned."""
+        answers = self._spy_publications()
         record_id = self._queue_pack()
-        self._write("Pack/e1.mkv.lftp", data=b"x" * 4)
+        staging = self._record_dir("Pack")
+        self._jobs("Pack")
+        partial = self._stage_partial("Pack", "e1.mkv", 4)
+        self._cycle()
+        self._jobs()
         for _ in range(3):
-            self._step()
+            self._cycle()
             self.assertEqual(record_id, self._record("Pack")["id"])
-        self._queue("Pack", AUTO)
+            self.assertTrue(os.path.isfile(partial))
+            self.assertFalse(os.path.lexists(self._path("Pack")))
+        self._queue_release("Pack", AUTO)
         self.assertEqual(record_id, self._record("Pack")["id"])
-        os.remove(self._path("Pack/e1.mkv.lftp"))
-        self._write("Pack/e1.mkv")
-        self._complete_and_prune()
+        self.mock_lftp_manager.queue.assert_called_with("Pack", True, staging)
+        self._jobs("Pack")
+        self._stage("Pack", PACK)
+        self._cycle()
+        self._jobs()
+        self._until_published("Pack")
+        self.assertEqual(record_id, self._record("Pack")["id"])
+        self.assertEqual([], [m for m in self._messages("info")
+                              if m.startswith("Ownership record for 'Pack' retired")])
+        self._publish_and_prune(answers)
 
-    @unittest.skip("131.1 rebase pending")
     def test_empty_folder_stopped_at_zero_requeued_pruned(self):
-        """PRUNE-07: a folder transfer stopped before the first byte loses its claim;
-        queuing it again makes a fresh claim that completes and is pruned."""
+        """PRUNE-07: a folder transfer stopped before the first byte, with only an empty
+        sub-folder in its staging folder, loses its record on two idle checks; queuing it again
+        makes a fresh record (a new id) that is published once and pruned."""
+        answers = self._spy_publications()
         first_id = self._queue_pack()
-        os.makedirs(self._path("Pack/sub"))
-        self._step()
-        self._step()
+        os.makedirs(os.path.join(self._staged_release(), "sub"))
+        self._cycle()
+        self._cycle()
         self.assertIsNone(self._record("Pack"))
-        self._queue("Pack", AUTO)
+        self.assertFalse(os.path.lexists(self._path("Pack")))
+        self._queue_release("Pack", AUTO)
         self.assertIsNotNone(self._record("Pack"))
         self.assertNotEqual(first_id, self._record("Pack")["id"])
-        self._write("Pack/e1.mkv")
-        self._complete_and_prune()
+        self._jobs("Pack")
+        self._stage("Pack", PACK)
+        self._cycle()
+        self._publish_and_prune(answers)
 
-    @unittest.skip("131.1 rebase pending")
     def test_empty_folder_requeued_between_checks_lifecycle_pruned(self):
-        """PRUNE-07: a transfer queued again between the two idle checks goes
-        through submitted-unobserved, a listed job, the release and scans started
-        after it without its claim being voided on the way."""
-        self._queue_pack()
-        os.makedirs(self._path("Pack/sub"))
-        self._step()
-        self.assertIsNotNone(self._record("Pack"))
-        self._queue("Pack", AUTO)
-        self.assertIsNotNone(self._record("Pack"))
-        requeued_id = self._record("Pack")["id"]
-        infos_before = len(self._infos())
-        job = LftpJobStatus(0, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "Pack", "")
+        """PRUNE-07: a transfer queued again between the two idle checks goes through
+        submitted-unobserved, a listed job, the release and scans started after it with the
+        same record id all the way, is published once and is pruned."""
+        record_id = self._queue_pack()
+        # lftp made an empty sub-folder and was stopped before the first byte.
+        self._jobs("Pack")
+        os.makedirs(os.path.join(self._staged_release(), "sub"))
+        self._cycle()
+        self._jobs()
+        # The first idle check.
+        self._cycle()
+        self.assertEqual(record_id, self._record("Pack")["id"])
+        self._queue_release("Pack", AUTO)
+        self.assertEqual(record_id, self._record("Pack")["id"])
+        infos_before = len(self._messages("info"))
+        answers = self._spy_publications()
         try:
             # Steps 1 and 2: submitted and not yet observed.
             self.mock_lftp_manager.submitted_unobserved_file_names.return_value = ["Pack"]
-            self.mock_lftp_manager.status.return_value = []
             for _ in range(2):
-                self._step()
-                self.assertEqual(requeued_id, self._record("Pack")["id"])
-            # Step 3: listed job, a partial temp file on disk.
+                self._cycle()
+                self.assertEqual(record_id, self._record("Pack")["id"])
+            # Step 3: listed job, a partial in the staging folder.
             self.mock_lftp_manager.submitted_unobserved_file_names.return_value = []
-            self.mock_lftp_manager.status.return_value = [job]
-            self._write("Pack/e1.mkv.lftp", data=b"x" * 4)
-            self._step()
-            self.assertEqual(requeued_id, self._record("Pack")["id"])
+            self._jobs("Pack")
+            self._stage_partial("Pack", "e1.mkv", 4)
+            self._cycle()
+            self.assertEqual(record_id, self._record("Pack")["id"])
             # Step 4: still listed; lftp renames the temp file to the final name.
-            os.remove(self._path("Pack/e1.mkv.lftp"))
-            self._write("Pack/e1.mkv")
-            self._step()
-            self.assertEqual(requeued_id, self._record("Pack")["id"])
-            # Step 5: released; this cycle's scans started before the release.
-            self.mock_lftp_manager.status.return_value = []
-            self._step()
-            self.assertEqual(requeued_id, self._record("Pack")["id"])
+            self._stage("Pack", PACK)
+            self._cycle()
+            self.assertEqual(record_id, self._record("Pack")["id"])
             self.assertFalse(self._record("Pack")["complete"])
-            # Step 6: scans started after the release.
-            self._step()
-            self.assertEqual(requeued_id, self._record("Pack")["id"])
+            # Step 5: released; this cycle's seedbox scan did not start after the release.
+            self._jobs()
+            self._cycle()
+            self.assertEqual(record_id, self._record("Pack")["id"])
+            self.assertFalse(self._record("Pack")["complete"])
+            self.assertNotIn(("Pack", PUBLISHED), answers)
+            # Step 6: a seedbox scan that started after the release.
+            self._cycle()
+            self.assertEqual(record_id, self._record("Pack")["id"])
             self.assertTrue(self._record("Pack")["complete"])
         finally:
             self.mock_lftp_manager.submitted_unobserved_file_names.return_value = []
-            self.mock_lftp_manager.status.return_value = []
+        self._publish_and_prune(answers)
+        abandoned = [m for m in self._messages("info")[infos_before:] if "abandoned" in m and "Pack" in m]
+        self.assertEqual([], abandoned)
+
+    # --- hand-made folders where an abandoned transfer was (PRUNE-02) ----------
+
+    def _assert_hand_copy_never_pruned(self, leave_behind, record_kept):
+        """Abandon a folder transfer with leave_behind(release folder in staging) left in its
+        staging folder. The downloads folder holds nothing of it; the person then makes Pack/
+        and Pack/e1.mkv there by hand. The copy is never recorded and never pruned, a later
+        queue is refused as a collision, and its bytes are unchanged.
+
+        record_kept: whether the leftovers keep the claim for a resume (anything that is not
+        an empty folder tree within the walk limits does) or the idle rule retires it.
+        """
+        record_id = self._queue_pack()
+        leave_behind(self._staged_release())
+        self._cycles(2)
+        self.assertFalse(os.path.lexists(self._path("Pack")))
+        if record_kept:
+            self.assertEqual(record_id, self._own().record_id("Pack"))
+        else:
+            self.assertIsNone(self._record("Pack"))
+        self._place("Pack/e1.mkv", 10)
+        before = self._snapshot("Pack/e1.mkv")
+        self._cycles(4)
+        self._not_owned("Pack", "e1.mkv")
+        record = self._record("Pack")
+        if record_kept:
+            self.assertEqual(record_id, record["id"])
+            self.assertFalse(record["complete"])
+            self.assertEqual({}, record["files"])
+        else:
+            self.assertIsNone(record)
+        submissions = self.mock_lftp_manager.queue.call_count
+        callback = self._command(Action.QUEUE, "Pack")
+        self._assert_refused(callback, 409)
+        self.assertEqual(COLLISION_ERROR.format("Pack"), callback.on_failure.call_args.args[0])
+        self.assertEqual(submissions, self.mock_lftp_manager.queue.call_count)
         self._import("e1.mkv")
         self._fire("Pack")
+        self._assert_not_deleted("Pack/e1.mkv")
+        if not record_kept:
+            self.assertIsNone(self._record("Pack"))
+            self.assertIn(_skip_line("Pack", "no SeedSyncarr ownership record"), self._skips("Pack"))
+        self.assertEqual(before, self._snapshot("Pack/e1.mkv"))
+
+    def test_empty_folder_hand_placed_not_pruned(self):
+        """An abandoned folder transfer left an empty release folder in staging, then a hand copy
+        of Pack/e1.mkv and an import: before staging the claim was kept, sealed on the hand
+        copy, and the hand copy was deleted. Now the claim is retired and the copy is a stranger."""
+        self._assert_hand_copy_never_pruned(lambda release: None, record_kept=False)
+
+    def test_empty_folder_sub_folders_hand_placed_not_pruned(self):
+        """The same with only empty sub-folders left in the staged release folder."""
+        def leave_behind(release):
+            os.makedirs(os.path.join(release, "Season 1", "Extras"))
+            os.makedirs(os.path.join(release, "Sample"))
+        self._assert_hand_copy_never_pruned(leave_behind, record_kept=False)
+
+    def test_empty_folder_empty_leftovers_hand_placed_not_pruned(self):
+        """The same with only empty lftp leftover files in the staged release folder: they keep
+        the claim for a resume, and the claim never gains the hand copy."""
+        def leave_behind(release):
+            self._write(os.path.join(release, "e1.mkv" + Constants.LFTP_TEMP_FILE_SUFFIX), b"")
+            self._write(os.path.join(release, "sub", "e2.mkv.lftp.lftp-pget-status"), b"")
+        self._assert_hand_copy_never_pruned(leave_behind, record_kept=True)
+
+    def test_empty_folder_depth_33_hand_placed_not_pruned(self):
+        """A chain of 33 empty folders in the staged release folder is too deep to check to the
+        end (production limits, nothing patched), so the claim is kept; it never gains the hand
+        copy at the destination."""
+        self._assert_hand_copy_never_pruned(
+            lambda release: os.makedirs(os.path.join(release, *(["d"] * 33))), record_kept=True)
+
+    def test_empty_folder_1001_siblings_hand_placed_not_pruned(self):
+        """1,001 empty sub-folders in the staged release folder are too many to check to the end
+        (production limits, nothing patched), so the claim is kept; it never gains the hand copy
+        at the destination."""
+        def leave_behind(release):
+            for i in range(1001):
+                os.makedirs(os.path.join(release, "s{:04d}".format(i)))
+        self._assert_hand_copy_never_pruned(leave_behind, record_kept=True)
+
+    def test_empty_folder_partial_in_staging_claim_kept(self):
+        """A partial temp file in the staging folder is content: the record survives four idle
+        feeds for a resume, and nothing reaches the downloads folder."""
+        record_id = self._queue_pack()
+        partial = self._stage_partial("Pack", "e1.mkv", 4)
+        for _ in range(4):
+            self._cycle()
+            self.assertEqual(record_id, self._record("Pack")["id"])
+        self.assertEqual(4, os.path.getsize(partial))
+        self.assertFalse(os.path.lexists(self._path("Pack")))
+        self._not_downloaded("Pack")
+
+    # --- what the model never counts as Downloaded ------------------------------
+
+    def test_real_model_never_downloaded_from_staging(self):
+        """T-131.1-80: the full release staged and its publication blocked by a held
+        reservation: over five feeds the row is never Downloaded and the downloaded list never
+        gains the name. Once the reservation is free it is published."""
+        self._queue_pack()
+        self._stage("Pack", PACK)
+        held = self.controller._Controller__root_reservations.acquire("Pack", "test")
+        self.assertIsNotNone(held)
+        try:
+            for _ in range(5):
+                self._cycle()
+                self._not_downloaded("Pack")
+                self.assertFalse(self._own().is_complete("Pack"))
+                self.assertFalse(os.path.lexists(self._path("Pack")))
+        finally:
+            held.release()
+        self._until_published("Pack")
+        self._cycle()
+        self.assertEqual(DL, self._state("Pack"))
+
+    def test_real_model_extracted_release_pruned(self):
+        """D-40: a published archive release is pruned only after its extraction outputs are
+        recorded; while an extraction that can write into the folder is pending, pruning
+        pauses (D-25, D-26)."""
+        files = {"a.rar": 10, "e1.mkv": 10}
+        self._owned_published("Pack", files)
+        rid = self._own().record_id("Pack")
+        self._place("Pack/v.mkv", 40)
+        self._cycle()
+        # Both video files imported: only ownership and extraction can hold the folder back.
+        self._import("e1.mkv", "v.mkv")
+        self.mock_file_op_manager.is_extraction_pending.return_value = True
+        try:
+            self._fire("Pack")
+        finally:
+            self.mock_file_op_manager.is_extraction_pending.return_value = False
+        deferred = self._deferred("Pack")
+        self.assertEqual(1, len(deferred))
+        self.assertIn("extract", deferred[0])
+        self.assertEqual([], self._skips("Pack"))
+        self.mock_file_op_manager.delete_local.assert_not_called()
+        # Before the outputs are recorded: not deleted.
+        self._fire("Pack")
+        self._assert_not_deleted("Pack/v.mkv", "Pack/e1.mkv")
+        self.assertTrue(any("v.mkv" in m for m in self._skips("Pack")), self._skips("Pack"))
+        result = ExtractCompletedResult(datetime.now(), "Pack", True)
+        result.outputs = [self._ident("Pack/v.mkv")]
+        result.sources = [self._ident("Pack/a.rar"), self._ident("Pack/e1.mkv")]
+        result.ownership_id = rid
+        result.sources_complete = True
+        self.mock_file_op_manager.pop_completed_extractions.return_value = [result]
+        try:
+            self._cycle()
+        finally:
+            self.mock_file_op_manager.pop_completed_extractions.return_value = []
+        self.assertIn("v.mkv", self._record("Pack")["extracted"])
+        self._cycle()
+        self._import("e1.mkv", "v.mkv")
+        self._fire("Pack")
         self._assert_deleted_once("Pack")
-        abandoned = [m for m in self._infos()[infos_before:] if "abandoned" in m and "Pack" in m]
-        self.assertEqual([], abandoned)
+
+    def test_real_model_unverified_full_size_copy_never_pruned(self):
+        """D-51: a transfer that staged nothing with a hand copy of exactly the seedbox size at
+        its destination becomes an unverified notice. Over five feeds the row is Held, never
+        Downloaded, the downloaded list never gains the name, and import and fire delete
+        nothing."""
+        self._remote(MOVIE, 10)
+        self._cycle()
+        self._queue_release(MOVIE)
+        self._place(MOVIE, 10)
+        before = self._snapshot(MOVIE)
+        self._cycles(2)
+        self.assertEqual("unverified", self._own().phase(MOVIE))
+        self.assertEqual({}, self._record(MOVIE)["files"])
+        for _ in range(5):
+            self._cycle()
+            self.assertEqual(HELD, self._state(MOVIE))
+            self._not_downloaded(MOVIE)
+        self._import(MOVIE)
+        self._fire(MOVIE)
+        self.mock_file_op_manager.delete_local.assert_not_called()
+        self._not_downloaded(MOVIE)
+        self.assertEqual(before, self._snapshot(MOVIE))
+
+    def test_real_model_staging_record_ignores_downloads_copy(self):
+        """A transferring record with nothing staged yet (lftp lists the job) and a full-size
+        hand copy at the destination: the downloads copy is not the transfer, and the row is
+        never Downloaded over five feeds."""
+        self._remote(MOVIE, 10)
+        self._cycle()
+        self._queue_release(MOVIE)
+        self._jobs(MOVIE)
+        self._place(MOVIE, 10)
+        for _ in range(5):
+            self._cycle()
+            self.assertNotEqual(DL, self._state(MOVIE))
+            self._not_downloaded(MOVIE)
+            self.assertEqual("transferring", self._own().phase(MOVIE))
+        self._not_owned(MOVIE, MOVIE)
+
+    def test_real_model_published_record_survives_delayed_downloads_scan(self):
+        """Plan review round 2, PRUNE-07: with an unrelated item already listed, a release
+        queued, staged and published keeps its complete record over five feeds that carry no
+        downloads scan started after the publication: the row stays Syncing and nothing is
+        queued again. A fresh downloads scan makes it Downloaded, and it is pruned once after
+        import; the unrelated item is untouched."""
+        self._remote(OTHER, 3)
+        self._place(OTHER, 3)
+        self._remote(MOVIE, 10)
+        self._cycle()
+        self._queue_release(MOVIE)
+        self._jobs(MOVIE)
+        self._stage(MOVIE, 10)
+        self._cycle()
+        self._jobs()
+        self._until_published(MOVIE)
+        submissions = self.mock_lftp_manager.queue.call_count
+        for _ in range(5):
+            self._cycle(local_scan=False)
+            record = self._record(MOVIE)
+            self.assertIsNotNone(record)
+            self.assertTrue(record["complete"])
+            self.assertEqual(ModelFile.State.DOWNLOADING, self._state(MOVIE))
+            self.assertEqual(submissions, self.mock_lftp_manager.queue.call_count)
+        self._cycle()
+        self.assertEqual(DL, self._state(MOVIE))
+        self._import(MOVIE, OTHER)
+        self._fire(MOVIE)
+        self._fire(OTHER)
+        self._assert_deleted_once(MOVIE)
+        self.assertTrue(os.path.isfile(self._path(OTHER)))
+
+    def test_real_model_import_before_publication_not_committed(self):
+        """Plan review round 2: a staged partial, a colliding hand copy at the destination and an
+        import for the name: the downloaded list never gains the name while the record is
+        transferring. After the hand copy is removed and the full release is staged it is
+        published, Downloaded, and only then committed and pruned after import."""
+        self._remote(MOVIE, 10)
+        self._cycle()
+        self._queue_release(MOVIE)
+        self._stage_partial(MOVIE, MOVIE, 4)
+        self._place(MOVIE, 10)
+        self._cycle()
+        self._import(MOVIE)
+        for _ in range(3):
+            self._cycle()
+            self.assertEqual("transferring", self._own().phase(MOVIE))
+            self._not_downloaded(MOVIE)
+        os.remove(self._path(MOVIE))
+        self._stage(MOVIE, 10)
+        for _ in range(8):
+            self._cycle()
+            if self._own().is_complete(MOVIE):
+                break
+            self.assertNotIn(MOVIE, self.persist.downloaded_file_names)
+        self.assertTrue(self._own().is_complete(MOVIE))
+        self._cycle()
+        self.assertEqual(DL, self._state(MOVIE))
+        self.assertIn(MOVIE, self.persist.downloaded_file_names)
+        self._import(MOVIE)
+        self._fire(MOVIE)
+        self._assert_deleted_once(MOVIE)
