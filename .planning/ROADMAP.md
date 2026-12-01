@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 30/30 plans executed
+**Plans:** 30/31 plans executed
 
 Plans:
 **Wave 1**
@@ -250,6 +250,10 @@ Plans:
 **Wave 16** *(gap closure; blocked on Wave 15 completion)*
 
 - [x] 131.1-28-PLAN.md — Gap-closure gate: all suites on the merged result, checks that each fix is needed by its tests, SECURITY.md residuals 4 and 6 and the user documentation read again against the fixed code, the remaining limits written outside the accepted cases, validation map
+
+**Wave 17** *(gap closure; blocked on Wave 16 completion)*
+
+- [ ] 131.1-31-PLAN.md — Review warning WR-01 (owner ruling 2026-12-01): a missing staging folder is a failed staged scan, not an empty one, and a staging folder that cannot be read keeps its last listing, so a finished release waiting to be moved stays Syncing and is not queued again when the share is back
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
