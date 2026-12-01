@@ -645,6 +645,91 @@ class TransferOwnership:
         finally:
             self._close_all(root_fd, dl_fd)
 
+    def has_staged_records(self) -> bool:
+        """
+        True when at least one record is in phase transferring or publishing.
+
+        Reads the records in memory only; never touches the disk, never
+        raises. This, and not a look at the disk, decides whether the staging
+        root may be created (D-55): a look at the disk can be overtaken by an
+        unmount between the look and the creation, the records cannot.
+        """
+        try:
+            return any(record.phase in ("transferring", "publishing")
+                       for record in self.staged_view().values())
+        except Exception as e:
+            self.logger.debug("Staged records not checked: {}".format(type(e).__name__))
+            return True
+
+    def staging_unavailable(self) -> bool:
+        """
+        The single D-55 condition: staged records exist and the staging root is missing.
+
+        True exactly when at least one record is in phase transferring or
+        publishing, the downloads folder opens, and the staging root is absent
+        from it. A downloads folder that is itself missing or unreadable, and
+        a staging root that is present but cannot be trusted, are not this
+        condition. Without staged records the disk is not looked at.
+
+        Called by the queue command and, through the controller, by the
+        automatic queue; it is what tells the user why nothing starts. What
+        keeps the root from being created is the rule in ensure_staging_root,
+        ensure_staging_dir and the support check, which never create it while
+        staged records exist. Never creates, never raises.
+        """
+        if self.has_staged_records() is not True:
+            return False
+        return self.staging_root_missing() is True
+
+    def ensure_staging_root(self) -> bool:
+        """
+        Make sure the staging root exists and can be trusted before a transfer is claimed.
+
+        Called by the queue command before the record of a transfer is
+        claimed. Whether the root may be created is decided from the records
+        in memory before anything is opened: with a record in phase
+        transferring or publishing the root is only opened, so a missing root
+        is a refusal and never a creation (D-55), also when the downloads
+        folder was replaced by an empty stand-in after an earlier check.
+        Without such a record the root is made when absent and then synced,
+        root first and then the downloads folder, so a saved first record can
+        only exist where a staging root reached the disk first. In both cases
+        an existing app-owned root with other permission bits is set to 0700
+        on the opened descriptor (permission bits only; nothing is created).
+
+        Returns True when the root is open and trusted (and, when creation
+        was permitted, synced). Any refusal or error, a failed sync included,
+        logs one WARNING with a problem code or exception type and no path,
+        and returns False. Never raises; nothing is removed on failure.
+        """
+        may_create = not self.has_staged_records()
+        downloads = self._local_path()
+        if downloads is None:
+            return False
+        problem: Optional[str] = None
+        dl_fd = root_fd = None
+        try:
+            dl_fd = staged_publish.open_downloads_dir(downloads)
+            root_fd = staged_publish.open_staging_root(dl_fd, create=may_create, tighten_existing=True)
+            if may_create:
+                staged_publish.fsync_dir_fd(root_fd)
+                staged_publish.fsync_dir_fd(dl_fd)
+        except StagingTrustError as e:
+            problem = e.problem
+        except (OSError, ValueError) as e:
+            problem = type(e).__name__
+        finally:
+            self._close_all(root_fd, dl_fd)
+        if problem is not None:
+            self._log_changed(
+                "", "staging-root",
+                "Staging root cannot be used ({}); new transfers are not started".format(problem),
+                level="warning")
+            return False
+        with self._lock:
+            self._last_logged.pop(("", "staging-root"), None)
+        return True
+
     def staging_vacancy(self, name: str) -> str:
         """
         What name's staging folder holds: VACANCY_OCCUPIED, _EMPTY, _ABSENT or _UNKNOWN.

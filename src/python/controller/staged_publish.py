@@ -232,15 +232,21 @@ def open_downloads_dir(downloads_dir: str) -> int:
         raise StagingTrustError("unreadable") from None
 
 
-def open_staging_root(downloads_fd: int, create: bool = False) -> int:
+def open_staging_root(downloads_fd: int, create: bool = False,
+                      tighten_existing: Optional[bool] = None) -> int:
     """
     A descriptor of the staging root inside the downloads folder.
 
-    With create the root is made when absent, and an existing app-owned root
-    with other permission bits is set to 0700. The caller closes the result.
+    With create the root is made when absent. With tighten_existing (by
+    default the same as create) an existing app-owned root with other
+    permission bits is set to 0700 on the opened descriptor; that changes
+    permission bits only and creates nothing. A symbolic link, a
+    non-directory and a root of another owner are refused, never adjusted.
+    The caller closes the result.
     """
+    tighten = create if tighten_existing is None else tighten_existing
     return _open_private_dir(downloads_fd, Constants.TRANSFER_STAGING_DIR_NAME,
-                             create=create, tighten_existing=create)
+                             create=create, tighten_existing=tighten)
 
 
 def open_record_dir(root_fd: int, record_id: str, create: bool = False) -> int:
@@ -280,23 +286,44 @@ def _exists_at(dir_fd: int, name: str) -> bool:
     return True
 
 
-def probe_no_replace(downloads_dir: str) -> bool:
+def probe_no_replace(downloads_dir: str, create_root: bool = True) -> Optional[bool]:
     """
     Whether the no-replace move works in the downloads folder's filesystem.
 
     Inside a fresh probe folder under the staging root: moving a file onto
     another must fail with EEXIST and leave both, and moving it to a free name
     must succeed. Any other result, and any error, answers False; nothing is
-    raised. The probe folder is always removed, and so is the staging root
-    when it did not exist before the probe.
+    raised.
+
+    With create_root the staging root is made when absent (mode 0700, by
+    descriptor relative to the downloads folder). Without it nothing is
+    made: a missing staging root answers None, meaning "not checked: the
+    staging root is missing and may not be created now" (D-55). In both
+    modes an existing app-owned root with other permission bits is set to
+    0700 and used.
+
+    The probe folder is always removed. The staging root is removed only
+    when this call created it, never a root that was there before or that
+    appeared while the check ran.
     """
     dl_fd = root_fd = probe_fd = None
     probe_name = None
-    root_was_absent = False
+    root_created = False
     try:
         dl_fd = open_downloads_dir(downloads_dir)
-        root_was_absent = not _exists_at(dl_fd, Constants.TRANSFER_STAGING_DIR_NAME)
-        root_fd = open_staging_root(dl_fd, create=True)
+        if create_root:
+            try:
+                os.mkdir(Constants.TRANSFER_STAGING_DIR_NAME, _PRIVATE_MODE, dir_fd=dl_fd)
+                root_created = True
+            except FileExistsError:
+                pass
+        try:
+            root_fd = open_staging_root(dl_fd, create=False, tighten_existing=True)
+        except StagingTrustError as e:
+            if not create_root and e.problem == "missing":
+                _logger.debug("No-replace move probe not run: the staging root is missing")
+                return None
+            raise
         probe_name = ".probe-" + uuid.uuid4().hex
         os.mkdir(probe_name, _PRIVATE_MODE, dir_fd=root_fd)
         probe_fd = os.open(probe_name, _DIR_NOFOLLOW, dir_fd=root_fd)
@@ -332,7 +359,9 @@ def probe_no_replace(downloads_dir: str) -> bool:
                     _logger.debug("Removing the probe folder failed: {}".format(type(e).__name__))
             _close_quietly(root_fd)
         if dl_fd is not None:
-            if root_was_absent:
+            # Only a root this very call made is removed (root_created is set
+            # after its own successful mkdir and nowhere else).
+            if root_created:
                 try:
                     os.rmdir(Constants.TRANSFER_STAGING_DIR_NAME, dir_fd=dl_fd)
                 except OSError as e:
@@ -646,10 +675,31 @@ class StagedPublisher:
     # Support check (D-50)
 
     def probe(self) -> bool:
-        """Run the no-replace support check now and record its outcome on the ownership object."""
-        self._last_probe = _monotonic()
+        """
+        Run the no-replace support check now and record its outcome on the ownership object.
+
+        While a record is in phase transferring or publishing the check may
+        only open the staging root (D-55); when the root is missing the check
+        is postponed: the status is left as it was, the re-check interval is
+        not started, and the current availability is returned.
+        """
         downloads = self._ownership.downloads_dir()
-        available = bool(downloads) and probe_no_replace(downloads)
+        if not downloads:
+            self._last_probe = _monotonic()
+            self._ownership.set_safe_publish_available(False)
+            return False
+        # Compared with "is True": several tests hand the publisher a mock
+        # ownership, whose truthy answer must not change the call.
+        records = self._ownership.has_staged_records() is True
+        if records:
+            answer = probe_no_replace(downloads, create_root=False)
+        else:
+            answer = probe_no_replace(downloads)
+        if answer is None:
+            self.logger.debug("Safe-move check postponed while the staging folder is unavailable")
+            return self._ownership.safe_publish_available
+        self._last_probe = _monotonic()
+        available = bool(answer)
         self._ownership.set_safe_publish_available(available)
         return available
 
@@ -658,7 +708,9 @@ class StagedPublisher:
         True when safe publication is available.
 
         Otherwise the support check is run again, at most once every
-        _REPROBE_SECONDS; this is the only way availability comes back.
+        _REPROBE_SECONDS; this is the only way availability comes back. A
+        check postponed under D-55 starts no interval, so the real check runs
+        as soon as the staging folder is back.
         """
         if self._ownership.safe_publish_available:
             return True
