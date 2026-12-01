@@ -401,6 +401,8 @@ class TestStagingUnavailablePause(_UnmountedFolderHelpers, StagedScenarioBase):
         partial_id = records[PARTIAL]["id"]
         self._restart()
         self._cycle()
+        # A staged scan that started after the partial was first seen in this run
+        self._cycle()
         self._build_auto_queue()
         self.assertEqual(DEFAULT, self._state(PARTIAL))
         first_scan = self.mock_context.status.controller.latest_remote_scan_time

@@ -619,6 +619,7 @@ class TestStagedListingFreshness(_StagedCase):
         self.assertNotIn(MOVIE, self._pipeline()._staged_idle_marks)
 
         self._seed(MOVIE)
+        self._stage_partial(MOVIE, MOVIE, 4)
         self._cycle()
         self.assertFalse(self._fresh())
         self._cycle()
@@ -628,6 +629,7 @@ class TestStagedListingFreshness(_StagedCase):
         old_id = self._record(MOVIE)["id"]
         self.persist.ownership_remove(MOVIE)
         self._seed(MOVIE)
+        self._stage_partial(MOVIE, MOVIE, 4)
         self.assertNotEqual(old_id, self._record(MOVIE)["id"])
         self._cycle()
         self.assertFalse(self._fresh())

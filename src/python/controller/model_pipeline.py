@@ -2,7 +2,7 @@ import collections
 import copy
 import time
 from datetime import datetime
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from common import Context, sanitize_log_value
 from model import ModelError, ModelFile, Model, ModelDiff, ModelDiffUtil
@@ -12,7 +12,7 @@ from .auto_delete_manager import _AUTO_DELETE_BFS_NODE_LIMIT
 from .extract import ExtractStatusResult, ExtractCompletedResult
 from .model_builder import (StagedInfo, STAGED_KIND_RECORD, STAGED_KIND_MARKER, STAGED_KIND_NOTICE,
                             STAGED_KIND_BRIDGE)
-from .scan import ScannerResult
+from .scan import ScannerResult, UNREAD_ROOT_NAME
 from .staged_publish import PublishEvidence, PUBLISHED, REASON_SAFE_PUBLISH_UNAVAILABLE
 
 
@@ -23,6 +23,10 @@ from .staged_publish import PublishEvidence, PUBLISHED, REASON_SAFE_PUBLISH_UNAV
 # re-download storm; short enough that a re-grabbed release syncs automatically
 # by the next day instead of being blacklisted forever.
 _LIFECYCLE_ABSENCE_THRESHOLD_SECONDS = 24 * 3600
+
+# The monotonic clock the automatic-queue gate of staged transfers reads
+# (staged_listing_fresh); kept in one place so tests can replace it.
+_monotonic = time.monotonic
 
 # Phases of an ownership record whose transfer lives in the staging folder.
 _STAGED_TRANSFER_PHASES = ("transferring", "publishing")
@@ -120,6 +124,25 @@ class ModelPipeline:
         # (record id, SystemFile, scan start time). Dropped when the name is
         # no longer staged, its record id changes or lftp no longer lists it.
         self._staged_active: Dict[str, Tuple[str, SystemFile, Optional[datetime]]] = {}
+        # Whether the staged listing is fresh enough for the automatic queue
+        # to submit a transfer recorded in staging (review WR-01). A good
+        # staged scan qualifies for a name only when it started after the
+        # last failed staged scan was read, after lftp was first seen without
+        # a job for the name (and after the record was first seen in this
+        # run), and could read the name's record folder. All values are
+        # time.monotonic() readings: the scanner process stamps each result
+        # at scan start, and the marks are taken here on the controller
+        # thread. The wall clock (_clock_high) is not used, because a wall
+        # clock that steps back must not hold back a resume.
+        # _staged_listing_mono: scan start of the listing in use (None when
+        # no stamped good scan was read); _staged_failed_mono: when the last
+        # failed staged scan was read; _staged_unread: record ids the listing
+        # could not read; _staged_idle_marks: name of a transferring record ->
+        # (record id, monotonic mark, busy), see _feed_staged.
+        self._staged_listing_mono: Optional[float] = None
+        self._staged_failed_mono: Optional[float] = None
+        self._staged_unread: Set[str] = set()
+        self._staged_idle_marks: Dict[str, Tuple[str, float, bool]] = {}
         # Published releases no downloads-folder scan that started after
         # their publication has been fed for yet: name -> (is_dir, clock
         # value at publication). Bounded by the ownership records.
@@ -141,9 +164,14 @@ class ModelPipeline:
 
         A short job can start and end between two status polls without ever
         being listed, so the evidence for its completion must start after the
-        next release: the root's release mark is dropped.
+        next release: the root's release mark is dropped. For the same reason
+        the root's staged-listing gate state is reset as if lftp listed a job,
+        so a staged scan from before the submission no longer qualifies.
         """
         self._release_marks.pop(name, None)
+        entry = self._staged_idle_marks.get(name)
+        if entry is not None:
+            self._staged_idle_marks[name] = (entry[0], _monotonic(), True)
 
     def note_published(self, name: str, is_dir: bool) -> None:
         """A staged release was published into the downloads folder just now.
@@ -385,18 +413,59 @@ class ModelPipeline:
         not, so a same-named item in the downloads folder never stands in
         for a staged transfer.
         """
+        now = _monotonic()
         staged_result = self._scan_manager.pop_latest_staged_result()
-        if staged_result is not None and not staged_result.failed:
-            started = self._scan_start(staged_result)
-            self._staged_listing = {root.name: (root, started) for root in staged_result.files}
+        if staged_result is not None:
+            if staged_result.failed:
+                # The staging root is missing or unreadable: the listing says
+                # nothing new and is kept, and no earlier good scan qualifies.
+                self._staged_failed_mono = now
+            else:
+                started = self._scan_start(staged_result)
+                unread: Set[str] = set()
+                listing: Dict[str, Tuple[SystemFile, Optional[datetime]]] = {}
+                for root in staged_result.files:
+                    if root.name == UNREAD_ROOT_NAME:
+                        unread.update(child.name for child in root.children)
+                    else:
+                        listing[root.name] = (root, started)
+                # A record folder that could not be read keeps its last
+                # listing with the time of the scan that made it, so a newer
+                # active snapshot still wins over it.
+                for record_id in unread:
+                    previous = self._staged_listing.get(record_id)
+                    if previous is not None:
+                        listing[record_id] = previous
+                self._staged_listing = listing
+                self._staged_unread = unread
+                stamp = getattr(staged_result, "monotonic_start", None)
+                self._staged_listing_mono = stamp if isinstance(stamp, (int, float)) else None
 
         transfers = {name: record for name, record in staged.items() if record.phase in _STAGED_TRANSFER_PHASES}
+        jobs = None if lftp_statuses is None else {status.name for status in lftp_statuses}
+
+        # Gate marks of transferring records (see staged_listing_fresh). A
+        # name is busy while lftp's status is unavailable, lists a job for
+        # it, or a submission of it is not yet observed. The mark is taken
+        # when the record is first seen (or replaced), in every busy cycle,
+        # and once more in the first cycle seen not busy, so it is never
+        # earlier than the end of the job.
+        submitted = set(self._lftp_manager.submitted_unobserved_file_names())
+        for name in [n for n in self._staged_idle_marks
+                     if n not in transfers or transfers[n].phase != "transferring"]:
+            del self._staged_idle_marks[name]
+        for name, record in transfers.items():
+            if record.phase != "transferring":
+                continue
+            busy = jobs is None or name in jobs or name in submitted
+            entry = self._staged_idle_marks.get(name)
+            if entry is None or entry[0] != record.id or busy or entry[2]:
+                self._staged_idle_marks[name] = (record.id, now, busy)
 
         # An old partial snapshot must not outlive the transfer: an active
         # snapshot is dropped when its record is gone or replaced, and when
         # lftp no longer lists the job (the staged listing is then refreshed
         # at once).
-        jobs = None if lftp_statuses is None else {status.name for status in lftp_statuses}
         job_ended = False
         for name in list(self._staged_active):
             record = transfers.get(name)
@@ -441,6 +510,36 @@ class ModelPipeline:
         for name, (is_dir, _) in self._published_bridge.items():
             entries[name] = StagedInfo(STAGED_KIND_BRIDGE, is_dir, None, None, False)
         self._model_builder.set_staged(entries)
+
+    def staged_listing_fresh(self, name: str) -> bool:
+        """Whether the automatic queue may submit name with what the staged listing shows.
+
+        Review WR-01: a finished release waiting to be moved must not be
+        submitted to lftp again on a staged listing that is missing, old or
+        incomplete. True for a name without a record in phase transferring.
+        For such a record True only when the listing comes from a good staged
+        scan that started after the last failed staged scan was read and
+        after lftp was first seen without a job for the name, and that could
+        read the record's folder. A scan does not qualify when a failed scan
+        was read later, when the job was seen later or is still listed, while
+        lftp's status is unknown, while the folder is unread, or when the
+        result carries no monotonic stamp. A record whose folder is confirmed
+        absent qualifies. Reads memory only, on the controller thread.
+        """
+        if not self._staging_active():
+            return True
+        record = self._ownership.staged_view().get(name)
+        if record is None or record.phase != "transferring":
+            return True
+        listed = self._staged_listing_mono
+        if listed is None:
+            return False
+        if self._staged_failed_mono is not None and not listed > self._staged_failed_mono:
+            return False
+        mark = self._staged_idle_marks.get(name)
+        if mark is None or mark[0] != record.id or mark[2] or not listed > mark[1]:
+            return False
+        return record.id not in self._staged_unread
 
     # =========================================================================
     # Tracking helpers (called from apply_model_diff and build_and_apply_model)
