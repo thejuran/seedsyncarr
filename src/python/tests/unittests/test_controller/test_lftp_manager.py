@@ -110,16 +110,17 @@ class TestLftpManager(unittest.TestCase):
         mock_lftp.queue.assert_called_once_with("a", True, "/x/y")
 
     @patch('controller.lftp_manager.Lftp')
-    def test_queue_without_local_dir_uses_configured_local_path(self, mock_lftp_class):
-        """Without a target folder, queue() falls back to the configured
-        downloads folder (temporary, until every caller passes a target)."""
+    def test_queue_requires_local_dir(self, mock_lftp_class):
+        """queue() has no fallback to the downloads folder: the target folder
+        is required, and nothing is handed to lftp without one."""
         mock_lftp = MagicMock()
         mock_lftp_class.return_value = mock_lftp
 
         manager = LftpManager(self.mock_context)
-        manager.queue("a", True)
+        with self.assertRaises(TypeError):
+            manager.queue("a", True)
 
-        mock_lftp.queue.assert_called_once_with("a", True, "/local/path")
+        mock_lftp.queue.assert_not_called()
 
     @patch('controller.lftp_manager.Lftp')
     def test_queue_propagates_lftp_error(self, mock_lftp_class):

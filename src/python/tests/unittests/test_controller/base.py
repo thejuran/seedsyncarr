@@ -1,3 +1,5 @@
+import shutil
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -62,8 +64,21 @@ class BaseControllerTestCase(unittest.TestCase):
         self.mock_webhook_manager.process.return_value = []
         # Default: auto-delete disabled (prevents Timer with MagicMock delay)
         self.mock_context.config.autodelete.enabled = False
+        # A real downloads folder, so the controller's startup safe-move check
+        # passes and a queue command can be claimed and staged there.
+        self.downloads_dir = tempfile.mkdtemp(prefix="controller-test-downloads-")
+        self.addCleanup(shutil.rmtree, self.downloads_dir, True)
+        self.mock_context.config.lftp.local_path = self.downloads_dir
+        # The application's two save callbacks: the ordinary save (needed to
+        # claim a transfer) and the strict save (needed to publish one).
+        # Subclasses that rebuild the controller pass these same two on.
+        self.persist_callback = MagicMock()
+        self.strict_persist_callback = MagicMock()
 
-        self.controller = Controller(context=self.mock_context, persist=self.persist, webhook_manager=self.mock_webhook_manager)
+        self.controller = Controller(context=self.mock_context, persist=self.persist,
+                                     webhook_manager=self.mock_webhook_manager,
+                                     persist_callback=self.persist_callback,
+                                     strict_persist_callback=self.strict_persist_callback)
 
     def tearDown(self):
         self.patcher_mb.stop()

@@ -28,27 +28,48 @@ def fake_identity(seed: int = 1) -> dict:
     }
 
 
-def seed_owned(persist, name: str, is_dir: bool = False, files: Optional[Dict[str, dict]] = None) -> str:
-    """
-    Store a complete ownership record for name through persist.ownership_put.
-
-    files defaults to one identity under the root name for a file root and to
-    no files for a directory root. The record passes the store's own
-    validation (ownership_put raises ValueError otherwise). Returns its id.
-    """
+def _legacy_complete_record(name: str, is_dir: bool, files: Optional[Dict[str, dict]]) -> dict:
+    """A complete record without the staging keys (the shape from before transfer staging)."""
     if files is None:
         files = {} if is_dir else {name: fake_identity()}
-    record_id = uuid.uuid4().hex
-    persist.ownership_put(name, {
-        "id": record_id,
+    return {
+        "id": uuid.uuid4().hex,
         "claimed_at": 0.0,
         "is_dir": is_dir,
         "complete": True,
         "files": dict(files),
         "extracted": {},
         "absent_since": None,
-    })
-    return record_id
+    }
+
+
+def seed_owned(persist, name: str, is_dir: bool = False, files: Optional[Dict[str, dict]] = None) -> str:
+    """
+    Store a complete ownership record for name through persist.ownership_put.
+
+    The record has the shape of a published staged transfer: phase
+    "published", no pending files and no held reason.
+
+    files defaults to one identity under the root name for a file root and to
+    no files for a directory root. The record passes the store's own
+    validation (ownership_put raises ValueError otherwise). Returns its id.
+    """
+    record = _legacy_complete_record(name, is_dir, files)
+    record.update({"phase": "published", "pending_files": {}, "held_reason": None})
+    persist.ownership_put(name, record)
+    return record["id"]
+
+
+def seed_legacy_owned(persist, name: str, is_dir: bool = False, files: Optional[Dict[str, dict]] = None) -> str:
+    """
+    Store a complete record from before transfer staging (no staging keys).
+
+    For tests about how such a record is treated after the upgrade; files
+    defaults as for seed_owned. Returns its id.
+    """
+    record = _legacy_complete_record(name, is_dir, files)
+    persist.ownership_put(name, record)
+    return record["id"]
 
 
 def install_disk_mirror(testcase) -> None:
