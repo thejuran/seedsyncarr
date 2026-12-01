@@ -279,7 +279,7 @@ class ModelPipeline:
         staged = self._ownership.staged_view() if self._staging_active() else None
         if active_scan is not None and not active_scan.failed:
             active_files = active_scan.files
-            if staged is not None:
+            if staged is not None and any(r.phase in _STAGED_TRANSFER_PHASES for r in staged.values()):
                 # Staged files never reach set_local_files or
                 # set_active_files: through those inputs a finished but
                 # unpublished transfer would be built as Downloaded.

@@ -279,9 +279,11 @@ class TestStagedPublishFlow(_StagedCase):
         self.assertEqual(DOWNLOADED, self._state(PACK))
         self._place("Pack/v.mkv", 40)
         self._cycle()
-        self._import("e1.mkv")
+        # Both video files imported: only ownership can hold the folder back.
+        self._import("e1.mkv", "v.mkv")
         self._fire(PACK)
         self.mock_file_op_manager.delete_local.assert_not_called()
+        self.assertTrue(any("v.mkv" in m for m in self._skips(PACK)), self._skips(PACK))
 
         result = ExtractCompletedResult(datetime.now(), PACK, True)
         result.outputs = [self._ident("Pack/v.mkv")]
@@ -295,7 +297,7 @@ class TestStagedPublishFlow(_StagedCase):
             self.mock_file_op_manager.pop_completed_extractions.return_value = []
         self.assertIn("v.mkv", self._record(PACK)["extracted"])
         self._cycle()
-        self._import("e1.mkv")
+        self._import("e1.mkv", "v.mkv")
         self._fire(PACK)
         self._assert_deleted_once(PACK)
 
@@ -387,7 +389,16 @@ class TestStagedPublishFlow(_StagedCase):
         self._place(MOVIE, 10)
         self._cycle()
         self._import(MOVIE)
-        for _ in range(5):
+        for _ in range(3):
+            self._cycle()
+            self.assertNotIn(MOVIE, self.persist.downloaded_file_names)
+            self.assertFalse(self.controller.is_file_downloaded(MOVIE))
+        # The same with the import already on record (the import-evidence
+        # rule of the model pipeline).
+        self.persist.imported_file_names.add(MOVIE)
+        for size in (5, 6):
+            # The partial grows, so the model is rebuilt in this cycle.
+            self._stage_partial(MOVIE, MOVIE, size)
             self._cycle()
             self.assertNotIn(MOVIE, self.persist.downloaded_file_names)
             self.assertFalse(self.controller.is_file_downloaded(MOVIE))
@@ -410,6 +421,12 @@ class TestStagedPublishFlow(_StagedCase):
         self._cycle()
         self._import(MOVIE)
         for _ in range(3):
+            self._cycle()
+            self.assertNotIn(MOVIE, self.persist.downloaded_file_names)
+        self.persist.imported_file_names.add(MOVIE)
+        for size in (9, 10):
+            # The copy changes, so the model is rebuilt in this cycle.
+            self._place(MOVIE, size)
             self._cycle()
             self.assertNotIn(MOVIE, self.persist.downloaded_file_names)
 
@@ -451,14 +468,17 @@ class TestStagedSnapshots(_StagedCase):
     def test_stale_active_snapshot_dropped_when_job_ends(self):
         """C8: an active snapshot never outlives its transfer."""
         self._movie(staged=4, job=True)
-        # Stamped later than any staged scan of the next cycles.
-        future = ScannerResult(timestamp=self._clock + timedelta(seconds=30), files=[SystemFile(MOVIE, 4, False)])
-        self._cycle(active_scan=future)
+        self._cycle(active_scan={MOVIE: 4}, staged_scan=False)
+        active_at = self._clock
         self.assertEqual(4, self._row(MOVIE).local_size)
         self._stage(MOVIE, 10)
         self._jobs()
         forced = self.mock_scan_manager.force_local_scan.call_count
-        self._cycle()
+        # The staged listing of the full file comes from a scan that started
+        # before the active snapshot; only the end of the job retires the
+        # snapshot.
+        older = ScannerResult(timestamp=active_at - timedelta(milliseconds=500), files=self._scan_staged())
+        self._cycle(staged_scan=older)
         self.assertEqual(10, self._fed(MOVIE).file.size)
         self.assertEqual(DOWNLOADING, self._state(MOVIE))
         self.assertGreater(self.mock_scan_manager.force_local_scan.call_count, forced)

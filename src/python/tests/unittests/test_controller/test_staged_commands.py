@@ -530,6 +530,10 @@ class TestQueuePublishUnavailable(BaseStagedCommandTestCase):
         self.assertEqual("Show", self.mock_lftp_manager.queue.call_args.args[0])
 
     def test_publish_status_unknown_does_not_refuse_before_the_switch(self):
+        # The controller checks support at startup when the downloads folder
+        # exists; put the status back to unknown (the state of a run started
+        # without the folder) to pin the queue command's answer for it.
+        self._own()._safe_publish_status = "unknown"
         self.assertEqual("unknown", self._own().safe_publish_status)
         self._remote_root("Show")
         callback = self._queue("Show")

@@ -21,6 +21,10 @@ class SystemFile:
         self.__children = []
 
     def __eq__(self, other):
+        # Compared with anything else (None included, as in a staged entry
+        # without a snapshot) the answer is "not equal", not an error.
+        if not isinstance(other, SystemFile):
+            return NotImplemented
         return self.__dict__ == other.__dict__
 
     def __repr__(self):
