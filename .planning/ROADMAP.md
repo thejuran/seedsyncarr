@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 16/24 plans executed
+**Plans:** 18/24 plans executed
 
 Plans:
 **Wave 1**
@@ -209,8 +209,8 @@ Plans:
 
 **Wave 7** *(blocked on Wave 6 completion)*
 
-- [ ] 131.1-17-PLAN.md — Shared test fixtures and every other test module that builds a controller or queues migrated to staging (inventory of every site); nothing parked
-- [ ] 131.1-22-PLAN.md — SECURITY.md residual 1 rewritten to what the code does and the owner-accepted remainder (D-53); the app-user trust boundary as its own note (D-54); residual 2 kept separate; README, configuration reference and draft 1.8.2 release notes (finish transfers before upgrading; behaviour changes)
+- [x] 131.1-17-PLAN.md — Shared test fixtures and every other test module that builds a controller or queues migrated to staging (inventory of every site); nothing parked
+- [x] 131.1-22-PLAN.md — SECURITY.md residual 1 rewritten to what the code does and the owner-accepted remainder (D-53); the app-user trust boundary as its own note (D-54); residual 2 kept separate; README, configuration reference and draft 1.8.2 release notes (finish transfers before upgrading; behaviour changes)
 
 **Wave 8** *(blocked on Wave 7 completion)*
 
