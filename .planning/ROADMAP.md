@@ -257,7 +257,7 @@ Plans:
 
 **Wave 18** *(gap closure; blocked on Wave 17 completion)*
 
-- [ ] 131.1-32-PLAN.md — Gate for plan 131.1-31: mutation checks M26 to M37 that show each test of the WR-01 fix is needed, the full local suite and ruff on its result, the validation record, and UAT items 2 and 3
+- [ ] 131.1-32-PLAN.md — Gate for plan 131.1-31: mutation checks M26 to M38 that show each test of the WR-01 fix is needed, the full local suite and ruff on its result, the validation record, and UAT items 2 and 3
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
