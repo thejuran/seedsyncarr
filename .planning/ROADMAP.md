@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 21/24 plans executed
+**Plans:** 22/24 plans executed
 
 Plans:
 **Wave 1**
@@ -223,7 +223,7 @@ Plans:
 
 **Wave 10** *(blocked on Wave 9 completion)*
 
-- [ ] 131.1-21-PLAN.md — Auto-delete gate scenarios restated for staging (no skips left); normal, resumed and extracted releases still pruned, with the real model builder
+- [x] 131.1-21-PLAN.md — Auto-delete gate scenarios restated for staging (no skips left); normal, resumed and extracted releases still pruned, with the real model builder
 
 **Wave 11** *(blocked on Wave 10 completion)*
 
