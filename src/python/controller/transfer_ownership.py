@@ -2,18 +2,20 @@
 Transfer ownership: which local files SeedSyncarr itself transferred.
 
 An ownership record says that SeedSyncarr started a transfer of one root
-(a top-level file or folder of the downloads folder) into a destination that
-was empty on disk, and, once the transfer is verified complete, which files
-it wrote and what their on-disk identity (size, mtime_ns, inode, device) was
-at that moment. Automatic pruning may only ever delete files covered by such
-a record.
+(a top-level file or folder of the downloads folder) while nothing occupied
+that name in the downloads folder, into a private staging folder of its own
+(<downloads>/.seedsyncarr-transferring/<record id>/), and, once the staged
+release has been published into the downloads folder, which files it wrote
+and what their on-disk identity (size, mtime_ns, inode, device) was at that
+moment. Automatic pruning may only ever delete files covered by such a
+record.
 
-The claim made at transfer start is the only creator of records. A
-completion, an extraction result, an import event, a name/size match or the
-legacy "downloaded" list never creates or recreates one. A claim on a
-destination that already holds content keeps an existing record (a resume of
-SeedSyncarr's own transfer) and creates none otherwise (content placed by
-hand, by another tool or by an older version is never owned).
+The claim made at transfer start is the only creator of records, and
+publication is the only way a record becomes complete. An extraction result,
+an import event, a name/size match, a file found in the downloads folder or
+the legacy "downloaded" list never creates, completes or recreates one. A
+claim is refused while anything occupies the destination name, so content
+placed by hand, by another tool or by an older version is never owned.
 
 Records live only in ControllerPersist (its ownership_* methods). This class
 keeps a few small, bounded in-memory structures under its own lock.
@@ -148,6 +150,11 @@ class ClaimResult(enum.Enum):
 class TransferOwnership:
     """
     Single writer of transfer ownership records.
+
+    A record is claimed for an absent destination and a private staging
+    folder, and completed only by the publication of its staged release
+    (begin_publication, complete_publication and confirm_completion, driven
+    by the StagedPublisher).
 
     In-memory state, all guarded by self._lock (a leaf), each bounded:
     - _fresh_claims: name -> monotonic time of the FRESH claim; emptied by
@@ -470,70 +477,90 @@ class TransferOwnership:
 
     def claim(self, name: str, is_dir: bool) -> ClaimResult:
         """
-        Claim ownership of a transfer that is about to start.
+        Claim ownership of a transfer that is about to start in its own staging folder.
+
+        RESUMED when name has a record in phase transferring: the transfer
+        continues into the same staging folder under the same id, whatever
+        is in the downloads folder (the queue command has already refused a
+        destination collision). FRESH when there is no record or the record
+        is published, unverified or from before staging, and nothing occupies
+        the destination: the new record (a new id, phase transferring, no
+        pending identities, no held reason) replaces the old one (D-16).
+        UNOWNED, with no record made, when the name is unsafe, no downloads
+        folder is configured, the destination is occupied, the record is in
+        phase publishing, or no state-file writer is configured.
 
         Called by the controller thread inside the root reservation. Writes
         the record to the persist store only; the caller saves the state file
-        with persist_now(). Never calls the persist callback.
+        with persist_now() and then creates the staging folder with
+        ensure_staging_dir(). Never calls the persist callback and never
+        touches the disk except to probe the destination.
         """
         if not self._safe_name(name):
             self.logger.debug("Ownership claim refused for an unsafe root name")
             return ClaimResult.UNOWNED
-        # The same probe decides voiding, so a transfer queued again after its
-        # claim was voided over an empty folder makes a fresh claim; a folder
-        # that could not be checked to the end never gets one. Pruning later
-        # still requires every file in the folder to be in the record, so an
-        # empty leftover that is still there blocks it.
-        if self._destination_is_empty(name, is_dir):
-            if self._persist_callback is None:
-                # A record that can never reach the state file must not exist
-                # in memory either (D-01).
-                old_id = self._persist.ownership_id(name)
-                self._persist.ownership_remove(name)
-                with self._lock:
-                    self._forget_locked(name, old_id, keep_logs=True)
-                self._log_changed(
-                    name, "claim",
-                    "Ownership of '{}' not recorded: no state-file writer is configured; it will not be "
-                    "pruned automatically".format(sanitize_log_value(name)),
-                    level="warning")
-                return ClaimResult.UNOWNED
-            # The cutoff for import events is the moment the claim was
-            # created; reading the clock later, after the save and the lftp
-            # submission, would make a legitimate import that arrives during
-            # the submission look older than the claim.
-            claimed_mono = time.monotonic()
-            record = {
-                "id": uuid.uuid4().hex,
-                "claimed_at": time.time(),
-                "is_dir": bool(is_dir),
-                "complete": False,
-                "files": {},
-                "extracted": {},
-                "absent_since": None,
-            }
-            old_id = self._persist.ownership_id(name)
-            self._persist.ownership_put(name, record)
-            with self._lock:
-                self._forget_locked(name, old_id)
-                self._fresh_claims[name] = claimed_mono
-            self.logger.debug("Ownership of '{}' claimed for a new transfer".format(sanitize_log_value(name)))
-            return ClaimResult.FRESH
-        if self._persist.ownership_id(name) is not None:
+        phase = self._persist.ownership_phase(name)
+        if phase == "transferring":
             with self._lock:
                 self._fresh_claims.pop(name, None)
             return ClaimResult.RESUMED
+        if phase == "publishing":
+            self.logger.debug("Ownership claim refused for '{}': its release is being published".format(
+                sanitize_log_value(name)))
+            return ClaimResult.UNOWNED
+        if self._local_path() is None or self.destination_collision(name):
+            with self._lock:
+                self._fresh_claims.pop(name, None)
+            self._log_changed(
+                name, "claim",
+                "Transfer of '{}' not claimed: something already exists under its name in the downloads "
+                "folder".format(sanitize_log_value(name)))
+            return ClaimResult.UNOWNED
+        if self._persist_callback is None:
+            # A record that can never reach the state file must not exist
+            # in memory either (D-01).
+            old_id = self._persist.ownership_id(name)
+            self._persist.ownership_remove(name)
+            with self._lock:
+                self._forget_locked(name, old_id, keep_logs=True)
+            self._log_changed(
+                name, "claim",
+                "Ownership of '{}' not recorded: no state-file writer is configured; the transfer is not "
+                "started".format(sanitize_log_value(name)),
+                level="warning")
+            return ClaimResult.UNOWNED
+        # The cutoff for import events is the moment the claim was created;
+        # reading the clock later, after the save and the lftp submission,
+        # would make a legitimate import that arrives during the submission
+        # look older than the claim.
+        claimed_mono = time.monotonic()
+        record = {
+            "id": uuid.uuid4().hex,
+            "claimed_at": time.time(),
+            "is_dir": bool(is_dir),
+            "complete": False,
+            "files": {},
+            "extracted": {},
+            "absent_since": None,
+            "phase": "transferring",
+            "pending_files": {},
+            "held_reason": None,
+        }
+        old_id = self._persist.ownership_id(name)
+        self._persist.ownership_put(name, record)
         with self._lock:
-            self._fresh_claims.pop(name, None)
-        self._log_changed(
-            name, "claim",
-            "Transfer of '{}' continues content that has no SeedSyncarr ownership record; it will not be "
-            "pruned automatically".format(sanitize_log_value(name)))
-        return ClaimResult.UNOWNED
+            self._forget_locked(name, old_id)
+            self._fresh_claims[name] = claimed_mono
+        self.logger.debug("Ownership of '{}' claimed for a new staged transfer".format(sanitize_log_value(name)))
+        return ClaimResult.FRESH
 
     def rollback_claim(self, name: str) -> bool:
         """
         Withdraw the latest claim for name if it was FRESH and is still incomplete.
+
+        The record's staging folder is removed as well when it is empty
+        (rmdir relative to the verified staging root, nothing recursive); a
+        folder that holds anything is left in place.
 
         :return: True when the record was removed
         """
@@ -548,6 +575,8 @@ class TransferOwnership:
             return False
         with self._lock:
             self._forget_locked(name, record_id)
+        if self.valid_record_id(record_id):
+            self._remove_vacant_record_dir(name, record_id)
         self.logger.warning(
             "Ownership of '{}' withdrawn: the transfer could not be queued".format(sanitize_log_value(name)))
         return True
@@ -875,6 +904,10 @@ class TransferOwnership:
         record_id = self._staging_id(name)
         if record_id is None:
             return False
+        return self._remove_vacant_record_dir(name, record_id)
+
+    def _remove_vacant_record_dir(self, name: str, record_id: str) -> bool:
+        """remove_vacant_staging_dir for a record id that is already validated (its record may be gone)."""
         dl_fd, root_fd, problem = self._open_staging_root_quietly()
         try:
             if problem == "missing":

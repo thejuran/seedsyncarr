@@ -46,7 +46,7 @@ class CommandProcessor:
     to act on a transfer whose state has not yet been observed (XFER-02).
 
     Construction: All manager instances (lftp_manager, file_op_manager, persist,
-    ownership) are constructed in Controller.__init__ and injected here
+    ownership, publisher) are constructed in Controller.__init__ and injected here
     already-built.
     CommandProcessor constructs none of them (D-05: mock.patch binding must
     resolve against controller.controller, not this module).
@@ -59,7 +59,8 @@ class CommandProcessor:
                  logger,
                  root_reservations,
                  completion_gate,
-                 ownership):
+                 ownership,
+                 publisher=None):
         """
         Create the command processor.
 
@@ -73,6 +74,10 @@ class CommandProcessor:
                 inside the root reservation before every queue submission
             ownership: TransferOwnership, already constructed; the only creator
                 of ownership records
+            publisher: StagedPublisher, already constructed; its support check
+                must have passed before a transfer is started. Without one,
+                safe publication counts as not available and no transfer
+                starts.
         """
         self.__lftp_manager = lftp_manager
         self.__file_op_manager = file_op_manager
@@ -80,6 +85,7 @@ class CommandProcessor:
         self.__root_reservations = root_reservations
         self.__completion_gate = completion_gate
         self.__ownership = ownership
+        self.__publisher = publisher
         self.__on_transfer_submitted = None
         self.logger = logger.getChild("CommandProcessor")
 
@@ -141,6 +147,13 @@ class CommandProcessor:
         """
         return file.name in self.__lftp_manager.submitted_unobserved_file_names()
 
+    def _restore_import_marks(self, name: str, was_imported: bool, saved_children) -> None:
+        """Put back the import marks a withdrawn fresh claim cleared."""
+        if was_imported:
+            self.__persist.imported_file_names.add(name)
+        if saved_children is not None:
+            self.__persist.imported_children[name] = saved_children
+
     def _handle_queue(self, file: ModelFile, command) -> Tuple[bool, Optional[str], Optional[int]]:
         """
         Handle QUEUE command action.
@@ -156,6 +169,20 @@ class CommandProcessor:
         - USER: an explicit re-download; clear all tracking that would
           suppress or misrepresent the fresh lifecycle (stopped, downloaded,
           imported, per-child imports).
+
+        Inside the root reservation, in this order (D-50, D-41):
+        - safe publication must be available (the publisher's rate-limited
+          re-check runs when it is not): otherwise 503 for USER, a skip
+          logged once for AUTO; nothing is claimed or created;
+        - a release being published is refused with 409 (AUTO: skipped);
+        - anything at the destination name in the downloads folder refuses
+          the start: 409 for USER, a skip logged once for AUTO, and a
+          collision marker so the row shows Held;
+        - the completion gate;
+        - the claim, the save of a fresh record, the creation and
+          verification of the transfer's private staging folder, and only
+          then lftp, with that folder as the job's target. An unowned claim
+          or an unusable staging folder never reaches lftp (500 for USER).
 
         Completion gate (both origins, inside the root reservation): a held
         root is skipped quietly for AUTO and refused with 428 for USER unless
@@ -199,12 +226,13 @@ class CommandProcessor:
             ), 409
 
         with reservation:
-            # While a support check or a move has shown that finished
-            # downloads cannot be safely moved into the downloads folder, no
-            # new transfer starts. Nothing is claimed and nothing is asked of
-            # lftp, so the item stays retryable. "unknown" (not yet checked)
-            # is not refused here.
-            if self.__ownership.safe_publish_status == "unavailable":
+            # Safe publication is a precondition of every start (D-50): a
+            # status that is not "available" (not checked yet, or a check or
+            # a move failed) is checked again here, at most every 30 seconds.
+            # Without a passed check nothing is claimed, no folder is created
+            # and nothing is asked of lftp, so the item stays retryable.
+            available = self.__publisher.ensure_probed() if self.__publisher is not None else False
+            if not available:
                 if is_auto:
                     self.__ownership.log_once(
                         file.name, "publish_unavailable",
@@ -213,6 +241,27 @@ class CommandProcessor:
                     return True, None, None
                 return False, ("New transfers are paused: finished downloads cannot be safely "
                                "moved into the downloads folder"), 503
+            # A release that is being moved into the downloads folder is not
+            # started again until the move has finished.
+            if self.__ownership.phase(file.name) == "publishing":
+                if is_auto:
+                    return True, None, None
+                return False, "File '{}' is being moved into the downloads folder; retry shortly".format(
+                    command.filename), 409
+            # Anything already at the destination name (a file, a folder, a
+            # link, an lftp leftover of an earlier version) is never adopted,
+            # resumed or overwritten (D-41, D-44): the start is refused and the
+            # marker shows the row as Held until the name is free again.
+            if self.__ownership.destination_collision(file.name):
+                self.__ownership.note_collision(file.name, file.is_dir)
+                if is_auto:
+                    self.__ownership.log_once(
+                        file.name, "collision",
+                        "Skipping auto-queue of '{}': already in the downloads folder".format(
+                            sanitize_log_value(file.name)))
+                    return True, None, None
+                return False, "{} already exists in the downloads folder; move or delete it to download again".format(
+                    command.filename), 409
             # Completion re-check at execution time, taken while the root is
             # reserved so no deletion can interleave between "proven" and
             # "submitted". verdict() never waits on an arr: while a fetch is in
@@ -242,14 +291,27 @@ class CommandProcessor:
                 # which a re-queue is admissible.
                 if not self._is_submitted_unobserved(file):
                     # The claim sits inside the reservation so no deletion can
-                    # interleave between "destination is empty" and the
-                    # submission. The record is in the state file before lftp
-                    # is told to transfer, so a crash can at worst leave a
-                    # record without a transfer (voided at the next startup or
-                    # by the abandoned-claim check) or lose nothing; a record
-                    # is never created after the fact.
+                    # interleave between the collision check and the
+                    # submission. The record is in the state file before its
+                    # staging folder is made and before lftp is told to
+                    # transfer, so a crash can at worst leave a record whose
+                    # staging folder is empty or absent (ended by startup
+                    # recovery or the idle rule) and never a transfer without
+                    # a record.
                     claim = self.__ownership.claim(file.name, file.is_dir)
+                    if claim == ClaimResult.UNOWNED:
+                        # A transfer SeedSyncarr cannot own is not started:
+                        # lftp would write it nowhere SeedSyncarr controls.
+                        if is_auto:
+                            self.__ownership.log_once(
+                                file.name, "unowned",
+                                "Skipping auto-queue of '{}': its transfer could not be started".format(
+                                    sanitize_log_value(file.name)))
+                            return True, None, None
+                        return False, "Transfer of '{}' could not be started".format(command.filename), 500
                     fresh = claim == ClaimResult.FRESH
+                    was_imported = False
+                    saved_children = None
                     if fresh:
                         # Import confirmations from an earlier lifecycle must
                         # not carry over to a new transfer (AUTO and USER
@@ -266,10 +328,7 @@ class CommandProcessor:
                             # to the stopped or downloaded lists and nothing is
                             # asked of lftp, so the item stays retryable.
                             self.__ownership.rollback_claim(file.name)
-                            if was_imported:
-                                self.__persist.imported_file_names.add(file.name)
-                            if saved_children is not None:
-                                self.__persist.imported_children[file.name] = saved_children
+                            self._restore_import_marks(file.name, was_imported, saved_children)
                             self.logger.warning(
                                 "Transfer of '{}' not started: its ownership record could not be saved".format(
                                     sanitize_log_value(file.name)
@@ -278,21 +337,37 @@ class CommandProcessor:
                             return False, "Could not save the ownership record for '{}'; transfer not started".format(
                                 command.filename
                             ), 500
+                    # Created when absent and verified through the descriptor
+                    # chain immediately before lftp is asked, on every queue,
+                    # fresh or resumed (D-53). lftp then writes by path name;
+                    # a swap of the folder after this check is detected at
+                    # publication, which verifies the chain again (D-54).
+                    staging_dir = self.__ownership.ensure_staging_dir(file.name)
+                    if staging_dir is None:
+                        if fresh:
+                            self.__ownership.rollback_claim(file.name)
+                            self.__ownership.persist_now()
+                            self._restore_import_marks(file.name, was_imported, saved_children)
+                        self.logger.warning(
+                            "Transfer of '{}' not started: its staging folder cannot be used".format(
+                                sanitize_log_value(file.name)
+                            )
+                        )
+                        return False, "Transfer of '{}' could not be started".format(command.filename), 500
                     try:
-                        self.__lftp_manager.queue(file.name, file.is_dir)
+                        self.__lftp_manager.queue(file.name, file.is_dir, staging_dir)
                     except Exception:
                         if fresh:
                             # The in-memory record is gone whether or not this
-                            # withdrawal is saved. If the save fails,
+                            # withdrawal is saved, and its empty staging folder
+                            # is removed with it. If the save fails,
                             # persist_now has logged it and every later save
                             # writes the state without the record; if the
-                            # process dies first, the incomplete record a
-                            # restart loads has an empty destination and is
-                            # voided by void_abandoned_at_startup before any
-                            # command runs. A same-named copy placed by hand
-                            # while the app was down remains an accepted
-                            # residual. The cleared import marks stay cleared:
-                            # they belonged to a copy that no longer exists.
+                            # process dies first, startup recovery finds the
+                            # record with an empty or absent staging folder
+                            # and ends it before any command runs. The cleared
+                            # import marks stay cleared: they belonged to a
+                            # copy that no longer exists.
                             self.__ownership.rollback_claim(file.name)
                             self.__ownership.persist_now()
                         raise
