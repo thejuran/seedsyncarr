@@ -21,17 +21,32 @@ the transfer. No such record exists for anything downloaded before the upgrade,
 so those files stay until you remove them. The same message is written once to
 the app log at the first start after the upgrade. (PRUNE-04, PRUNE-05)
 
+**Finish active transfers before upgrading.** From this release, downloads are
+written to a hidden staging folder and moved into the downloads folder when
+complete. A transfer that is half-finished in the downloads folder when you
+upgrade is not resumed, adopted or deleted: SeedSyncarr shows it as already in
+the downloads folder and will not download over it. Inspect it, then move it
+aside or delete it and queue the download again. The same advice is written
+once to the app log at the first start after the upgrade. (STAGE-06)
+
 - Downgrading to 1.8.1 or earlier discards the new ownership records. The
   older version then prunes by its old rule again, and after upgrading once
-  more every release already on disk counts as pre-upgrade.
+  more every release already on disk counts as pre-upgrade. After a downgrade,
+  the folder `.seedsyncarr-transferring` in the downloads folder is shown as an
+  ordinary item by the older version; staged copies in it can be removed by
+  hand.
 
 ### Security
 
 - Post-Import Pruning now deletes a local release only when SeedSyncarr holds
-  its own ownership record for it, written before the transfer started into an
-  empty destination, and the transfer was verified complete. An import
-  webhook, a name and size match, or the old "downloaded" list never
-  authorizes a deletion on its own. (PRUNE-01, PRUNE-02, PRUNE-03, PRUNE-04)
+  its own ownership record for it. The record is written before the transfer
+  starts; the transfer is written to a private staging folder and moved into
+  the downloads folder by SeedSyncarr in one move that never replaces an
+  existing item, with the identity of each of its own staged files saved before
+  that move. An import webhook, a name and size match, or the old "downloaded"
+  list never authorizes a deletion on its own. (PRUNE-01, PRUNE-02, PRUNE-03,
+  PRUNE-04)
+- A file placed in the downloads folder by hand or by another tool, at any time, is never recorded as transferred, so it is not pruned, within the limits described in SECURITY.md (residual risk 1, the trust-boundary note for accounts that can write to the downloads folder, and residual risk 2). An existing item with the same name as a release is never overwritten or merged into. (PRUNE-02, STAGE-01, STAGE-04)
 - A release folder is pruned only when every file in it is one SeedSyncarr
   transferred or extracted and is unchanged since. A folder holding any other
   file, such as subtitles added by another tool or metadata files
@@ -48,9 +63,20 @@ the app log at the first start after the upgrade. (PRUNE-04, PRUNE-05)
   state file (for example a full or read-only config volume); the command
   fails and the log says why. Nothing is transferred or changed, and the item
   can be retried once the storage problem is fixed. (PRUNE-01)
-- A release folder that receives more files from a follow-up transfer after
-  its first transfer was verified complete is not pruned automatically and
-  needs manual cleanup; the log names the added file. (PRUNE-02)
+- A release appears in the downloads folder only when it is complete. A
+  multi-episode pack is imported by Sonarr only once the whole pack has
+  arrived. (STAGE-01)
+- Queuing a release while an earlier copy with the same name is still in the
+  downloads folder no longer resumes into that copy or adds files to it. The
+  release is held until the existing copy is moved or deleted, then finishes
+  by itself. (STAGE-04)
+- New Held state, listed under Errors with its reason and the staged size, and
+  a "Delete staged copy" action that removes only the staged data of that
+  item. (STAGE-05)
+- Staged data is kept until you delete it; it is never removed automatically.
+- If the downloads folder cannot do a safe move, new transfers are paused and a
+  notice is shown. (STAGE-01)
+- Stop and resume continue from the staged data. (STAGE-02)
 
 ## [1.8.1] - 2026-11-22
 
