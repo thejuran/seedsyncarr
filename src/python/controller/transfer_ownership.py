@@ -39,7 +39,7 @@ import stat
 import threading
 import time
 import uuid
-from typing import Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
+from typing import Collection, Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
 
 from common import sanitize_log_value, Constants
 from . import staged_publish
@@ -85,6 +85,8 @@ _CAUSE_ABANDONED_STARTUP = "transfer abandoned before writing anything (found at
 _CAUSE_LEFTOVER = "leftover lftp file next to the finished file"
 _CAUSE_NOTICE_DISMISSED = "unverified notice dismissed"
 _CAUSE_STAGED_DELETED = "staged copy deleted"
+_CAUSE_UNVERIFIED_GONE = "unverified copy is no longer in the downloads folder"
+_CAUSE_STAGING_VACANT_UNVERIFIED = "nothing staged; the copy in the downloads folder is not recorded"
 
 # Reasons a staged transfer can be held in phase transferring, each with the
 # fixed text logged when it is set (no path, no errno).
@@ -968,6 +970,146 @@ class TransferOwnership:
         self.logger.warning("Completion of '{}' was not saved; it stays pending".format(sanitize_log_value(name)))
         return True
 
+    # Recovery of a pending publication
+
+    def pending_matches_destination(self, name: str) -> bool:
+        """
+        True only when what is at the destination is exactly name's pending publication.
+
+        The record must be in phase publishing with pending identities. The
+        destination root must be a real folder for a folder record or a
+        regular file for a file record, never a symbolic link, and every
+        pending file must be a regular file reached without following any
+        link whose identity matches the recorded one (_identity_matches: the
+        device number only within the run that recorded it, D-23). Files at
+        the destination that are not pending are not looked at; they stay
+        unrecorded and block pruning later (D-04).
+
+        Folders are opened relative to their parent's descriptor without
+        following links; every descriptor is closed on every path. A
+        mismatch or any read error is False and logs one WARNING naming the
+        release and the kind of mismatch, never a path.
+        """
+        record = self._persist.ownership_get(name)
+        if record is None or record.get("phase") != "publishing" or not record.get("pending_files"):
+            return False
+        root = self._root_path(name)
+        if root is None:
+            return False
+        try:
+            problem = self._pending_problem(root, name, record)
+        except (OSError, ValueError) as e:
+            problem = "unreadable: " + type(e).__name__
+        if problem is None:
+            return True
+        self._log_changed(
+            name, "recover",
+            "The copy of '{}' in the downloads folder does not match its pending publication ({})".format(
+                sanitize_log_value(name), problem),
+            level="warning")
+        return False
+
+    def _pending_problem(self, root: str, name: str, record: dict) -> Optional[str]:
+        """The first reason the destination differs from the pending identities, or None. OSError propagates."""
+        pending = record["pending_files"]
+        st = os.lstat(root)
+        if stat.S_ISLNK(st.st_mode):
+            return "link"
+        if not record["is_dir"]:
+            if not stat.S_ISREG(st.st_mode):
+                return "type"
+            if set(pending) != {name}:
+                return "identity"
+            if not self._identity_matches(pending[name], self._identity_of(st), self._run_id):
+                return "identity"
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return "type"
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for rel, recorded in pending.items():
+                if not self._clean_rel(rel):
+                    return "identity"
+                problem = self._pending_file_problem(root_fd, rel.split("/"), recorded)
+                if problem is not None:
+                    return problem
+            return None
+        finally:
+            os.close(root_fd)
+
+    def _pending_file_problem(self, root_fd: int, parts: List[str], recorded: dict) -> Optional[str]:
+        """Compare one pending file below root_fd, resolving each folder by descriptor without following links."""
+        opened: List[int] = []
+        try:
+            fd = root_fd
+            for part in parts[:-1]:
+                try:
+                    st = os.lstat(part, dir_fd=fd)
+                except FileNotFoundError:
+                    return "missing"
+                if stat.S_ISLNK(st.st_mode):
+                    return "link"
+                if not stat.S_ISDIR(st.st_mode):
+                    return "type"
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                opened.append(fd)
+            try:
+                st = os.lstat(parts[-1], dir_fd=fd)
+            except FileNotFoundError:
+                return "missing"
+            if stat.S_ISLNK(st.st_mode):
+                return "link"
+            if not stat.S_ISREG(st.st_mode):
+                return "type"
+            if not self._identity_matches(recorded, self._identity_of(st), self._run_id):
+                return "identity"
+            return None
+        finally:
+            for fd in reversed(opened):
+                self._close_after_error(fd)
+
+    @staticmethod
+    def _identity_of(st: os.stat_result) -> dict:
+        return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino, "dev": st.st_dev}
+
+    def revert_lost_publication(self, name: str, held_reason: Optional[str]) -> bool:
+        """
+        Put a published record whose release is still in staging back to transferring.
+
+        Only for a record in phase published, and held_reason must be None or
+        "collision". The record is replaced in place (same id, is_dir and
+        claim fields; a replacement never evicts) by one that is not
+        complete and has no files, no extraction outputs and no pending
+        identities, so nothing at the destination is owned through it. The
+        normal validation then publishes the staged release again. Touches
+        no file and does not save; the caller saves.
+        """
+        if held_reason is not None and held_reason != "collision":
+            return False
+        record = self._persist.ownership_get(name)
+        if record is None or record.get("phase") != "published":
+            return False
+        record["complete"] = False
+        record["files"] = {}
+        record["extracted"] = {}
+        record["phase"] = "transferring"
+        record["pending_files"] = {}
+        record["held_reason"] = held_reason
+        try:
+            self._persist.ownership_put(name, record)
+        except ValueError as e:
+            self.logger.warning("Ownership record of '{}' could not be reverted: {}".format(
+                sanitize_log_value(name), type(e).__name__))
+            return False
+        with self._lock:
+            self._forget_locked(name, record["id"], keep_logs=True)
+        self._log_changed(
+            name, "recover",
+            "'{}' was recorded as moved into the downloads folder but is still in staging; it will be moved "
+            "again".format(sanitize_log_value(name)),
+            level="warning")
+        return True
+
     # Held and unverified
 
     def set_held(self, name: str, reason: str) -> bool:
@@ -1693,7 +1835,9 @@ class TransferOwnership:
                   local_listing_nonempty: bool,
                   in_flight: Optional[Set[str]],
                   now: float,
-                  absence_threshold: float) -> List[Tuple[str, str]]:
+                  absence_threshold: float,
+                  busy: Optional[Collection[str]] = None,
+                  fresh_published: Optional[Collection[str]] = None) -> List[Tuple[str, str]]:
         """
         Revoke and retire records whose files are gone or were never written;
         a folder that holds no bytes counts as never written.
@@ -1702,12 +1846,34 @@ class TransferOwnership:
         sits next to an lftp leftover on two consecutive checks while lftp has
         no job for it.
 
+        Records with a staging phase follow their own rules and never the
+        downloads-folder rules above:
+        - transferring: kept through any number of idle checks while its
+          staging folder holds anything, held or not, whether or not the
+          seedbox copy is still there. A staging folder that is absent or
+          empty on _ABANDONED_STRIKES consecutive checks (lftp status known
+          and no job for the name, the local scan successful, the name's root
+          reservation not held) ends the record: with something at the
+          destination it becomes an unverified notice, otherwise the empty
+          staging folder is removed and the record retired as abandoned.
+        - publishing: untouched here (resolved by the publisher).
+        - unverified: retired once its copy is absent from the downloads
+          folder on _ABANDONED_STRIKES consecutive checks with a successful
+          local scan; no file is touched.
+        - published: the existing steps, except that a name in
+          fresh_published is exempt from steps 2 and 4.
+
         :param present: every root name in the model to its local_size, None
                         when it has no local copy
         :param in_flight: root names lftp has a job for or that are
                           submitted-unobserved; None when lftp status was
                           unavailable this cycle
-        :return: The (name, cause) pairs retired
+        :param busy: root names whose root reservation is held right now
+        :param fresh_published: names of records published in this run for
+                                which no downloads-folder scan that started
+                                after the publication has been fed yet
+        :return: The (name, cause) pairs retired or turned into a notice;
+                 the caller saves when it is not empty
         """
         states = self._persist.ownership_states()
         ids = {name: self._persist.ownership_id(name) for name in states}
@@ -1719,12 +1885,44 @@ class TransferOwnership:
         local_folder_ok = local_scan_ok and self._local_folder_present()
         retired: List[Tuple[str, str]] = []
 
+        busy_names = frozenset(busy or ())
+        fresh_names = frozenset(fresh_published or ())
+
         for name, complete in states.items():
             record_id = ids.get(name)
             if record_id is None:
                 continue
             in_present = name in present
             local_size = present.get(name) if in_present else None
+
+            # Records with staged data, a pending publication or an
+            # unverified notice are never judged by the downloads folder:
+            # their bytes live in staging, so an empty or absent destination
+            # and a seedbox copy that is gone say nothing about them (RESEARCH
+            # Pitfalls 1 and 2). Steps 1, 1b, 2 and 4 do not apply to them.
+            phase = self._persist.ownership_phase(name)
+            if phase == "transferring":
+                outcome = self._staged_idle_check(name, record_id, in_flight, busy_names, local_folder_ok,
+                                                  previous_strikes, strikes)
+                if outcome is not None:
+                    retired.append((name, outcome))
+                continue
+            if phase == "unverified":
+                outcome = self._unverified_check(name, record_id, local_folder_ok, previous_strikes, strikes)
+                if outcome is not None:
+                    retired.append((name, outcome))
+                continue
+            if phase == "publishing":
+                continue
+            if phase == "published" and name in fresh_names:
+                # Until a downloads scan that started after the publication has
+                # been fed, a missing local size is not evidence that the
+                # published copy is gone: with another item in the downloads
+                # folder, step 2 would retire the record of a release in the
+                # very cycle it was published (PRUNE-07). The caller decides
+                # when the exemption ends; this method keeps no clock for it.
+                self._clear_absence(name, record_id)
+                continue
 
             record = self._persist.ownership_get(name) if not complete else None
             idle = (record is not None and in_flight is not None and name not in in_flight
@@ -1833,6 +2031,59 @@ class TransferOwnership:
             self._void_strikes = strikes
         return retired
 
+    def _destination_present(self, name: str) -> bool:
+        """True when anything is at name in the downloads folder; an error or an unusable name counts as present."""
+        path = self._root_path(name)
+        if path is None:
+            return True
+        try:
+            return self._lexists(path)
+        except (OSError, ValueError) as e:
+            self.logger.debug("Destination check of '{}' failed: {}".format(
+                sanitize_log_value(name), type(e).__name__))
+            return True
+
+    def _staged_idle_check(self, name: str, record_id: str, in_flight: Optional[Set[str]], busy: Collection[str],
+                           local_folder_ok: bool, previous_strikes: Dict[str, int],
+                           strikes: Dict[str, int]) -> Optional[str]:
+        """
+        The idle rule of a transferring record: the cause when it ended the record, else None.
+
+        A name whose root reservation is held does not count and resets its
+        strikes: a staged delete under way during a collision empties the
+        staging folder while a destination exists, and the reservation holder
+        finishes or fails that delete; this rule must not race it.
+        """
+        if in_flight is None or name in in_flight or name in busy or not local_folder_ok:
+            return None
+        if not self.staging_is_vacant(name):
+            return None
+        count = previous_strikes.get(record_id, 0) + 1
+        if count < _ABANDONED_STRIKES:
+            strikes[record_id] = count
+            return None
+        if self._destination_present(name):
+            if self.mark_unverified(name):
+                return _CAUSE_STAGING_VACANT_UNVERIFIED
+            return None
+        self.remove_vacant_staging_dir(name)
+        if self.retire(name, _CAUSE_ABANDONED):
+            return _CAUSE_ABANDONED
+        return None
+
+    def _unverified_check(self, name: str, record_id: str, local_folder_ok: bool,
+                          previous_strikes: Dict[str, int], strikes: Dict[str, int]) -> Optional[str]:
+        """Retire an unverified notice whose copy is gone from the downloads folder; touches no file."""
+        if not local_folder_ok or self._destination_present(name):
+            return None
+        count = previous_strikes.get(record_id, 0) + 1
+        if count < _ABANDONED_STRIKES:
+            strikes[record_id] = count
+            return None
+        if self.retire(name, _CAUSE_UNVERIFIED_GONE):
+            return _CAUSE_UNVERIFIED_GONE
+        return None
+
     def _clear_absence(self, name: str, record_id: str) -> None:
         """Clear absent_since for name and stop its absence count."""
         self._persist.ownership_set_absent_since(name, None)
@@ -1841,7 +2092,7 @@ class TransferOwnership:
 
     def void_abandoned_at_startup(self) -> List[str]:
         """
-        Void every incomplete record whose destination is empty on disk.
+        Void every incomplete record without a staging phase whose destination is empty on disk.
 
         lftp runs as a child of this process and starts with an empty queue,
         so at startup no transfer is in flight; an incomplete record with
@@ -1860,6 +2111,11 @@ class TransferOwnership:
             return []
         voided = []
         for name, complete in self._persist.ownership_states().items():
+            # Records with a staging phase are judged by
+            # StagedPublisher.recover_at_startup, never by what is or is not
+            # in the downloads folder.
+            if self._persist.ownership_phase(name) != "legacy":
+                continue
             if complete:
                 continue
             record = self._persist.ownership_get(name)
