@@ -3,13 +3,13 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: gaps_found
-stopped_at: "Phase 131.1 executed (24/24 plans); verification gaps_found — CR-01 blocks criterion 3 / STAGE-03; next /bm:plan-phase 131.1 --gaps"
-last_updated: "2026-12-01T03:45:00.000Z"
-last_activity: 2026-12-01 -- Phase 131.1 executed (24/24), verification gaps_found (1 blocking)
+stopped_at: "Phase 131.1 gap closure planned (plans 25-28, waves 13-14; plan check and Codex review pending); next /bm:execute-phase 131.1 --gaps-only"
+last_updated: "2026-12-01T03:53:36.000Z"
+last_activity: 2026-12-01 -- Phase 131.1 gap closure planned (plans 25-28)
 progress:
   total_phases: 6
   completed_phases: 1
-  total_plans: 45
+  total_plans: 49
   completed_plans: 21
   percent: 17
 ---
@@ -26,13 +26,15 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 131.1 (staging-based-transfer-ownership) — GAPS FOUND
-Plan: 24 of 24 executed
+Plan: 24 of 28 executed (gap-closure plans 25-28 planned, not executed)
 Status: Phase 131.1 executed 2026-12-01 on branch gsd/phase-131.1-staging-based-transfer-ownership (stacked on the unmerged Phase 131 branch). Local gates green (Python 3199 passed / 62 rar skips; ruff clean; Angular 760/760; Linux arm64 image 3287 passed). Code review: 1 blocker (CR-01), 6 warnings, SA-01..SA-04 set aside for owner ruling. Verification gaps_found 8/9: CR-01 confirmed by reproduction — a present-but-empty downloads folder (locked share / unmounted volume) retires every staged record at startup and after two idle checks; nothing deleted or wrongly pruned, but Held items, resume state and ownership of moved releases are lost. Verifier recommends folding WR-03 (staged scanner fatal on race/permission error) and WR-05 (every 409 shown as collision) into the gap plan.
-Last activity: 2026-12-01 -- Phase 131.1 executed (24/24), verification gaps_found (1 blocking)
+Last activity: 2026-12-01 -- Phase 131.1 gap closure planned (plans 25-28)
 
 ## Accumulated Context
 
 ### Roadmap Evolution
+
+- 2026-12-01: Phase 131.1 gap closure planned: plans 131.1-25..28 in waves 13-14 (25 CR-01: a missing staging folder means unknown, records kept at startup and across idle checks, D-21 on the idle rule; 26 WR-03 staged scanner no longer fatal on races or unreadable folders; 27 WR-05 queue refusal reason, collision message only for a real collision; 28 gate, SECURITY.md residuals 4 and 6, validation map). Open owner decision recorded in plan 28: refuse new transfers while the staging folder is missing and transfers are recorded in it. Nothing implemented.
 
 - 2026-12-01: Phase 131.1 executed: 24/24 plans in 12 waves; verification gaps_found (1 blocking: CR-01 empty-but-present downloads folder retires staged records, fails criterion 3 / STAGE-03). Open before tag: native amd64 PR CI (2 real-lftp tests overran 20 s only under qemu), e2e in PR CI, NAS checks, SA-03 0700 on /volume1, owner rulings SA-01/SA-02/SA-04.
 

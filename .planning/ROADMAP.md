@@ -57,7 +57,7 @@ Future milestone names and scope are below; their versions remain unassigned. Ea
 **CI gate (every phase):** full Python suite green AND whole-tree `ruff check src/python/` clean (CI runs ruff as a separate gate from pytest, so build-verify must run it on the whole tree, not just touched files); Python `fail_under` ≥ 88 holds; every targeted regression shown to fail before its fix and pass after.
 
 - [ ] **Phase 131: Prune Only Transferred Files** - Pruning needs SeedSyncarr's own durable transfer record; a webhook, the legacy downloaded list or a name/size match never authorizes deletion (19/21 plans executed, 2 superseded; plans 01–11 executed 2026-11-29; gap-closure plans 12–17 executed 2026-11-30; gap-closure plans 18 and 19 executed 2026-11-30 (folder form of SA-01 closed, owner decision D-28); plans 20 and 21 SUPERSEDED by owner decision D-30 and not executed, so the guarantee of owner decision D-29 stays open and is carried by Phase 131.1, which blocks the 1.8.2 tag; re-verification 2026-11-30 human_needed: Linux PR CI at HEAD and two carried owner rulings pending)
-- [ ] **Phase 131.1: Staging-based transfer ownership** (INSERTED) - Completion records only files SeedSyncarr wrote: transfers land in a private staging folder and SeedSyncarr publishes them into the downloads folder, recording identity at the move (owner decisions D-29, D-30); blocks the 1.8.2 tag (24/24 plans executed 2026-12-01; verification pending)
+- [ ] **Phase 131.1: Staging-based transfer ownership** (INSERTED) - Completion records only files SeedSyncarr wrote: transfers land in a private staging folder and SeedSyncarr publishes them into the downloads folder, recording identity at the move (owner decisions D-29, D-30); blocks the 1.8.2 tag (24/28 plans executed; plans 01–24 executed 2026-12-01; verification 2026-12-01 gaps_found: an empty-but-present downloads folder retires staged records (criterion 3); gap-closure plans 25–28 planned, not executed)
 - [ ] **Phase 132: Arr-Compatible Webhook Authentication** - Sonarr/Radarr can authenticate import webhooks with credentials they can send, alongside the existing body HMAC, with clear setup and rejection messages
 - [ ] **Phase 133: Startup Failure Visibility** - A web server that cannot start (for example port 8800 in use) says so in the app log and the app shuts down in an orderly way
 - [ ] **Phase 134: Release 1.8.2** - Release gate on the exact image digest, publication with the upgrade notice, and NAS production deploy pinned to that digest
@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 24/24 plans complete
+**Plans:** 24/28 plans executed (14 waves; 131.1-25 to 131.1-28 are gap closure, planned and not executed)
 
 Plans:
 **Wave 1**
@@ -232,6 +232,16 @@ Plans:
 **Wave 12** *(blocked on Wave 11 completion)*
 
 - [x] 131.1-24-PLAN.md — Phase gate: no skipped tests, all suites, lint and coverage, checks that each safety test fails without its fix, real-lftp tests on Linux, validation map and decision coverage (D-31 to D-54)
+
+**Wave 13** *(gap closure; blocked on Wave 12 completion)*
+
+- [ ] 131.1-25-PLAN.md — A missing staging folder means "unknown, keep everything": staged, Held and publishing records survive an empty-but-present downloads folder at startup and across idle checks; the empty-listing rule (D-21) reaches the idle rule (verification gap, criterion 3, blocking)
+- [ ] 131.1-26-PLAN.md — Staged scanner: a staging folder that vanishes or cannot be read is skipped and reported instead of stopping the service (review WR-03)
+- [ ] 131.1-27-PLAN.md — A refused queue says why: the "move or delete it" message only for a real collision, "try again in a moment" for a release that is being published or is busy (review WR-05)
+
+**Wave 14** *(gap closure; blocked on Wave 13 completion)*
+
+- [ ] 131.1-28-PLAN.md — Gap-closure gate: all suites on the merged result, checks that each fix is needed by its tests, SECURITY.md residuals 4 and 6 read again against the fixed code, validation map
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
