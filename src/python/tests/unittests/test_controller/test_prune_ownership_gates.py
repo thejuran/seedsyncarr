@@ -26,6 +26,7 @@ class also runs the real ModelBuilder.
 
 import os
 import shutil
+import tempfile
 import threading
 import unittest
 from collections import OrderedDict
@@ -36,11 +37,13 @@ from controller import Controller
 from controller.controller_persist import ControllerPersist
 from controller.model_builder import ModelBuilder
 from controller.scan import ScannerResult
-from model import Model, ModelFile
+from controller.staged_publish import BUSY, PUBLISHED, WAITING
+from model import ModelFile
 from lftp import LftpJobStatus
 from system import SystemFile, SystemScanner
 from tests.unittests.test_controller import test_prune_ownership as _scenarios
-from tests.unittests.test_controller.test_prune_ownership import BaseOwnershipScenarioTestCase, LEGACY_JSON
+from tests.unittests.test_controller.test_prune_ownership import (
+    COLLISION_ERROR, LEGACY_JSON, BaseOwnershipScenarioTestCase)
 
 DL = ModelFile.State.DOWNLOADED
 DEFAULT = ModelFile.State.DEFAULT
@@ -81,6 +84,7 @@ class GateScenarioBase(BaseOwnershipScenarioTestCase):
     _ident = _scenarios.TestOwnershipExtractionOutputs._ident
     _result = staticmethod(_scenarios.TestOwnershipExtractionOutputs._result)
     _deliver = _scenarios.TestOwnershipExtractionOutputs._deliver
+    _spy_publications = _scenarios.TestOwnershipCompletionAndLifecycle._spy_publications
 
     def setUp(self):
         super().setUp()
@@ -106,21 +110,42 @@ class GateScenarioBase(BaseOwnershipScenarioTestCase):
         self.mock_model_builder.has_changes.return_value = False
 
     def _owned_incomplete(self, name, is_dir, rel_files):
+        """Queue name and let lftp's work land in its staging folder: rel_files with 10 bytes each."""
         self._remote_root(name, is_dir=is_dir)
         self._shown[name] = self._view(name, is_dir, rel_files, state=DEFAULT, local=False)
         self._queue(name, AUTO)
         self.assertIsNotNone(self._record(name))
         self.assertFalse(self._record(name)["complete"])
         for rel in rel_files:
-            self._write(rel if not is_dir else name + "/" + rel)
+            self._stage(name, rel)
 
     def _owned_complete(self, name, is_dir=False, rel_files=None):
+        """An owned release that became complete through publication of its staged files."""
         rel_files = list(rel_files) if rel_files is not None else ([] if is_dir else [name])
         self._owned_incomplete(name, is_dir, rel_files)
         self._show(self._view(name, is_dir, rel_files))
         self._settle()
         self.assertTrue(self._record(name)["complete"])
+        self.assertEqual("published", self._own().phase(name))
         self.assertIn(name, self.persist.downloaded_file_names)
+        for rel in rel_files:
+            self.assertTrue(os.path.isfile(self._path(rel if not is_dir else name + "/" + rel)), rel)
+
+    def _stage_partial(self, name, rel, data=b"x" * 4):
+        """An lftp temp file for rel of name's release in its staging folder, as a stopped transfer leaves it."""
+        folder = self._staging(name)
+        if rel == name:
+            path = os.path.join(folder, name)
+        else:
+            path = os.path.join(folder, name, *rel.split("/"))
+        path += Constants.LFTP_TEMP_FILE_SUFFIX
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def _publisher(self):
+        return self.controller._Controller__publisher
 
     def _hand_placed(self, name="a.mkv"):
         self._write(name)
@@ -234,15 +259,18 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._assert_not_deleted(name + "/e1.mkv")
         self.assertEqual(_skip_line(name, "no SeedSyncarr ownership record"), self._skips(name)[0])
 
-    @unittest.skip("131.1 rebase pending")
     def test_inflight_at_upgrade_never_eligible(self):
-        """D-05: a pre-upgrade partial is resumed and finished, never made eligible."""
-        self._write("a.mkv.lftp", data=b"x" * 4)
+        """D-05: a pre-upgrade partial at the destination is never made eligible. It is a
+        destination collision: the queue is refused, no record is made and the partial is
+        left as it is; a copy the owner finishes by hand under that name is never pruned."""
+        partial = self._write("a.mkv.lftp", data=b"x" * 4)
         self._remote_root("a.mkv")
         self._shown["a.mkv"] = self._model_file("a.mkv", state=DEFAULT, local_size=None)
         self._queue("a.mkv", AUTO)
-        self.mock_lftp_manager.queue.assert_called()
+        self.mock_lftp_manager.queue.assert_not_called()
         self.assertIsNone(self._record("a.mkv"))
+        with open(partial, "rb") as f:
+            self.assertEqual(b"x" * 4, f.read())
         os.remove(self._path("a.mkv.lftp"))
         self._write("a.mkv")
         self._show(self._model_file("a.mkv"))
@@ -253,7 +281,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
 
     # --- owned items stay prunable -------------------------------------------
 
-    @unittest.skip("131.1 rebase pending")
     def test_owned_pruned_and_record_retired(self):
         """PRUNE-07 / D-14: an owned, verified, imported item is pruned and its record retired."""
         self._owned_complete("a.mkv")
@@ -263,7 +290,54 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._assert_deleted_once("a.mkv")
         self.assertIsNone(self._record("a.mkv"))
 
-    @unittest.skip("131.1 rebase pending")
+    def test_gate_published_release_deleted_once(self):
+        """D-04 / D-07 / D-19: a release that became complete through publication has the
+        record, a matching import and the delay, and every file in its folder is the one
+        published: it is deleted once and its record retired."""
+        self._owned_complete("Pack", True, ["e1.mkv", "e2.mkv"])
+        record = self._record("Pack")
+        self.assertEqual({"e1.mkv", "e2.mkv"}, set(record["files"]))
+        self.assertIsNone(self._own().record_reason("Pack"))
+        self.assertIsNone(self._own().content_reason("Pack"))
+        self.assertNotIn("Pack", self._pending())
+        self._import("e1.mkv", "e2.mkv")
+        self.assertIn("Pack", self._pending())
+        self._fire("Pack")
+        self._assert_deleted_once("Pack")
+        self.assertIsNone(self._record("Pack"))
+        self.assertEqual([], self._skips("Pack"))
+
+    def test_gate_staged_only_release_never_deleted(self):
+        """T-131.1-80: a release complete in its staging folder but not published (the
+        publication found the name reserved) is never deleted after an import: the
+        record is not complete, so the gate answers "transfer not verified complete"
+        and nothing in the downloads folder or the staging folder is touched."""
+        self._owned_incomplete("Pack", True, ["e1.mkv", "e2.mkv"])
+        staged = os.path.join(self._staging("Pack"), "Pack")
+        answers = self._spy_publications()
+        held = self.controller._Controller__root_reservations.acquire("Pack", "test")
+        self.assertIsNotNone(held)
+        try:
+            self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"]))
+            self._settle()
+        finally:
+            held.release()
+        self.assertIn(("Pack", BUSY), answers)
+        self.assertNotIn(("Pack", PUBLISHED), answers)
+        self.assertFalse(self._record("Pack")["complete"])
+        self.assertEqual("transferring", self._own().phase("Pack"))
+        self.assertFalse(os.path.lexists(self._path("Pack")))
+        self._import("e1.mkv", "e2.mkv")
+        self._fire("Pack")
+        self.mock_file_op_manager.delete_local.assert_not_called()
+        self.assertNotIn(("Pack", PUBLISHED), answers)
+        self.assertFalse(self._record("Pack")["complete"])
+        reasons = self._skips("Pack") + self._deferred("Pack")
+        self.assertEqual(1, len(reasons))
+        self.assertIn("transfer not verified complete", reasons[0])
+        for rel in ("e1.mkv", "e2.mkv"):
+            self.assertTrue(os.path.isfile(os.path.join(staged, rel)), rel)
+
     def test_owned_no_import_never_scheduled(self):
         """PRUNE-03: an owned item with no import is never scheduled."""
         self._owned_complete("a.mkv")
@@ -272,18 +346,18 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.assertNotIn("a.mkv", self._pending())
         self.mock_file_op_manager.delete_local.assert_not_called()
 
-    @unittest.skip("131.1 rebase pending")
     def test_owned_resume_after_restart_pruned(self):
-        """PRUNE-07: an interrupted owned transfer resumed after a restart is still pruned."""
+        """PRUNE-07: an interrupted owned transfer, its partial in the staging folder, resumed
+        after a restart keeps its record, is published and is still pruned."""
         self._owned_incomplete("a.mkv", False, [])
-        self._write("a.mkv", data=b"x" * 4)
+        self._stage_partial("a.mkv", "a.mkv")
         record_id = self._own().record_id("a.mkv")
         self._rebuild_controller(ControllerPersist.from_str(self.persist.to_str()))
         self.assertEqual(record_id, self._own().record_id("a.mkv"))
         self._remote_root("a.mkv")
         self._queue("a.mkv", AUTO)
         self.assertEqual(record_id, self._own().record_id("a.mkv"))
-        self._write("a.mkv")
+        self._stage("a.mkv", "a.mkv")
         self._show(self._model_file("a.mkv"))
         self._settle()
         self.assertTrue(self._record("a.mkv")["complete"])
@@ -295,7 +369,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         started = _scenarios._t(seconds)
         return {"remote_scan": self._scan(started=started), "local_scan": self._scan(started=started)}
 
-    @unittest.skip("131.1 rebase pending")
     def test_owned_pruned_completion_fresh_scan(self):
         """PRUNE-07: a finished transfer is sealed from scans that started after lftp let go,
         and is pruned after import."""
@@ -310,7 +383,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._fire("Pack")
         self._assert_deleted_once("Pack")
 
-    @unittest.skip("131.1 rebase pending")
     def test_owned_resume_completion_fresh_scan_pruned(self):
         """PRUNE-07: a stopped transfer really submitted again keeps its record, is sealed
         after its own release and is pruned after import."""
@@ -324,7 +396,7 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._set_clock(_scenarios._t(0))
         self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"], state=ModelFile.State.DOWNLOADING),
                    lftp_statuses=[self._job("Pack")])
-        self._write("Pack/e2.mkv")
+        self._stage("Pack", "e2.mkv")
         self._set_clock(_scenarios._t(1))
         self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"]))
         self._set_clock(_scenarios._t(2))
@@ -335,7 +407,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._fire("Pack")
         self._assert_deleted_once("Pack")
 
-    @unittest.skip("131.1 rebase pending")
     def test_owned_extracted_pruned(self):
         """PRUNE-07: an owned release SeedSyncarr extracted is still pruned."""
         self._owned_complete("Pack", True, ["a.rar", "e1.mkv"])
@@ -364,20 +435,24 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._fire("Pack")
         self._assert_not_deleted("Pack/e1.mkv", "Pack/e2.mkv")
 
-    @unittest.skip("131.1 rebase pending")
     def test_extra_file_subtitle_during_transfer_not_pruned(self):
-        """D-04: a subtitle another tool adds during the transfer is not owned."""
+        """D-04: a subtitle another tool adds is not owned. During the transfer the release
+        lives in its private staging folder, so the tool can only add to the folder once it is
+        published (a file it puts at the destination before that is a collision:
+        test_prune_ownership.py::TestStagedOwnershipRegressions::test_hand_placed_extra_file_mid_transfer_blocks_prune).
+        Only the staged files are recorded; the subtitle keeps the folder."""
         self._owned_incomplete("Pack", True, ["e1.mkv", "e2.mkv"])
-        self._write("Pack/e1.en.srt")
-        self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"], extra_local=["e1.en.srt"]))
+        self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"]))
         self._settle()
         self.assertTrue(self._record("Pack")["complete"])
+        self._write("Pack/e1.en.srt")
+        self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"], extra_local=["e1.en.srt"]))
+        self.assertEqual({"e1.mkv", "e2.mkv"}, set(self._record("Pack")["files"]))
         self._import("e1.mkv", "e2.mkv")
         self._fire("Pack")
         self._assert_not_deleted("Pack/e1.mkv", "Pack/e1.en.srt")
         self._assert_one_skip("Pack", "unowned content in the folder: e1.en.srt")
 
-    @unittest.skip("131.1 rebase pending")
     def test_extra_file_at_fire_terminal_not_rearmed(self):
         """A final ownership reason is a terminal skip: the Timer is not re-armed."""
         self._owned_complete("Pack", True, ["e1.mkv", "e2.mkv"])
@@ -389,7 +464,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.assertEqual([], self._deferred("Pack"))
         self._assert_one_skip("Pack", "unowned content in the folder: extra.nfo")
 
-    @unittest.skip("131.1 rebase pending")
     def test_metadata_ds_store_after_completion_not_pruned(self):
         """D-17: a metadata file written after completion leaves the folder in place."""
         self._owned_complete("Pack", True, ["e1.mkv", "e2.mkv"])
@@ -399,7 +473,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._assert_not_deleted("Pack/.DS_Store")
         self._assert_one_skip("Pack", "unowned content in the folder: .DS_Store")
 
-    @unittest.skip("131.1 rebase pending")
     def test_late_disk_file_unseen_by_scan_not_pruned(self):
         """D-17: a file no scan has seen yet is still found by the check on disk."""
         self._owned_complete("Pack", True, ["e1.mkv", "e2.mkv"])
@@ -409,7 +482,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._assert_not_deleted("Pack/late.mkv")
         self._assert_one_skip("Pack", "unowned content in the folder: late.mkv")
 
-    @unittest.skip("131.1 rebase pending")
     def test_identity_mismatch_same_size_new_mtime_not_pruned(self):
         """D-19: a file replaced under the same name and size is not the transferred file."""
         self._owned_complete("Pack", True, ["e1.mkv", "e2.mkv"])
@@ -425,7 +497,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.assertIn("content changed since transfer", skips[0])
         self.assertIn("e1.mkv", skips[0])
 
-    @unittest.skip("131.1 rebase pending")
     def test_ownership_skip_keeps_import_credits(self):
         """D-11: an ownership skip never discards the item's import credits."""
         self._owned_complete("Pack", True, ["e1.mkv", "e2.mkv"])
@@ -452,14 +523,14 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.assertIsNone(self._record("Pack"))
 
     def _complete_new_transfer(self):
-        self._write("Pack/e1.mkv")
-        self._write("Pack/e2.mkv")
+        """The re-grab's files land in its staging folder and are published."""
+        self._stage("Pack", "e1.mkv")
+        self._stage("Pack", "e2.mkv")
         self._show(self._view("Pack", True, ["e1.mkv", "e2.mkv"]))
         self._settle()
         self.assertTrue(self._record("Pack")["complete"])
         self.controller.process()
 
-    @unittest.skip("131.1 rebase pending")
     def test_regrab_old_import_does_not_arm(self):
         """D-16: an import from the earlier lifecycle does not arm deletion of a re-grab."""
         self._first_lifecycle_then_revoked()
@@ -471,7 +542,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._import("e1.mkv")
         self.assertIn("Pack", self._pending())
 
-    @unittest.skip("131.1 rebase pending")
     def test_stale_queued_import_ignored(self):
         """D-16: an import already waiting in the queue when the re-grab was claimed
         is ignored, because it was received before the claim."""
@@ -511,19 +581,21 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.assertTrue(any(("a.mkv", "a.mkv") in r for r in results))
         self.assertEqual([], [m for m in self._infos() if "received before the current transfer" in m])
 
-    @unittest.skip("131.1 rebase pending")
     def test_eviction_record_not_pruned(self):
         """D-15: an item whose record was evicted at the cap is not pruned, and its
-        DOWNLOADED state does not bring the record back."""
+        DOWNLOADED state does not bring the record back. Only published records are
+        evicted (a record with staged data never is), so the oldest published release
+        loses its record when a new transfer is claimed at the cap."""
         self._rebuild_controller(ControllerPersist(max_tracked_files=2))
-        for name in ("a.mkv", "b.mkv", "c.mkv"):
-            self._owned_incomplete(name, False, [])
+        self._owned_complete("a.mkv")
+        self._owned_complete("b.mkv")
+        self._owned_incomplete("c.mkv", False, [])
         evicted = [m for m in self._child_messages("warning") + self._messages("warning")
                    if "Evicted ownership record" in m]
         self.assertEqual(1, len(evicted))
         self.assertIn("a.mkv", evicted[0])
         self.assertIsNone(self._record("a.mkv"))
-        self._write("a.mkv")
+        self.assertTrue(os.path.isfile(self._path("a.mkv")))
         self._show(self._model_file("a.mkv"))
         self.assertIsNone(self._record("a.mkv"))
         self._import("a.mkv")
@@ -598,98 +670,139 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._show(self._model_file("a.mkv"))
         self._assert_hand_copy_kept()
 
-    @unittest.skip("131.1 rebase pending")
+    def _idle_fresh(self, cycles, **kwargs):
+        """Cycles with a.mkv shown downloaded and scans that started after any release mark."""
+        kwargs.setdefault("lftp_statuses", [])
+        for _ in range(cycles):
+            self._tick()
+            self._show(self._model_file("a.mkv"), remote_scan=self._scan_now(), local_scan=self._scan_now(),
+                       **kwargs)
+
+    @staticmethod
+    def _bytes(path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def _assert_hand_copy_never_owned(self):
+        """The copy at <downloads>/a.mkv is never recorded, published over or pruned, and a
+        later queue of the name is refused as a collision."""
+        hand = self._path("a.mkv")
+        data = self._bytes(hand)
+        ino = os.stat(hand).st_ino
+        record = self._record("a.mkv")
+        if record is not None:
+            self.assertFalse(record["complete"])
+            self.assertEqual({}, record["files"])
+            self.assertEqual("transferring", self._own().phase("a.mkv"))
+        self._import("a.mkv")
+        self._fire("a.mkv")
+        self._assert_not_deleted("a.mkv")
+        self.assertEqual(data, self._bytes(hand))
+        self.assertEqual(ino, os.stat(hand).st_ino)
+        submissions = self.mock_lftp_manager.queue.call_count
+        message = self._assert_failed(self._queue("a.mkv"), 409)
+        self.assertEqual(COLLISION_ERROR.format("a.mkv"), message)
+        self.assertEqual(submissions, self.mock_lftp_manager.queue.call_count)
+        record = self._record("a.mkv")
+        if record is not None:
+            self.assertFalse(record["complete"])
+            self.assertEqual({}, record["files"])
+
     def test_leftover_temp_empty_hand_placed_at_once_not_pruned(self):
         """SA-01: a stopped single-file transfer left an empty a.mkv.lftp and a copy
         was placed by hand under the final name before any idle check ran;
         before the fix the hand copy was marked complete on the next cycle and
-        deleted after the import."""
-        self._queued_single_file()
-        self._write("a.mkv.lftp", data=b"")
+        deleted after the import. Under staging the empty temp file is in the
+        staging folder, where it keeps the claim for a resume; the claim never
+        gains the hand copy at the destination."""
+        record_id = self._queued_single_file()
+        temp = self._stage_partial("a.mkv", "a.mkv", data=b"")
         self._write("a.mkv")
-        self._shown_downloaded()
-        self.assertIsNotNone(self._record("a.mkv"))
-        self.assertFalse(self._record("a.mkv")["complete"])
-        self._shown_downloaded()
-        self.assertIsNone(self._record("a.mkv"))
-        self._shown_downloaded()
-        self._assert_hand_copy_kept()
+        answers = self._spy_publications()
+        self._idle_fresh(3)
+        self.assertNotIn(("a.mkv", PUBLISHED), answers)
+        self.assertEqual(record_id, self._own().record_id("a.mkv"))
+        self.assertTrue(os.path.isfile(temp))
+        self._assert_hand_copy_never_owned()
 
-    @unittest.skip("131.1 rebase pending")
     def test_leftover_temp_partial_hand_placed_not_pruned(self):
         """SA-01: a stopped single-file transfer kept a partial a.mkv.lftp for a
         resume, then a copy was placed by hand under the final name while lftp
         had no job for it; before the fix the hand copy was marked complete
-        under the kept claim and deleted after the import."""
+        under the kept claim and deleted after the import. Under staging the
+        partial is in the staging folder and keeps its claim; the hand copy is
+        never recorded or pruned, and the partial is left as it was."""
         record_id = self._queued_single_file()
-        self._write("a.mkv.lftp", data=b"x" * 4)
-        self._idle(4, 4)
+        temp = self._stage_partial("a.mkv", "a.mkv")
+        self._idle(None, 4)
         self.assertEqual(record_id, self._own().record_id("a.mkv"))
         self._write("a.mkv")
-        self._shown_downloaded()
-        self.assertIsNotNone(self._record("a.mkv"))
-        self.assertFalse(self._record("a.mkv")["complete"])
-        self._shown_downloaded()
-        self.assertIsNone(self._record("a.mkv"))
-        self.assertEqual(1, len(self._leftover_warnings("a.mkv.lftp")))
-        self._shown_downloaded()
-        self._assert_hand_copy_kept()
-        self._queue("a.mkv", AUTO)
-        self.assertIsNone(self._record("a.mkv"))
+        answers = self._spy_publications()
+        self._idle_fresh(3)
+        self.assertNotIn(("a.mkv", PUBLISHED), answers)
+        self.assertEqual(record_id, self._own().record_id("a.mkv"))
+        self.assertEqual([], [m for m in self._messages("warning") if "left for you to clean up" in m])
+        self._assert_hand_copy_never_owned()
+        self.assertEqual(b"x" * 4, self._bytes(temp))
 
-    @unittest.skip("131.1 rebase pending")
     def test_leftover_temp_partial_hand_placed_kept_while_job_or_no_status(self):
-        """A partial a.mkv.lftp next to a copy at the final name does not void the
-        claim while lftp lists a job for the item (a resume in flight) or while
-        lftp status is unavailable."""
+        """A partial a.mkv.lftp next to a file at the final name in the staging folder
+        keeps the claim and is not published while lftp lists a job for the item
+        (a resume in flight) or while lftp status is unavailable, however fresh
+        the scans."""
         record_id = self._queued_single_file()
-        self._write("a.mkv.lftp", data=b"x" * 4)
-        self._write("a.mkv")
-        own = self._own()
-        with patch.object(own, "mark_complete", wraps=own.mark_complete) as mark_complete:
-            for _ in range(3):
-                self._show(self._model_file("a.mkv", state=ModelFile.State.DOWNLOADING),
-                           remote_scan=self._scan(), local_scan=self._scan(), lftp_statuses=[self._job("a.mkv")])
-        mark_complete.assert_not_called()
+        temp = self._stage_partial("a.mkv", "a.mkv")
+        final = os.path.join(self._staging("a.mkv"), "a.mkv")
+        with open(final, "wb") as f:
+            f.write(b"x" * 10)
+        answers = self._spy_publications()
+        for _ in range(3):
+            self._tick()
+            self._show(self._model_file("a.mkv", state=ModelFile.State.DOWNLOADING),
+                       remote_scan=self._scan_now(), local_scan=self._scan_now(),
+                       lftp_statuses=[self._job("a.mkv")])
+        self.assertNotIn(("a.mkv", PUBLISHED), answers)
         self.assertEqual(record_id, self._own().record_id("a.mkv"))
         self.assertFalse(self._record("a.mkv")["complete"])
         self.assertEqual([], [m for m in self._messages("warning") if "left for you to clean up" in m])
-        for _ in range(3):
-            self._shown_downloaded(lftp_statuses=None)
+        self._idle_fresh(3, lftp_statuses=None)
+        self.assertNotIn(("a.mkv", PUBLISHED), answers)
         self.assertEqual(record_id, self._own().record_id("a.mkv"))
+        self.assertFalse(self._record("a.mkv")["complete"])
+        self.assertFalse(os.path.lexists(self._path("a.mkv")))
+        self.assertTrue(os.path.isfile(temp))
+        self.assertTrue(os.path.isfile(final))
 
-    @unittest.skip("131.1 rebase pending")
     def test_leftover_temp_partial_resumed_pruned(self):
-        """PRUNE-07: a single-file transfer stopped with a partial temp file and
-        resumed by SeedSyncarr keeps its record, completes once lftp has renamed
-        the temp file to the final name, and is pruned."""
+        """PRUNE-07: a single-file transfer stopped with a partial temp file in its
+        staging folder and resumed by SeedSyncarr keeps its record, is published
+        once lftp has renamed the temp file to the final name, and is pruned."""
         record_id = self._queued_single_file()
-        self._write("a.mkv.lftp", data=b"x" * 4)
-        self._idle(4, 2)
+        self._stage_partial("a.mkv", "a.mkv")
+        self._idle(None, 2)
         self._queue("a.mkv", AUTO)
         self.assertEqual(record_id, self._own().record_id("a.mkv"))
-        os.remove(self._path("a.mkv.lftp"))
-        self._write("a.mkv")
+        self._stage("a.mkv", "a.mkv")
         self._shown_downloaded()
         self._settle()
         self.assertTrue(self._record("a.mkv")["complete"])
+        self.assertEqual(record_id, self._own().record_id("a.mkv"))
         self._import("a.mkv")
         self._fire("a.mkv")
         self._assert_deleted_once("a.mkv")
 
-    @unittest.skip("131.1 rebase pending")
     def test_leftover_temp_empty_requeued_pruned(self):
-        """PRUNE-07: a single-file transfer stopped at 0 bytes loses its claim, and
-        queuing it again makes a fresh claim that completes and is pruned."""
+        """PRUNE-07: a single-file transfer stopped before lftp wrote anything into its
+        staging folder loses its claim on two idle checks, and queuing it again makes
+        a fresh claim (a new id) that is published and pruned."""
         record_id = self._queued_single_file()
-        self._write("a.mkv.lftp", data=b"")
-        self._idle(0, 2)
+        self.assertEqual([], os.listdir(self._staging("a.mkv")))
+        self._idle(None, 2)
         self.assertIsNone(self._record("a.mkv"))
         self._queue("a.mkv", AUTO)
         self.assertIsNotNone(self._record("a.mkv"))
         self.assertNotEqual(record_id, self._own().record_id("a.mkv"))
-        os.remove(self._path("a.mkv.lftp"))
-        self._write("a.mkv")
+        self._stage("a.mkv", "a.mkv")
         self._shown_downloaded()
         self._settle()
         self.assertTrue(self._record("a.mkv")["complete"])
@@ -697,24 +810,29 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._fire("a.mkv")
         self._assert_deleted_once("a.mkv")
 
-    @unittest.skip("131.1 rebase pending")
     def test_leftover_temp_stale_status_beside_transferred_file_not_pruned(self):
-        """Accepted cost: a stale segment-status file next to a file SeedSyncarr did
-        transfer voids the claim once lftp has no job for it, so the file is
-        never pruned and is left for the owner."""
-        self._queued_single_file()
-        self._write("a.mkv")
-        self._write("a.mkv.lftp.lftp-pget-status", data=b"size=10\n")
-        self._shown_downloaded()
-        self.assertIsNotNone(self._record("a.mkv"))
+        """Accepted cost, restated for staging: a stale segment-status file next to a
+        file SeedSyncarr transferred stays in the staging folder, and a release with
+        an lftp leftover in it is never published. Nothing reaches the downloads
+        folder, so nothing is pruned; the record and the staged bytes are kept for
+        the owner."""
+        record_id = self._queued_single_file()
+        staged = self._stage("a.mkv", "a.mkv")
+        status = staged + Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status"
+        with open(status, "wb") as f:
+            f.write(b"size=10\n")
+        answers = self._spy_publications()
+        self._idle_fresh(3)
+        self.assertNotIn(("a.mkv", PUBLISHED), answers)
+        self.assertEqual(record_id, self._own().record_id("a.mkv"))
         self.assertFalse(self._record("a.mkv")["complete"])
-        self._shown_downloaded()
-        self.assertIsNone(self._record("a.mkv"))
-        self._shown_downloaded()
-        self.assertEqual(1, len(self._leftover_warnings("a.mkv.lftp.lftp-pget-status")))
-        self._assert_hand_copy_kept()
+        self.assertFalse(os.path.lexists(self._path("a.mkv")))
+        self._import("a.mkv")
+        self._fire("a.mkv")
+        self.mock_file_op_manager.delete_local.assert_not_called()
+        self.assertTrue(os.path.isfile(staged))
+        self.assertTrue(os.path.isfile(status))
 
-    @unittest.skip("131.1 rebase pending")
     def test_grown_release_after_complete_not_pruned(self):
         """D-22: a file a follow-up transfer adds after verified completion is not owned."""
         self._owned_complete("Pack", True, ["e1.mkv", "e2.mkv"])
@@ -726,7 +844,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.assertEqual({"e1.mkv", "e2.mkv"}, set(self._record("Pack")["files"]))
         self._assert_one_skip("Pack", "unowned content in the folder: e3.mkv")
 
-    @unittest.skip("131.1 rebase pending")
     def test_identity_mismatch_after_empty_listing(self):
         """D-21: a record kept through an empty local listing still protects a later
         same-named file at prune time."""
@@ -772,7 +889,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
 
     # --- deferrals -----------------------------------------------------------
 
-    @unittest.skip("131.1 rebase pending")
     def test_owned_extracting_at_fire_deferred(self):
         """D-07: an owned, verified item still EXTRACTING defers instead of being skipped."""
         self._owned_complete("Pack", True, ["e1.mkv", "e2.mkv"])
@@ -784,7 +900,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.mock_file_op_manager.delete_local.assert_not_called()
         self.assertEqual([], self._skips("Pack"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_transient_reason_defers_unreadable(self):
         """A folder that is briefly unreadable defers within the re-arm budget."""
         self._owned_complete("a.mkv")
@@ -798,16 +913,18 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.mock_file_op_manager.delete_local.assert_not_called()
         self.assertEqual([], self._skips("a.mkv"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_transient_reason_defers_unverified(self):
-        """An owned item whose completion is not verified yet defers within the budget."""
+        """An owned item whose completion is not verified yet defers within the budget.
+        The staged release is offered for publication and the publisher does not publish
+        it yet."""
         self._owned_incomplete("a.mkv", False, ["a.mkv"])
-        with patch.object(self._own(), "mark_complete", return_value=False) as mark_complete:
+        with patch.object(self._publisher(), "try_publish", return_value=WAITING) as try_publish:
             self._show(self._model_file("a.mkv"))
-            # Scans that started after the release, so the refusal is reached.
+            # Scans that started after the release, so publication is attempted.
             self._settle()
-        mark_complete.assert_called_once_with("a.mkv", ["a.mkv"])
+        try_publish.assert_called_with("a.mkv", ANY)
         self.assertFalse(self._record("a.mkv")["complete"])
+        self.assertEqual("transferring", self._own().phase("a.mkv"))
         self._import("a.mkv")
         self.assertIn("a.mkv", self.persist.imported_file_names)
         self._fire("a.mkv")
@@ -820,17 +937,14 @@ class TestPruneRequiresOwnership(GateScenarioBase):
 
     # --- extraction ----------------------------------------------------------
 
-    def _pack_with_extraction_output(self, complete=True):
-        if complete:
-            self._owned_complete("Pack", True, ["a.rar", "e1.mkv"])
-        else:
-            self._owned_incomplete("Pack", True, ["a.rar", "e1.mkv"])
+    def _pack_with_extraction_output(self):
+        """Published Pack (a.rar, e1.mkv) with v.mkv extracted into it and a result reporting it."""
+        self._owned_complete("Pack", True, ["a.rar", "e1.mkv"])
         self._write("Pack/v.mkv", data=b"v" * 40)
         rid = self._own().record_id("Pack")
         return rid, self._result("Pack", [self._ident("Pack/v.mkv")],
                                  [self._ident("Pack/a.rar"), self._ident("Pack/e1.mkv")], rid)
 
-    @unittest.skip("131.1 rebase pending")
     def test_extract_result_delay_owned_pruned(self):
         """PRUNE-07: without the deferral the first fire would log 'unowned content in
         the folder: v.mkv' as a final skip."""
@@ -851,29 +965,40 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._fire("Pack")
         self._assert_deleted_once("Pack")
 
-    @unittest.skip("131.1 rebase pending")
     def test_completion_race_timer_defers(self):
-        """PRUNE-07: a Timer firing between the record being marked complete and the
-        kept extraction outputs being applied defers; it never gives the release up."""
-        # lftp status available with no job listed.
-        self.mock_lftp_manager.status.return_value = []
-        rid, result = self._pack_with_extraction_output(complete=False)
-        view = self._view("Pack", True, ["a.rar", "e1.mkv"], state=EXTRACTED)
-        self._shown["Pack"] = view
-        with patch.object(self._own(), "mark_complete", return_value=False) as mark_complete:
-            self.mock_file_op_manager.pop_completed_extractions.return_value = [result]
-            try:
-                self._show()
-                self.controller.process()
-            finally:
-                self.mock_file_op_manager.pop_completed_extractions.return_value = []
-            # Scans that started after the release, so the refusal is reached.
-            self._settle()
-        mark_complete.assert_called_once_with("Pack", ANY)
+        """PRUNE-07: a Timer firing between the publication marking the record complete and
+        the kept extraction outputs being applied defers; it never gives the release up.
+
+        The extraction result arrives while the release is still staged, so it is kept
+        for the record. Its output v.mkv is made beside the downloads folder and moved
+        into the published folder when the publication's completing save runs, which
+        is where an extraction finishing alongside the publication leaves it."""
+        self._owned_incomplete("Pack", True, ["a.rar", "e1.mkv"])
+        rid = self._own().record_id("Pack")
+        staged = os.path.join(self._staging("Pack"), "Pack")
+        aside = tempfile.mkdtemp(prefix="extract-out-", dir=os.path.dirname(self.tmp))
+        self.addCleanup(shutil.rmtree, aside, True)
+        made = os.path.join(aside, "v.mkv")
+        with open(made, "wb") as f:
+            f.write(b"v" * 40)
+
+        def _reported(path, rel):
+            st = os.lstat(path)
+            return {"path": self._path("Pack/" + rel), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                    "ino": st.st_ino, "dev": st.st_dev}
+        sources = [_reported(os.path.join(staged, rel), rel) for rel in ("a.rar", "e1.mkv")]
+        result = self._result("Pack", [_reported(made, "v.mkv")], sources, rid)
+
+        def _strict_save():
+            if os.path.isdir(self._path("Pack")) and os.path.lexists(made):
+                os.rename(made, self._path("Pack/v.mkv"))
+        self.strict_persist_callback.side_effect = _strict_save
+
+        # lftp has let go of Pack; no scan has started since.
+        self._show(self._view("Pack", True, ["a.rar", "e1.mkv"], state=EXTRACTED))
+        self._deliver(result)
         self.assertFalse(self._record("Pack")["complete"])
         self.assertEqual(rid, self._own()._pending_extraction_id("Pack"))
-        self._import("e1.mkv")
-        self.assertIn("Pack", self.persist.imported_file_names)
 
         reached = threading.Event()
         release = threading.Event()
@@ -888,30 +1013,30 @@ class TestPruneRequiresOwnership(GateScenarioBase):
 
         def _run():
             try:
-                self.controller.process()
+                # The second idle check, with scans that started after lftp let go:
+                # the publication marks the record complete, then applies the kept outputs.
+                _scenarios.TestOwnershipCompletionAndLifecycle._cycle(
+                    self, [], remote_scan=self._scan_now(), local_scan=self._scan_now(), changed=False)
             except BaseException as e:  # reported on the test thread below
                 errors.append(e)
 
-        # The next cycle shows Pack EXTRACTED again; its completion pass marks
-        # the record complete and then applies the kept outputs.
-        model = Model()
-        model.add_file(self._view("Pack", True, ["a.rar", "e1.mkv"], state=EXTRACTED))
-        self.mock_model_builder.build_model.return_value = model
-        self.mock_model_builder.has_changes.return_value = True
-        # That cycle also brings scans that started after lftp let go of Pack.
         self._tick()
-        self.mock_scan_manager.pop_latest_results.return_value = (self._scan_now(), self._scan_now(), None)
-        self.addCleanup(setattr, self.mock_scan_manager.pop_latest_results, "return_value", (None, None, None))
         with patch.object(self._own(), "_record_extracted", side_effect=_paused):
             worker = threading.Thread(target=_run, daemon=True)
             worker.start()
             try:
                 self.assertTrue(reached.wait(10))
                 self.assertTrue(self._own().is_complete("Pack"))
+                self.assertTrue(os.path.isfile(self._path("Pack/v.mkv")))
+                # The content check alone already gives the retriable answer.
+                self.assertEqual("transfer not verified complete", self._own().content_reason("Pack"))
                 self._fire("Pack")
+                # The publication still holds the name's reservation, so the
+                # firing is deferred before any ownership check runs.
                 deferred = self._deferred("Pack")
                 self.assertEqual(1, len(deferred))
-                self.assertIn("transfer not verified complete", deferred[0])
+                self.assertIn("root operation in progress", deferred[0])
+                self.assertIn("Pack", self._pending())
                 self.mock_file_op_manager.delete_local.assert_not_called()
                 self.assertEqual([], self._skips("Pack"))
             finally:
@@ -919,8 +1044,10 @@ class TestPruneRequiresOwnership(GateScenarioBase):
                 worker.join(10)
         self.assertFalse(worker.is_alive())
         self.assertEqual([], errors)
-        self.mock_model_builder.has_changes.return_value = False
         self.assertIn("v.mkv", self._record("Pack")["extracted"])
+        self.assertIsNone(self._own().content_reason("Pack"))
+        # Sonarr imports once the release is in the downloads folder.
+        self._import("e1.mkv")
         self._fire("Pack")
         self._assert_deleted_once("Pack")
 
@@ -943,7 +1070,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.assertEqual(imported, len(self.persist.imported_file_names))
         self.assertEqual(queued, self.wm._WebhookManager__import_queue.qsize())
 
-    @unittest.skip("131.1 rebase pending")
     def test_extract_blocked_resume_owned_pruned(self):
         """PRUNE-07 / D-25: a parked root rescheduled after the extraction is pruned
         without another import, and its record is retired."""
@@ -956,7 +1082,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._assert_deleted_once("Other")
         self.assertIsNone(self._record("Other"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_extract_blocked_resume_ownership_rechecked_retired(self):
         """D-23: the reschedule only arms a Timer; a record retired while parked is
         still refused when it fires."""
@@ -969,7 +1094,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._assert_not_deleted("Other/e1.mkv")
         self.assertIn(_skip_line("Other", "no SeedSyncarr ownership record"), self._skips("Other"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_extract_blocked_resume_ownership_rechecked_replaced(self):
         """D-19: the reschedule only arms a Timer; a file replaced while parked is
         still refused when it fires."""
@@ -996,7 +1120,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.assertEqual(1, len(self._skips("a.mkv")))
         self._assert_not_deleted("a.mkv")
 
-    @unittest.skip("131.1 rebase pending")
     def test_dry_run_owned_would_delete(self):
         self._owned_complete("a.mkv")
         self._import("a.mkv")
@@ -1006,7 +1129,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._assert_not_deleted("a.mkv")
         self.assertIsNotNone(self._record("a.mkv"))
 
-    @unittest.skip("131.1 rebase pending")
     def test_dry_run_owned_extra_file_logs_skip(self):
         self._owned_complete("Pack", True, ["e1.mkv", "e2.mkv"])
         self._import("e1.mkv", "e2.mkv")
@@ -1017,11 +1139,13 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self._assert_one_skip("Pack", "unowned content in the folder: extra.nfo")
         self._assert_not_deleted("Pack/extra.nfo")
 
-    @unittest.skip("131.1 rebase pending")
     def test_dry_run_unverified_record_logs_skip_without_deferral(self):
         self._owned_incomplete("a.mkv", False, ["a.mkv"])
-        with patch.object(self._own(), "mark_complete", return_value=False):
+        with patch.object(self._publisher(), "try_publish", return_value=WAITING) as try_publish:
             self._show(self._model_file("a.mkv"))
+            self._settle()
+        try_publish.assert_called_with("a.mkv", ANY)
+        self.assertFalse(self._record("a.mkv")["complete"])
         self._import("a.mkv")
         self.mock_context.config.autodelete.dry_run = True
         self._fire("a.mkv")
@@ -1030,7 +1154,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
         self.assertEqual([], self._deferred("a.mkv"))
         self.assertNotIn("a.mkv", self._pending())
 
-    @unittest.skip("131.1 rebase pending")
     def test_dry_run_extracting_extra_file_logs_skip_without_deferral(self):
         self._owned_complete("Pack", True, ["e1.mkv", "e2.mkv"])
         self._import("e1.mkv", "e2.mkv")
@@ -1045,7 +1168,6 @@ class TestPruneRequiresOwnership(GateScenarioBase):
 
     # --- real state file -----------------------------------------------------
 
-    @unittest.skip("131.1 rebase pending")
     def test_real_persistence_owned_pruned(self):
         """The record that decides the deletion came from the state file on disk."""
         self._use_real_state_file()
