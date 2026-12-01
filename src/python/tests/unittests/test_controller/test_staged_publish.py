@@ -282,6 +282,75 @@ class TestProbe(_TempCase):
         self.assertEqual([], self._probe_entries())
 
 
+    # The open-only form of the check (D-55) and its clean-up authority
+
+    def test_probe_no_replace_without_create_root(self):
+        self.assertIsNone(staged_publish.probe_no_replace(self.tmp, create_root=False))
+        self.assertEqual([], os.listdir(self.tmp))
+        self._make_root()
+        self.assertIs(True, staged_publish.probe_no_replace(self.tmp, create_root=False))
+        self.assertTrue(os.path.isdir(self._root()))
+        self.assertEqual([], os.listdir(self._root()))
+        os.rmdir(self._root())
+        self.assertIs(True, staged_publish.probe_no_replace(self.tmp))
+        self.assertFalse(os.path.lexists(self._root()))
+
+    def test_open_only_probe_tightens_an_app_owned_root(self):
+        os.mkdir(self._root())
+        os.chmod(self._root(), 0o755)
+        self.assertIs(True, staged_publish.probe_no_replace(self.tmp, create_root=False))
+        self.assertTrue(os.path.isdir(self._root()))
+        self.assertEqual([], os.listdir(self._root()))
+        self.assertEqual(0o700, _mode(self._root()))
+        os.rmdir(self._root())
+        target = os.path.join(self.tmp, "elsewhere")
+        os.mkdir(target, 0o700)
+        os.symlink(target, self._root())
+        self.assertIs(False, staged_publish.probe_no_replace(self.tmp, create_root=False))
+        self.assertTrue(os.path.islink(self._root()))
+        self.assertEqual(target, os.readlink(self._root()))
+        self.assertEqual([], os.listdir(target))
+
+    def test_open_only_probe_never_removes_a_root_that_appeared(self):
+        real = staged_publish.open_staging_root
+        state = {"n": 0}
+
+        def appearing(*args, **kwargs):
+            state["n"] += 1
+            if state["n"] == 1:
+                self._make_root()
+            return real(*args, **kwargs)
+        with patch.object(staged_publish, "open_staging_root", appearing):
+            self.assertIs(True, staged_publish.probe_no_replace(self.tmp, create_root=False))
+        self.assertTrue(os.path.isdir(self._root()))
+        self.assertEqual([], os.listdir(self._root()))
+
+    def test_creating_probe_removes_only_a_root_it_made(self):
+        with self.subTest("absent before"):
+            self.assertIs(True, staged_publish.probe_no_replace(self.tmp))
+            self.assertFalse(os.path.lexists(self._root()))
+        with self.subTest("present before"):
+            self._make_root()
+            self.assertIs(True, staged_publish.probe_no_replace(self.tmp))
+            self.assertTrue(os.path.isdir(self._root()))
+            self.assertEqual([], os.listdir(self._root()))
+            os.rmdir(self._root())
+        with self.subTest("appearing just before the check's own creation"):
+            real_mkdir = os.mkdir
+            state = {"done": False}
+
+            def mkdir(path, *args, **kwargs):
+                if path == STAGING and not state["done"]:
+                    state["done"] = True
+                    real_mkdir(self._root(), 0o700)
+                    os.chmod(self._root(), 0o700)
+                return real_mkdir(path, *args, **kwargs)
+            with patch.object(os, "mkdir", mkdir):
+                self.assertIs(True, staged_publish.probe_no_replace(self.tmp))
+            self.assertTrue(state["done"])
+            self.assertTrue(os.path.isdir(self._root()))
+            self.assertEqual([], os.listdir(self._root()))
+
 class TestStagingChain(_TempCase):
 
     def setUp(self):
@@ -343,6 +412,24 @@ class TestStagingChain(_TempCase):
 
     def test_root_missing(self):
         self.assertEqual("missing", self._problem(staged_publish.open_staging_root, self.dl_fd))
+
+    def test_open_staging_root_tighten_existing_keyword(self):
+        os.mkdir(self.root)
+        os.chmod(self.root, 0o755)
+        self.assertEqual("wrong_mode", self._problem(staged_publish.open_staging_root, self.dl_fd))
+        self.assertEqual(0o755, _mode(self.root))
+        fd = staged_publish.open_staging_root(self.dl_fd, create=False, tighten_existing=True)
+        os.close(fd)
+        self.assertEqual(0o700, _mode(self.root))
+        os.rmdir(self.root)
+        self.assertEqual("missing", self._problem(staged_publish.open_staging_root, self.dl_fd,
+                                                  create=False, tighten_existing=True))
+        self.assertEqual([], os.listdir(self.tmp))
+        os.close(staged_publish.open_staging_root(self.dl_fd, create=True))
+        self.assertEqual(0o700, _mode(self.root))
+        os.chmod(self.root, 0o755)
+        os.close(staged_publish.open_staging_root(self.dl_fd, create=True))
+        self.assertEqual(0o700, _mode(self.root))
 
     def test_root_is_symlink(self):
         target = os.path.join(self.tmp, "decoy")
@@ -1632,7 +1719,7 @@ class TestStagedPublisher(_PublisherCase):
         rid = self._seed_file()
         order = []
 
-        def probe(path):
+        def probe(path, create_root=True):
             order.append("probe")
             return False
 
@@ -1668,7 +1755,7 @@ class TestStagedPublisher(_PublisherCase):
         clock = _Clock()
         answers = {"value": False}
         with patch.object(staged_publish, "_monotonic", clock), \
-                patch.object(staged_publish, "probe_no_replace", lambda path: answers["value"]):
+                patch.object(staged_publish, "probe_no_replace", lambda path, create_root=True: answers["value"]):
             self.assertEqual(staged_publish.WAITING, self._publish_twice(self.FILE, self._file_ev()))
             self.assertEqual("unavailable", self.own.safe_publish_status)
             answers["value"] = True
@@ -2641,3 +2728,152 @@ class TestStagedPublisherCrashRecovery(_PublisherCase):
         self.assertFalse(record["complete"])
         token.release()
         self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._file_ev()))
+
+
+class TestSupportCheckWhileStagingUnavailable(_PublisherCase):
+    """D-55: the support check only opens the staging root while staged records exist."""
+
+    def _unmount(self):
+        """The downloads folder set aside and an empty folder in its place (a locked or unmounted share)."""
+        self.away = self.tmp + "-away"
+        os.rename(self.tmp, self.away)
+        os.mkdir(self.tmp)
+        return self.away
+
+    def _remount(self):
+        os.rmdir(self.tmp)
+        os.rename(self.away, self.tmp)
+
+    def _unknown(self):
+        """A new ownership object and publisher over the same state: status unknown, never probed."""
+        self._build()
+        self.assertEqual("unknown", self.own.safe_publish_status)
+
+    def _two_records(self):
+        """A transferring and a publishing record under a real staging root."""
+        self._seed_file()
+        self._seed_pack(name="Pub")
+        self.persist.ownership_put("Pub", dict(self.persist.ownership_get("Pub"), phase="publishing"))
+        return {name: copy.deepcopy(self._rec(name)) for name in (self.FILE, "Pub")}
+
+    def _assert_records(self, records):
+        for name, record in records.items():
+            self.assertEqual(record, self._rec(name), name)
+
+    def test_probe_postponed_while_staging_unavailable(self):
+        self._seed_file()
+        shutil.rmtree(self._staging_root())
+        self._unknown()
+        listing = sorted(os.listdir(self.tmp))
+        before = self.pub._last_probe
+        check = MagicMock(wraps=staged_publish.probe_no_replace)
+        with patch.object(staged_publish, "probe_no_replace", check):
+            self.assertIs(False, self.pub.probe())
+            self.assertEqual(1, check.call_count)
+            self.assertIs(False, check.call_args.kwargs.get("create_root"))
+            self.assertEqual("unknown", self.own.safe_publish_status)
+            self.assertEqual(listing, sorted(os.listdir(self.tmp)))
+            self.assertEqual(before, self.pub._last_probe)
+            self.own.set_safe_publish_available(True)
+            self.assertIs(True, self.pub.probe())
+            self.assertEqual("available", self.own.safe_publish_status)
+        self.assertEqual(listing, sorted(os.listdir(self.tmp)))
+
+    def test_ensure_probed_runs_as_soon_as_staging_is_back(self):
+        self._seed_file()
+        shutil.rmtree(self._staging_root())
+        self._unknown()
+        self.assertIs(False, self.pub.ensure_probed())
+        self.assertIs(False, self.pub.ensure_probed())
+        self.assertFalse(os.path.lexists(self._staging_root()))
+        os.mkdir(self._staging_root(), 0o700)
+        os.chmod(self._staging_root(), 0o700)
+        self.assertIs(True, self.pub.ensure_probed())
+        self.assertEqual("available", self.own.safe_publish_status)
+
+    def test_probe_runs_without_staged_records(self):
+        self._unknown()
+        self.assertFalse(os.path.lexists(self._staging_root()))
+        check = MagicMock(wraps=staged_publish.probe_no_replace)
+        with patch.object(staged_publish, "probe_no_replace", check):
+            self.assertIs(True, self.pub.probe())
+        self.assertEqual(1, check.call_count)
+        self.assertEqual((self.tmp,), check.call_args.args)
+        self.assertEqual({}, check.call_args.kwargs)
+        self.assertFalse(os.path.lexists(self._staging_root()))
+
+    def test_try_publish_creates_nothing_while_staging_unavailable(self):
+        rid = self._seed_file()
+        shutil.rmtree(self._staging_root())
+        self._unknown()
+        record = copy.deepcopy(self._rec(self.FILE))
+        listing = sorted(os.listdir(self.tmp))
+        self.assertEqual(staged_publish.WAITING, self._publish_twice(self.FILE, self._file_ev()))
+        self.assertEqual(listing, sorted(os.listdir(self.tmp)))
+        self.assertEqual(record, self._rec(self.FILE))
+        self.assertEqual(rid, self._rec(self.FILE)["id"])
+
+    def test_open_only_probe_tightens_an_app_owned_root_through_the_publisher(self):
+        self._seed_file()
+        os.chmod(self._staging_root(), 0o755)
+        self._unknown()
+        self.assertIs(True, self.pub.probe())
+        self.assertEqual("available", self.own.safe_publish_status)
+        self.assertEqual(0o700, _mode(self._staging_root()))
+
+    def test_open_only_probe_never_removes_a_root_that_appeared_through_the_publisher(self):
+        self._seed_file()
+        shutil.rmtree(self._staging_root())
+        self._unknown()
+        real = staged_publish.open_staging_root
+        state = {"n": 0}
+
+        def appearing(*args, **kwargs):
+            state["n"] += 1
+            if state["n"] == 1:
+                os.mkdir(self._staging_root(), 0o700)
+                os.chmod(self._staging_root(), 0o700)
+            return real(*args, **kwargs)
+        with patch.object(staged_publish, "open_staging_root", appearing):
+            self.assertIs(True, self.pub.probe())
+        self.assertTrue(os.path.isdir(self._staging_root()))
+        self.assertEqual([], os.listdir(self._staging_root()))
+        self.assertEqual("available", self.own.safe_publish_status)
+
+    def test_interrupted_probe_cleanup_cannot_leave_a_root_for_staged_records(self):
+        records = self._two_records()
+        shutil.rmtree(self._staging_root())
+        self._unknown()
+
+        def rmdir(path, *args, **kwargs):
+            if path == STAGING:
+                raise OSError(errno.EIO, "clean-up interrupted")
+            return _REAL_RMDIR(path, *args, **kwargs)
+        with patch.object(os, "rmdir", rmdir):
+            self.pub.probe()
+        self.assertEqual([], self.pub.recover_at_startup())
+        self.assertFalse(os.path.lexists(self._staging_root()))
+        self._assert_records(records)
+
+    def test_swap_before_probe_creates_nothing(self):
+        records = self._two_records()
+        self._unknown()
+        before = self.pub._last_probe
+        real = staged_publish.open_downloads_dir
+        state = {"swapped": False}
+
+        def swapping(*args, **kwargs):
+            if not state["swapped"]:
+                state["swapped"] = True
+                self._unmount()
+            return real(*args, **kwargs)
+        with patch.object(staged_publish, "open_downloads_dir", swapping):
+            self.pub.probe()
+        self.assertTrue(state["swapped"])
+        self.assertEqual([], os.listdir(self.tmp))
+        self.assertEqual("unknown", self.own.safe_publish_status)
+        self.assertEqual(before, self.pub._last_probe)
+        self.assertEqual([], self.pub.recover_at_startup())
+        self._assert_records(records)
+        self.assertEqual([], os.listdir(self.tmp))
+        self._remount()

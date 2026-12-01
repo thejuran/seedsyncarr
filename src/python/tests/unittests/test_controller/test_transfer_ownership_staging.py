@@ -1258,3 +1258,256 @@ class TestRevertLostPublication(BaseStagingTestCase):
         self.assertTrue(self.own.revert_lost_publication("Pack", "collision"))
         self.assertEqual(before, sorted(os.walk(self.parent)))
         self.persist_callback.assert_not_called()
+
+
+_REAL_OPEN_DOWNLOADS_DIR = staged_publish.open_downloads_dir
+_REAL_OPEN_STAGING_ROOT = staged_publish.open_staging_root
+_REAL_FSYNC_DIR_FD = staged_publish.fsync_dir_fd
+
+
+class TestStagingUnavailable(BaseStagingTestCase):
+    """D-55: the staging root is never created while records are in phase transferring or publishing."""
+
+    def _reset(self):
+        """A fresh downloads folder, state and ownership object (a new fixture inside one test)."""
+        if os.path.lexists(self.tmp):
+            shutil.rmtree(self.tmp)
+        if os.path.lexists(self.tmp + "-away"):
+            shutil.rmtree(self.tmp + "-away")
+        os.mkdir(self.tmp)
+        self.persist = ControllerPersist(max_tracked_files=100)
+        self.logger = MagicMock()
+        self.own = TransferOwnership(self.context, self.persist, self.logger,
+                                     persist_callback=self.persist_callback)
+
+    def _make_root(self, mode=0o700):
+        os.mkdir(self.root)
+        os.chmod(self.root, mode)
+
+    def _root_warnings(self):
+        warnings = self._messages("warning")
+        for message in warnings:
+            self.assertNotIn(self.tmp, message)
+            self.assertNotIn(self.parent, message)
+        return warnings
+
+    def _swap_once_wrapper(self, real):
+        """A wrapper around real that swaps the downloads folder for an empty stand-in on its first call."""
+        state = {"swapped": False}
+
+        def wrapper(*args, **kwargs):
+            if not state["swapped"]:
+                state["swapped"] = True
+                self._unmount()
+            return real(*args, **kwargs)
+        return wrapper
+
+    def _two_records(self):
+        """A transferring record with staged data and a publishing record, under a real root."""
+        rid_t = self._seed("Pack", files={"e1.mkv": b"t" * 7})
+        rid_p = self._seed("Pub", phase="publishing", files={"e2.mkv": b"p" * 5})
+        records = {name: dict(self.persist.ownership_get(name)) for name in ("Pack", "Pub")}
+        with open(staged_path(self.tmp, rid_t, "Pack", "e1.mkv"), "rb") as f:
+            data = f.read()
+        return rid_t, rid_p, records, data
+
+    def _assert_records(self, records):
+        for name, record in records.items():
+            self.assertEqual(record, self.persist.ownership_get(name), name)
+
+    def _assert_staged_data(self, record_id, data):
+        with open(staged_path(self.tmp, record_id, "Pack", "e1.mkv"), "rb") as f:
+            self.assertEqual(data, f.read())
+
+    def test_has_staged_records_states(self):
+        self.assertIs(False, self.own.has_staged_records())
+        self._seed("Done", phase="published")
+        self.assertIs(False, self.own.has_staged_records())
+        self._seed("Notice", phase="unverified")
+        self.assertIs(False, self.own.has_staged_records())
+        self._seed("T", phase="transferring")
+        shutil.rmtree(self.tmp)
+        self.assertIs(True, self.own.has_staged_records())
+        self.own.retire("T", "test")
+        self.assertIs(False, self.own.has_staged_records())
+        os.mkdir(self.tmp)
+        self._seed("P", phase="publishing")
+        shutil.rmtree(self.tmp)
+        self.assertIs(True, self.own.has_staged_records())
+        os.mkdir(self.tmp)
+
+    def test_staging_unavailable_states(self):
+        cases = (
+            ("transferring, root missing", "transferring", "missing", True),
+            ("publishing, root missing", "publishing", "missing", True),
+            ("no record, root missing", None, "missing", False),
+            ("complete only, root missing", "published", "missing", False),
+            ("unverified only, root missing", "unverified", "missing", False),
+            ("transferring, root present", "transferring", "present", False),
+            ("no record, root present", None, "present", False),
+            ("transferring, downloads folder absent", "transferring", "no_downloads", False),
+            ("transferring, root is a symlink", "transferring", "symlink", False),
+            ("transferring, root is a file", "transferring", "file", False),
+        )
+        for label, phase, root, expected in cases:
+            with self.subTest(label):
+                self._reset()
+                if phase is not None:
+                    self._seed("Pack", phase=phase)
+                if os.path.lexists(self.root):
+                    shutil.rmtree(self.root)
+                if root == "present":
+                    self._make_root()
+                elif root == "symlink":
+                    os.symlink(self._decoy(), self.root)
+                elif root == "file":
+                    with open(self.root, "wb"):
+                        pass
+                elif root == "no_downloads":
+                    shutil.rmtree(self.tmp)
+                listing = sorted(os.listdir(self.tmp)) if os.path.isdir(self.tmp) else None
+                self.assertIs(expected, self.own.staging_unavailable())
+                if listing is None:
+                    self.assertFalse(os.path.lexists(self.tmp))
+                else:
+                    self.assertEqual(listing, sorted(os.listdir(self.tmp)))
+
+    def test_ensure_staging_root_creates_once_without_records(self):
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        log = _DescriptorLog()
+        with patch("controller.transfer_ownership.os.open", side_effect=log.open), \
+                patch("controller.transfer_ownership.os.close", side_effect=log.close):
+            self.assertIs(True, self.own.ensure_staging_root())
+        self.assertTrue(log.opened)
+        self.assertEqual(sorted(log.opened), sorted(log.closed))
+        self.assertTrue(os.path.isdir(self.root))
+        self.assertEqual(0o700, self._mode(self.root))
+        inode = os.lstat(self.root).st_ino
+        self.assertIs(True, self.own.ensure_staging_root())
+        self.assertEqual(inode, os.lstat(self.root).st_ino)
+        self.assertEqual([Constants.TRANSFER_STAGING_DIR_NAME], os.listdir(self.tmp))
+        self.assertEqual([], self._root_warnings())
+        os.rmdir(self.root)
+        decoy = self._decoy()
+        os.symlink(decoy, self.root)
+        self.assertIs(False, self.own.ensure_staging_root())
+        self.assertTrue(os.path.islink(self.root))
+        self.assertEqual([], os.listdir(decoy))
+        warnings = self._root_warnings()
+        self.assertEqual(1, len(warnings), warnings)
+        self.assertIn("symlink", warnings[0])
+        os.remove(self.root)
+        shutil.rmtree(self.tmp)
+        self.assertIs(False, self.own.ensure_staging_root())
+        self.assertFalse(os.path.lexists(self.tmp))
+
+    def test_ensure_staging_root_never_creates_while_records_exist(self):
+        for phase in ("transferring", "publishing"):
+            with self.subTest(phase=phase):
+                self._reset()
+                self._seed("Pack", phase=phase)
+                shutil.rmtree(self.root)
+                listing = sorted(os.listdir(self.tmp))
+                self.assertIs(False, self.own.ensure_staging_root())
+                self.assertEqual(listing, sorted(os.listdir(self.tmp)))
+                warnings = self._root_warnings()
+                self.assertEqual(1, len(warnings), warnings)
+                self.assertIn("missing", warnings[0])
+                self._make_root()
+                sync = MagicMock()
+                with patch.object(staged_publish, "fsync_dir_fd", sync):
+                    self.assertIs(True, self.own.ensure_staging_root())
+                sync.assert_not_called()
+
+    def test_ensure_staging_root_tightens_an_app_owned_root_beside_records(self):
+        record_id = self._seed("Pack")
+        os.chmod(self.root, 0o755)
+        listing = sorted(os.listdir(self.tmp))
+        self.assertIs(True, self.own.ensure_staging_root())
+        self.assertEqual(0o700, self._mode(self.root))
+        self.assertEqual(listing, sorted(os.listdir(self.tmp)))
+        self.assertEqual([], self._root_warnings())
+        self.assertTrue(os.path.isdir(staged_path(self.tmp, record_id)))
+        with self.subTest("symlink at the root's name"):
+            self._reset()
+            self._seed("Pack")
+            shutil.rmtree(self.root)
+            decoy = self._decoy()
+            os.mkdir(os.path.join(decoy, "inside"))
+            os.chmod(os.path.join(decoy, "inside"), 0o755)
+            os.chmod(decoy, 0o755)
+            os.symlink(decoy, self.root)
+            self.assertIs(False, self.own.ensure_staging_root())
+            self.assertTrue(os.path.islink(self.root))
+            self.assertEqual(decoy, os.readlink(self.root))
+            self.assertEqual(["inside"], os.listdir(decoy))
+            self.assertEqual(0o755, self._mode(decoy))
+        with self.subTest("root of another owner"):
+            self._reset()
+            self._seed("Pack")
+            os.chmod(self.root, 0o755)
+            with patch("controller.staged_publish.os.geteuid", return_value=os.geteuid() + 1):
+                self.assertIs(False, self.own.ensure_staging_root())
+            self.assertEqual(0o755, self._mode(self.root))
+
+    def test_ensure_staging_root_syncs_new_root_then_downloads_folder(self):
+        synced = []
+
+        def sync(fd):
+            synced.append(os.fstat(fd).st_ino)
+            return _REAL_FSYNC_DIR_FD(fd)
+        with patch.object(staged_publish, "fsync_dir_fd", sync):
+            self.assertIs(True, self.own.ensure_staging_root())
+        self.assertEqual([os.lstat(self.root).st_ino, os.lstat(self.tmp).st_ino], synced)
+
+    def test_ensure_staging_root_sync_failure_refuses(self):
+        for failing_call in (1, 2):
+            with self.subTest(failing_call=failing_call):
+                self._reset()
+                calls = {"n": 0}
+
+                def sync(fd):
+                    calls["n"] += 1
+                    if calls["n"] == failing_call:
+                        raise OSError(5, "I/O error")
+                    return _REAL_FSYNC_DIR_FD(fd)
+                with patch.object(staged_publish, "fsync_dir_fd", sync):
+                    self.assertIs(False, self.own.ensure_staging_root())
+                warnings = self._root_warnings()
+                self.assertEqual(1, len(warnings), warnings)
+                self.assertIn("OSError", warnings[0])
+                if os.path.lexists(self.root):
+                    self.assertEqual([], os.listdir(self.root))
+
+    def test_swap_before_ensure_staging_root_creates_nothing(self):
+        rid_t, _rid_p, records, data = self._two_records()
+        wrapper = self._swap_once_wrapper(_REAL_OPEN_DOWNLOADS_DIR)
+        with patch.object(staged_publish, "open_downloads_dir", wrapper):
+            self.assertIs(False, self.own.ensure_staging_root())
+        self.assertEqual([], os.listdir(self.tmp))
+        self._assert_records(records)
+        self._remount()
+        self._assert_staged_data(rid_t, data)
+
+    def test_swap_after_downloads_open_creates_nothing_in_the_stand_in(self):
+        rid_t, _rid_p, records, data = self._two_records()
+        wrapper = self._swap_once_wrapper(_REAL_OPEN_STAGING_ROOT)
+        with patch.object(staged_publish, "open_staging_root", wrapper):
+            self.assertIn(self.own.ensure_staging_root(), (True, False))
+        self.assertEqual([], os.listdir(self.tmp))
+        self._assert_records(records)
+        self._remount()
+        self._assert_staged_data(rid_t, data)
+
+    def test_delete_staged_copy_ends_the_pause_for_a_transferring_record(self):
+        record_id = self._seed_bare("Pack")
+        self.assertIs(True, self.own.staging_unavailable())
+        self.assertTrue(self.own.finish_staged_delete("Pack", record_id))
+        self.assertIs(False, self.own.staging_unavailable())
+        self._reset()
+        record_id = self._seed("Pub", phase="publishing")
+        shutil.rmtree(self.root)
+        self.assertIs(True, self.own.staging_unavailable())
+        self.assertFalse(self.own.finish_staged_delete("Pub", record_id))
+        self.assertIs(True, self.own.staging_unavailable())
