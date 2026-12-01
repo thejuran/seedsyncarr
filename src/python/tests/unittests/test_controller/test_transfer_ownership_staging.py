@@ -48,13 +48,6 @@ class BaseStagingTestCase(BaseTransferOwnershipTestCase):
     def _seed(self, name="Pack", is_dir=True, **kwargs):
         return seed_staged(self.persist, self.tmp, name, is_dir, **kwargs)
 
-    def _put_legacy(self, name="Pack", is_dir=True):
-        """An incomplete record from before staging (no staging keys); the claim no longer makes one."""
-        self.persist.ownership_put(name, {
-            "id": uuid.uuid4().hex, "claimed_at": 5.0, "is_dir": is_dir, "complete": False,
-            "files": {}, "extracted": {}, "absent_since": None,
-        })
-
     def _seed_bare(self, name="Pack", is_dir=True):
         """A transferring record whose staging folder does not exist yet."""
         record_id = self._seed(name, is_dir)
@@ -1062,12 +1055,6 @@ class TestReconcileStagedRecords(BaseStagingTestCase):
         self.assertEqual([], self._reconcile(present, 1000.0, fresh_published=fresh))
         self.assertEqual([("L", CAUSE_ABANDONED)], self._reconcile(present, 1001.0, fresh_published=fresh))
         self.assertEqual(record_id, self.own.record_id("T"))
-
-    def test_reconcile_legacy_records_unchanged(self):
-        self._put_legacy("Pack", True)
-        self.assertEqual("legacy", self.own.phase("Pack"))
-        self.assertEqual([], self._reconcile({"Pack": None}, 1000.0))
-        self.assertEqual([("Pack", CAUSE_ABANDONED)], self._reconcile({"Pack": None}, 1001.0))
 
 
 class TestRevertLostPublication(BaseStagingTestCase):

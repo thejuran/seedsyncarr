@@ -83,8 +83,6 @@ _IDENTITY_FIELDS = ("size", "mtime_ns", "ino", "dev")
 _CAUSE_LOCAL_GONE = "local copy no longer present"
 _CAUSE_ABSENT = "gone from seedbox and local folder"
 _CAUSE_ABANDONED = "transfer abandoned before writing anything"
-_CAUSE_ABANDONED_STARTUP = "transfer abandoned before writing anything (found at startup)"
-_CAUSE_LEFTOVER = "leftover lftp file next to the finished file"
 _CAUSE_NOTICE_DISMISSED = "unverified notice dismissed"
 _CAUSE_STAGED_DELETED = "staged copy deleted"
 _CAUSE_UNVERIFIED_GONE = "unverified copy is no longer in the downloads folder"
@@ -109,22 +107,16 @@ _SAFE_PUBLISH_UNKNOWN = "unknown"
 _SAFE_PUBLISH_AVAILABLE = "available"
 _SAFE_PUBLISH_UNAVAILABLE = "unavailable"
 
-# Consecutive qualifying checks before an abandoned claim is voided.
+# Consecutive qualifying checks before an abandoned claim is ended.
 _ABANDONED_STRIKES = 2
 
-# The walk that decides whether a release folder holds no bytes runs on the
-# controller thread at each idle check of such a claim, so it is bounded
-# (entries read below the release folder, and depth with the release folder
-# at 0); when the budget runs out with only empty folders and empty leftovers
-# seen, the answer is "exhausted", which a caller reads in its own safe
-# direction.
+# The walk that decides whether a staged release folder holds any file runs
+# on the controller thread at each idle check of a transferring record, so it
+# is bounded (entries read below the release folder, and depth with the
+# release folder at 0); a walk that runs out of budget is read in the safe
+# direction by its caller.
 _EMPTY_PROBE_MAX_ENTRIES = 1000
 _EMPTY_PROBE_MAX_DEPTH = 32
-
-# Answers of the folder walk.
-_PROBE_EMPTY = "empty"
-_PROBE_CONTENT = "content"
-_PROBE_EXHAUSTED = "exhausted"
 
 
 def _is_int(value) -> bool:
@@ -164,8 +156,8 @@ class TransferOwnership:
       _PENDING_EXTRACTION_MAX_ROOTS roots, _PENDING_EXTRACTION_MAX_PER_ROOT
       outputs and as many sources per root, _PENDING_EXTRACTION_MAX_ENTRIES
       outputs plus sources in total.
-    - _void_strikes: record id -> consecutive abandoned-claim checks; rebuilt
-      on every reconcile() call.
+    - _void_strikes: record id -> consecutive idle checks of a staged or
+      unverified record; rebuilt on every reconcile() call.
     - _absence_run: record ids whose absence count started in this process
       run; intersected with the live record ids on every reconcile() call.
     - _last_logged: (name, topic) -> last text, capped at _LOG_DEDUP_MAX.
@@ -257,39 +249,13 @@ class TransferOwnership:
         SeedSyncarr's transfers produce; and the status file of a transfer
         without a temp file, kept as a second probe.
 
-        Probing a name has two effects. It can only make a destination look
-        less empty, which is safe for files. And a stale file under any of
-        these names next to a finished single file keeps the item from being
-        verified complete; once lftp has no job for the item the claim is then
-        voided, so SeedSyncarr will not prune that file and it stays for the
-        owner to deal with. The log names the leftover.
+        Probing these names can only make a destination look occupied, which
+        is the safe direction: a leftover beside a name (a pre-upgrade
+        single-file partial, for example) is a collision, so no claim is made
+        over it.
         """
         temp = path + Constants.LFTP_TEMP_FILE_SUFFIX
         return temp, temp + _PGET_STATUS_SUFFIX, path + _PGET_STATUS_SUFFIX
-
-    @staticmethod
-    def _is_empty_regular_file(path: str) -> bool:
-        """
-        True only for a regular file of size 0 at path.
-
-        A symlink, directory or special file is False. OSError is not caught:
-        the caller treats it as "not empty".
-        """
-        st = os.lstat(path)
-        return stat.S_ISREG(st.st_mode) and st.st_size == 0
-
-    @staticmethod
-    def _is_leftover_name(name: str) -> bool:
-        """
-        True for the names lftp gives the temp file and the segment-status
-        file of a file it is writing inside a release folder.
-
-        A file named exactly like a suffix is an ordinary file.
-        """
-        for suffix in (Constants.LFTP_TEMP_FILE_SUFFIX, _PGET_STATUS_SUFFIX):
-            if name.endswith(suffix) and len(name) > len(suffix):
-                return True
-        return False
 
     def _close_after_error(self, fd: int) -> None:
         """Close fd while an error is already propagating; a close failure must not hide it."""
@@ -297,134 +263,6 @@ class TransferOwnership:
             os.close(fd)
         except OSError as e:
             self.logger.debug("Closing a folder descriptor after an error failed: {}".format(type(e).__name__))
-
-    def _probe_folder(self, path: str) -> str:
-        """
-        Whether the real directory at path holds no bytes: _PROBE_EMPTY,
-        _PROBE_CONTENT or _PROBE_EXHAUSTED.
-
-        Empty only when nothing under the folder holds anything SeedSyncarr or
-        anyone else wrote: empty sub-folders at any depth count as nothing,
-        and so does an empty file under an lftp temp or status name (the rule
-        already used for single files). Content is a file with any bytes, an
-        empty file under an ordinary name (a zero-byte file is still a file
-        and its name does not say who created it; owner ruling of
-        2026-11-30), a symbolic link and a special file. Exhausted means the
-        folder was too large or too deep to finish and only empty things were
-        seen up to there.
-
-        The walk never follows a link and never builds a path below the
-        release folder: every folder is opened without following links,
-        relative to its parent's descriptor, and listed through its own
-        descriptor, so a sub-folder swapped for a link while the walk runs
-        fails to open. Each folder's whole listing is judged before the walk
-        goes deeper, so content in a folder's own listing is always seen.
-        At most one descriptor per level is open, and every descriptor is
-        closed on every path. No error is caught here: any OSError reaches
-        the caller, which treats the folder as not empty.
-        """
-        max_entries = _EMPTY_PROBE_MAX_ENTRIES
-        max_depth = _EMPTY_PROBE_MAX_DEPTH
-        entries_read = 0
-        limit_hit: Optional[str] = None
-        # Returned by walk() when the entry budget is spent: no further entry is read.
-        stop = object()
-
-        def walk(fd: int, depth: int):
-            """_PROBE_CONTENT, stop, or None when the folder behind fd held nothing."""
-            nonlocal entries_read, limit_hit
-            sub_names: List[str] = []
-            with os.scandir(fd) as entries:
-                for entry in entries:
-                    entries_read += 1
-                    if entries_read > max_entries:
-                        limit_hit = limit_hit or "entry"
-                        return stop
-                    if entry.is_symlink():
-                        return _PROBE_CONTENT
-                    if entry.is_dir(follow_symlinks=False):
-                        if depth + 1 > max_depth:
-                            limit_hit = limit_hit or "depth"
-                        else:
-                            sub_names.append(entry.name)
-                        continue
-                    st = entry.stat(follow_symlinks=False)
-                    if not (stat.S_ISREG(st.st_mode) and st.st_size == 0
-                            and self._is_leftover_name(entry.name)):
-                        return _PROBE_CONTENT
-            for sub_name in sub_names:
-                sub_fd = os.open(sub_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                try:
-                    result = walk(sub_fd, depth + 1)
-                except BaseException:
-                    self._close_after_error(sub_fd)
-                    raise
-                os.close(sub_fd)
-                if result is not None:
-                    return result
-            return None
-
-        root_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            outcome = walk(root_fd, 0)
-        except BaseException:
-            self._close_after_error(root_fd)
-            raise
-        os.close(root_fd)
-
-        if outcome == _PROBE_CONTENT:
-            return _PROBE_CONTENT
-        if limit_hit is not None:
-            self.logger.debug("Check of the local folder '{}' stopped at the {} limit".format(
-                sanitize_log_value(os.path.basename(path)), limit_hit))
-            return _PROBE_EXHAUSTED
-        return _PROBE_EMPTY
-
-    def _destination_is_empty(self, name: str, is_dir: bool, exhausted_is_empty: bool = False) -> bool:
-        """
-        True only when the destination provably holds nothing.
-
-        Directory root: absent, or a real directory that holds no bytes: only
-        empty sub-folders, at any depth, and empty lftp leftover files (owner
-        decision of 2026-11-30); a symlink or a non-directory at the root is
-        content. A folder too large or too deep to check to the end counts as
-        empty only for a caller that is about to give up a claim
-        (exhausted_is_empty=True), never for one about to make a claim,
-        because giving up a claim only removes delete permission. File root:
-        none of the final name and the lftp leftover names holds anything; an
-        empty regular leftover file counts as nothing written (owner ruling
-        2026-11-29), while a leftover with any bytes, a symlink or a special
-        file is content (a pre-upgrade single-file partial with bytes still
-        is). Any error means "cannot prove empty", so False.
-        """
-        path = self._root_path(name)
-        if path is None:
-            return False
-        try:
-            if is_dir:
-                try:
-                    st = os.lstat(path)
-                except FileNotFoundError:
-                    return True
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                    return False
-                answer = self._probe_folder(path)
-                if answer == _PROBE_EMPTY:
-                    return True
-                if answer == _PROBE_EXHAUSTED:
-                    return exhausted_is_empty
-                return False
-            if self._lexists(path):
-                return False
-            for leftover in self._file_leftover_paths(path):
-                if self._lexists(leftover) and not self._is_empty_regular_file(leftover):
-                    return False
-            return True
-        except (OSError, ValueError) as e:
-            self.logger.warning(
-                "Could not inspect the local destination of '{}' ({}); treating it as not empty".format(
-                    sanitize_log_value(name), type(e).__name__))
-            return False
 
     def _stat_identity(self, path: str) -> Optional[dict]:
         """
@@ -1844,25 +1682,6 @@ class TransferOwnership:
         local_path = self._local_path()
         return local_path is not None and os.path.isdir(local_path)
 
-    def _leftover_beside_final(self, name: str) -> Optional[str]:
-        """
-        The first lftp leftover path found next to name's final file, or None.
-
-        None as well when the final name is absent and when anything cannot
-        be probed (a probe error is never evidence; logged at DEBUG).
-        """
-        path = self._root_path(name)
-        if path is None:
-            return None
-        try:
-            if not self._lexists(path):
-                return None
-            return next((p for p in self._file_leftover_paths(path) if self._lexists(p)), None)
-        except (OSError, ValueError) as e:
-            self.logger.debug("Leftover check of '{}' failed: {}".format(
-                sanitize_log_value(name), type(e).__name__))
-            return None
-
     def reconcile(self,
                   present: Mapping[str, Optional[int]],
                   remote_scan_ok: bool,
@@ -1874,15 +1693,11 @@ class TransferOwnership:
                   busy: Optional[Collection[str]] = None,
                   fresh_published: Optional[Collection[str]] = None) -> List[Tuple[str, str]]:
         """
-        Revoke and retire records whose files are gone or were never written;
-        a folder that holds no bytes counts as never written.
+        Revoke and retire records whose files are gone.
 
-        Step 1b also gives up an incomplete single-file claim whose final file
-        sits next to an lftp leftover on two consecutive checks while lftp has
-        no job for it.
-
-        Records with a staging phase follow their own rules and never the
-        downloads-folder rules above:
+        Records with a staging phase follow their own rules, and only a
+        published record (or a completed record from before staging) is
+        judged by the downloads folder:
         - transferring: kept through any number of idle checks while its
           staging folder holds anything, held or not, whether or not the
           seedbox copy is still there. A staging folder that is absent or
@@ -1936,7 +1751,7 @@ class TransferOwnership:
             # unverified notice are never judged by the downloads folder:
             # their bytes live in staging, so an empty or absent destination
             # and a seedbox copy that is gone say nothing about them (RESEARCH
-            # Pitfalls 1 and 2). Steps 1, 1b, 2 and 4 do not apply to them.
+            # Pitfalls 1 and 2). Steps 2 and 4 do not apply to them.
             phase = self._persist.ownership_phase(name)
             if phase == "transferring":
                 outcome = self._staged_idle_check(name, record_id, in_flight, busy_names, local_folder_ok,
@@ -1960,64 +1775,6 @@ class TransferOwnership:
                 # when the exemption ends; this method keeps no clock for it.
                 self._clear_absence(name, record_id)
                 continue
-
-            record = self._persist.ownership_get(name) if not complete else None
-            idle = (record is not None and in_flight is not None and name not in in_flight
-                    and local_folder_ok)
-
-            # 1. Abandoned claim (D-20). This is what stops a copy placed by
-            # hand after a stop at zero bytes, a failed lftp job or a queue
-            # lost in a restart from being marked complete later. Two
-            # consecutive checks are required so that one status listing that
-            # misses a just-submitted job cannot void a live claim. Voiding
-            # only removes delete permission; a later queue into the empty
-            # destination makes a fresh claim (D-16).
-            # The local scanner reports a leftover temp file under the final
-            # name with the temp file's size, and a folder with the sum of
-            # what is inside it, so an empty leftover, an empty folder, and a
-            # folder holding only empty sub-folders or empty leftovers all
-            # show as a local copy of size 0; size 0 can also mean "status
-            # file says nothing done" or a folder holding 0-byte files. The
-            # model's size only decides whether the disk is looked at, and the
-            # disk probe below remains the authority: anything with bytes
-            # keeps the claim so that a resume stays owned. A folder too large
-            # or too deep to check to the end, in which only empty things were
-            # seen, is given up as well, because a claim kept on such a folder
-            # could later be completed over files someone copied in.
-            if idle and (local_size is None or local_size == 0):
-                if self._destination_is_empty(name, record["is_dir"], exhausted_is_empty=True):
-                    count = previous_strikes.get(record_id, 0) + 1
-                    if count >= _ABANDONED_STRIKES:
-                        if self.retire(name, _CAUSE_ABANDONED):
-                            retired.append((name, _CAUSE_ABANDONED))
-                        continue
-                    strikes[record_id] = count
-
-            # 1b. Leftover next to the final file (owner decision 2026-11-30).
-            # lftp removes its status file and renames its temp file to the
-            # final name inside the job, so a leftover next to a final file
-            # while lftp has no job for the item means the final file did not
-            # come from that rename. SeedSyncarr cannot tell its own file from
-            # a hand-placed one then, and gives up the claim. Two consecutive
-            # checks with lftp status are required so that neither lftp's own
-            # finish nor a resume can be caught in between. A stale leftover
-            # next to a genuine download costs the pruning of that one file
-            # (accepted). Step 1 needs the final name absent, so the two steps
-            # never both count a strike in one check.
-            if idle and not record["is_dir"]:
-                leftover = self._leftover_beside_final(name)
-                if leftover is not None:
-                    count = previous_strikes.get(record_id, 0) + 1
-                    if count >= _ABANDONED_STRIKES:
-                        self.logger.warning(
-                            "'{}' has a leftover lftp file '{}' next to it and lftp is not transferring it. "
-                            "SeedSyncarr no longer treats this file as its own transfer and will not prune it; "
-                            "it is left for you to clean up.".format(
-                                sanitize_log_value(name), sanitize_log_value(os.path.basename(leftover))))
-                        if self.retire(name, _CAUSE_LEFTOVER):
-                            retired.append((name, _CAUSE_LEFTOVER))
-                        continue
-                    strikes[record_id] = count
 
             # 2. Local copy gone (D-18), even though the seedbox copy may
             # remain. D-21: an empty successful local listing is what an
