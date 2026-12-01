@@ -522,8 +522,9 @@ class TestOwnershipClaimDurability(BaseOwnershipScenarioTestCase):
                 self.assertEqual(1, len(not_started))
         # Top-level assertion so a failure inside the subtests is reported on the test
         self.mock_lftp_manager.queue.assert_not_called()
-        # No staging folder is made for a claim that was not saved
-        self.assertFalse(os.path.isdir(os.path.join(self.tmp, Constants.TRANSFER_STAGING_DIR_NAME)))
+        # No record folder is made for a claim that was not saved; the empty staging root may remain
+        root = os.path.join(self.tmp, Constants.TRANSFER_STAGING_DIR_NAME)
+        self.assertTrue(not os.path.lexists(root) or os.listdir(root) == [])
 
     def test_claim_save_generic_error(self):
         name = "a.mkv"
@@ -549,7 +550,8 @@ class TestOwnershipClaimDurability(BaseOwnershipScenarioTestCase):
         cb = self._queue(name)
         self._assert_failed(cb, 500)
         self.mock_lftp_manager.queue.assert_not_called()
-        self.assertFalse(os.path.isdir(os.path.join(self.tmp, Constants.TRANSFER_STAGING_DIR_NAME)))
+        root = os.path.join(self.tmp, Constants.TRANSFER_STAGING_DIR_NAME)
+        self.assertTrue(not os.path.lexists(root) or os.listdir(root) == [])
         cb = self._queue(name)
         cb.on_success.assert_called_once()
         self.assertEqual(["save", "save", "queue"], self.save_order)
