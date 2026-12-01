@@ -70,9 +70,9 @@ class ModelPipeline:
 
         ownership is the TransferOwnership collaborator (the same instance
         the Controller holds). This class only reports observations to it:
-        verified completion with the transferred files, which owned roots are
-        in the model, scan health and in-flight names. It never creates a
-        record (D-06).
+        which owned roots are in the model, scan health and in-flight names.
+        It never creates a record (D-06) and never completes one: completion
+        is the publication of a staged release, which the publisher does.
 
         publisher is the StagedPublisher and root_reservations the
         RootReservations the Controller holds. With both ownership and
@@ -92,9 +92,6 @@ class ModelPipeline:
         self._completion_gate = completion_gate
         self._on_lifecycle_reset = on_lifecycle_reset
         self._ownership = ownership
-        # Roots already warned about for exceeding the node limit; bounded by
-        # the owned roots (names without a record are dropped every cycle).
-        self._ownership_limit_warned = set()
         # Latest known scan health of each side; None until a result of that
         # kind was seen in this process run.
         self._remote_scan_ok: Optional[bool] = None
@@ -645,7 +642,8 @@ class ModelPipeline:
         _commit_downloaded_membership -> collect ownership observations ->
         release the lock. If the builder has no changes but a scan result
         arrived, collect ownership observations under the lock only. Then,
-        with no lock held: mark verified completions, reconcile records, save.
+        with no lock held: publish finished staged releases, reconcile
+        records, save.
 
         All model mutations are performed while holding self._model_lock — the
         SAME Lock object as Controller.__model_lock (D-03, single-underscore storage).
@@ -788,7 +786,6 @@ class ModelPipeline:
             return {}, {}
         owned = self._ownership.owned_roots()
         staged = self._ownership.staged_view()
-        self._ownership_limit_warned.intersection_update(owned)
         model_names = self._model.get_file_names()
         present: Dict[str, Optional[int]] = {}
         for name in owned:
@@ -832,39 +829,6 @@ class ModelPipeline:
             if child.remote_size is not None:
                 remote_files[rel_path] = child.remote_size
         return remote_files, False
-
-    def _transferred_rel_paths(self, name: str, file: ModelFile) -> Optional[List[str]]:
-        """The transferred files of a root, or None when there are too many to verify.
-
-        Transferred files are those that exist on the seedbox and locally
-        (D-03); a local-only file, such as a subtitle another tool added
-        during the transfer, is not transferred content (D-04). Must be
-        called while holding the model lock.
-        """
-        if not file.is_dir:
-            return [name]
-        rel_paths: List[str] = []
-        frontier = collections.deque((c, c.name) for c in file.get_children())
-        nodes_visited = 0
-        while frontier:
-            nodes_visited += 1
-            if nodes_visited > _AUTO_DELETE_BFS_NODE_LIMIT:
-                if name not in self._ownership_limit_warned:
-                    self._ownership_limit_warned.add(name)
-                    self.logger.warning(
-                        "Transfer of '{}' has too many files to verify ({} node limit); "
-                        "it is not eligible for pruning".format(
-                            sanitize_log_value(name), _AUTO_DELETE_BFS_NODE_LIMIT))
-                return None
-            child, rel_path = frontier.popleft()
-            # child.is_dir is the leaf test: a directory whose children are
-            # not scanned yet is never taken for a transferred file.
-            if not child.is_dir:
-                if child.remote_size is not None and child.local_size is not None:
-                    rel_paths.append(rel_path)
-                continue
-            frontier.extend((g, rel_path + "/" + g.name) for g in child.get_children())
-        return rel_paths
 
     def _apply_ownership_observations(self,
                                       present: Dict[str, Optional[int]],
