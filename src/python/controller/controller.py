@@ -185,6 +185,11 @@ class Controller:
             # this command at DEBUG, so a retry that stays refused does not
             # fill the log. It changes log levels only.
             self.quiet = bool(quiet)
+            # Set by the command processor when it refuses the command for a
+            # reason the UI must tell apart (see command_processor
+            # REFUSAL_KINDS). Never persisted; read by the web handler after
+            # the callbacks fired.
+            self.refusal_kind = None
             self.callbacks = []
 
         def add_callback(self, callback: ICallback):

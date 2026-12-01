@@ -32,11 +32,13 @@ import stat
 import tempfile
 import time
 import uuid
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from common import Constants
 from controller import Controller
 from controller import staged_publish
+from controller.command_processor import REFUSAL_KINDS
+from controller.completion_gate import Verdict
 from controller.controller_persist import ControllerPersist
 from controller.staged_publish import StagedPublisher
 from controller.transfer_ownership import TransferOwnership
@@ -902,3 +904,74 @@ class TestRefusalMessages(_TransferCase):
         self._assert_plain(self._message(callback))
         self.assertIsNone(self._record(MOVIE))
         self._assert_no_staging_folder()
+
+
+class TestRefusalKind(_TransferCase):
+    """WR-05: a refused USER queue names its reason so the UI tells a collision from a busy item."""
+
+    def _queue_command(self, name):
+        cmd = Controller.Command(Action.QUEUE, name)
+        callback = MagicMock()
+        cmd.add_callback(callback)
+        self.controller.queue_command(cmd)
+        self.controller.process()
+        return cmd, callback
+
+    def test_refusal_kinds_fixed_set(self):
+        self.assertEqual(frozenset({"collision", "busy", "staging_unavailable"}), REFUSAL_KINDS)
+
+    def test_new_command_has_no_refusal_kind(self):
+        self.assertIsNone(Controller.Command(Action.QUEUE, MOVIE).refusal_kind)
+
+    def test_collision_refusal_kind(self):
+        self._ready(MOVIE, 10)
+        self._place(MOVIE, 3)
+        cmd, callback = self._queue_command(MOVIE)
+        self._assert_refused(callback, 409)
+        self.assertEqual("collision", cmd.refusal_kind)
+
+    def test_held_root_refusal_kind_busy(self):
+        self._ready(MOVIE, 10)
+        token = self.controller._Controller__root_reservations.acquire(MOVIE, "delete")
+        self.assertIsNotNone(token)
+        self.addCleanup(token.release)
+        cmd, callback = self._queue_command(MOVIE)
+        self._assert_refused(callback, 409)
+        self.assertEqual("busy", cmd.refusal_kind)
+        self.mock_lftp_manager.queue.assert_not_called()
+
+    def test_publishing_refusal_kind_busy(self):
+        self._remote(MOVIE, 10)
+        pending = {MOVIE: {"size": 10, "mtime_ns": 1, "ino": 1, "dev": 1, "run": "r"}}
+        self._seed(MOVIE, phase="publishing", pending_files=pending)
+        self._put_model_file(MOVIE)
+        cmd, callback = self._queue_command(MOVIE)
+        self._assert_refused(callback, 409)
+        self.assertEqual("busy", cmd.refusal_kind)
+
+    def test_not_on_seedbox_has_no_refusal_kind(self):
+        self._cycle()
+        cmd, callback = self._queue_command("Absent.mkv")
+        self._assert_refused(callback, 404)
+        self.assertIsNone(cmd.refusal_kind)
+
+    def test_publish_unavailable_has_no_refusal_kind(self):
+        self._set_downloads(os.path.join(self.tmp, "absent"))
+        self._rebuild()
+        self._ready(MOVIE, 10, local_scan=False, staged_scan=False)
+        cmd, callback = self._queue_command(MOVIE)
+        self._assert_refused(callback, 503)
+        self.assertIsNone(cmd.refusal_kind)
+
+    def test_completion_not_verified_has_no_refusal_kind(self):
+        self.mock_completion_gate.verdict.return_value = Verdict.hold("still_downloading")
+        self._ready(MOVIE, 10)
+        cmd, callback = self._queue_command(MOVIE)
+        self._assert_refused(callback, 428)
+        self.assertIsNone(cmd.refusal_kind)
+
+    def test_successful_queue_has_no_refusal_kind(self):
+        self._ready(MOVIE, 10)
+        cmd, callback = self._queue_command(MOVIE)
+        callback.on_success.assert_called_once()
+        self.assertIsNone(cmd.refusal_kind)
