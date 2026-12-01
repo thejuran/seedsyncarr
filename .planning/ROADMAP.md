@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 11/24 plans executed
+**Plans:** 13/24 plans executed
 
 Plans:
 **Wave 1**
@@ -192,8 +192,8 @@ Plans:
 
 **Wave 3** *(blocked on Wave 2 completion)*
 
-- [ ] 131.1-12-PLAN.md — Publication: verify the staging folders, validate the staged release against the seedbox, save its file identities durably, move it with one no-replace move, sync both folders, re-read it, mark complete; "published" only after the synced move and the durable completing save; every failure keeps the staged data or leaves the copy unowned
-- [ ] 131.1-13-PLAN.md — "Delete staged copy" (only with a fresh idle answer from lftp) and "Dismiss notice" commands with server-side guards decided from the ownership record; Delete Local and Extract refused for staged-only data and for unverified copies; new transfers refused while safe moves are unavailable
+- [x] 131.1-12-PLAN.md — Publication: verify the staging folders, validate the staged release against the seedbox, save its file identities durably, move it with one no-replace move, sync both folders, re-read it, mark complete; "published" only after the synced move and the durable completing save; every failure keeps the staged data or leaves the copy unowned
+- [x] 131.1-13-PLAN.md — "Delete staged copy" (only with a fresh idle answer from lftp) and "Dismiss notice" commands with server-side guards decided from the ownership record; Delete Local and Extract refused for staged-only data and for unverified copies; new transfers refused while safe moves are unavailable
 
 **Wave 4** *(blocked on Wave 3 completion)*
 
