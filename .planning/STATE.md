@@ -2,10 +2,10 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: executing
-stopped_at: Phase 131.1 UI-SPEC approved
-last_updated: "2026-11-30T23:29:49.698Z"
-last_activity: 2026-11-30 -- Phase 131.1 execution started
+status: gaps_found
+stopped_at: "Phase 131.1 executed (24/24 plans); verification gaps_found — CR-01 blocks criterion 3 / STAGE-03; next /bm:plan-phase 131.1 --gaps"
+last_updated: "2026-12-01T03:45:00.000Z"
+last_activity: 2026-12-01 -- Phase 131.1 executed (24/24), verification gaps_found (1 blocking)
 progress:
   total_phases: 6
   completed_phases: 1
@@ -25,14 +25,16 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 131.1 (staging-based-transfer-ownership) — EXECUTING
-Plan: 1 of 24
-Status: Executing Phase 131.1
-Last activity: 2026-11-30 -- Phase 131.1 execution started
+Phase: 131.1 (staging-based-transfer-ownership) — GAPS FOUND
+Plan: 24 of 24 executed
+Status: Phase 131.1 executed 2026-12-01 on branch gsd/phase-131.1-staging-based-transfer-ownership (stacked on the unmerged Phase 131 branch). Local gates green (Python 3199 passed / 62 rar skips; ruff clean; Angular 760/760; Linux arm64 image 3287 passed). Code review: 1 blocker (CR-01), 6 warnings, SA-01..SA-04 set aside for owner ruling. Verification gaps_found 8/9: CR-01 confirmed by reproduction — a present-but-empty downloads folder (locked share / unmounted volume) retires every staged record at startup and after two idle checks; nothing deleted or wrongly pruned, but Held items, resume state and ownership of moved releases are lost. Verifier recommends folding WR-03 (staged scanner fatal on race/permission error) and WR-05 (every 409 shown as collision) into the gap plan.
+Last activity: 2026-12-01 -- Phase 131.1 executed (24/24), verification gaps_found (1 blocking)
 
 ## Accumulated Context
 
 ### Roadmap Evolution
+
+- 2026-12-01: Phase 131.1 executed: 24/24 plans in 12 waves; verification gaps_found (1 blocking: CR-01 empty-but-present downloads folder retires staged records, fails criterion 3 / STAGE-03). Open before tag: native amd64 PR CI (2 real-lftp tests overran 20 s only under qemu), e2e in PR CI, NAS checks, SA-03 0700 on /volume1, owner rulings SA-01/SA-02/SA-04.
 
 - 2026-11-30: Phase 131.1 planned: 24 plans in 12 waves (no-replace publish primitive, staged ownership records, Held state + Delete staged copy / Dismiss notice, crash recovery, the switch at wave 6, Phase 131 test rebase via a skip ledger closed in plan 23, docs, phase gate). Owner decisions at planning: D-49 (Failed/Pending lifecycle kept), D-50 (refuse transfers without safe publication), D-51 (unverified Held notice), D-52 (Held wording), D-53 (accepted same-name/same-size staging substitution, 0700 + unexpected-file block), D-54 (app-user and downloads-writable-account trust boundary). bm-plan-checker + Codex in parallel each round (3 revisions + targeted fix), final 0 blockers, Codex MEDIUM no open concerns. Nothing implemented.
 
@@ -230,8 +232,8 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 ## Session Continuity
 
 Last session: 2026-11-30T19:40:31.637Z
-Stopped at: Phase 131.1 UI-SPEC approved
-Next action: `/bm:plan-phase 131.1` (Codex plan review alongside the plan checker). Phase 131 still needs Linux PR CI at HEAD and owner rulings on WR-01 routing and wall-clock stamps.
+Stopped at: Phase 131.1 executed (24/24 plans), verification gaps_found (CR-01 blocking)
+Next action: `/bm:plan-phase 131.1 --gaps` (Codex plan review alongside the plan checker), after owner rulings on SA-01 (complete staged copy whose seedbox source vanished) and whether WR-03/WR-05 join the gap plan. Phase 131 still needs Linux PR CI at HEAD and owner rulings on WR-01 routing and wall-clock stamps.
 
 **Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
 
