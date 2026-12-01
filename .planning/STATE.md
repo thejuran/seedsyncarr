@@ -2,15 +2,15 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Phase 131.1 gap plans 31-32 (WR-01) ready to execute"
-stopped_at: "Phase 131.1 WR-01 gap-closure plans 131.1-31 and 131.1-32 planned 2026-12-01 (plan checker passed; Codex READY TO EXECUTE); WR-02/WR-03 to backlog by owner ruling; PR CI and NAS checks still pending"
-last_updated: "2026-12-01T19:00:00.000Z"
-last_activity: 2026-12-01 -- Phase 131.1 WR-01 gap plans 31-32 planned (checker passed, Codex READY TO EXECUTE)
+status: "Phase 131.1 WR-01 plans 31-32 executed; re-verification gaps_found (1 minor: mid-scan share drop), owner decision pending"
+stopped_at: "Phase 131.1 plans 31-32 executed 2026-12-01 (32/32); re-verification gaps_found 20/21, has_blocking_gaps false: staged scanner reads a mid-scan root loss as folders gone (review WR-01 round 2); owner to choose fix now or backlog; PR CI and NAS checks still pending"
+last_updated: "2026-12-01T20:30:00.000Z"
+last_activity: 2026-12-01 -- Phase 131.1 WR-01 gap plans 31-32 executed; re-verification gaps_found (1 minor)
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 53
-  completed_plans: 51
+  completed_plans: 53
   percent: 17
 ---
 
@@ -25,10 +25,10 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 131.1 (staging-based-transfer-ownership) — gap-closure plans 31-32 for WR-01 ready to execute (re-verification was human_needed 9/9)
-Plan: 30 of 32 executed (WR-01 plans 31-32 planned 2026-12-01; gap-closure plans 25-30 executed 2026-12-01)
-Status: Phase 131.1 executed 2026-12-01 on branch gsd/phase-131.1-staging-based-transfer-ownership (stacked on the unmerged Phase 131 branch). Local gates green (Python 3199 passed / 62 rar skips; ruff clean; Angular 760/760; Linux arm64 image 3287 passed). Code review: 1 blocker (CR-01), 6 warnings, SA-01..SA-04 set aside for owner ruling. Verification gaps_found 8/9: CR-01 confirmed by reproduction — a present-but-empty downloads folder (locked share / unmounted volume) retires every staged record at startup and after two idle checks; nothing deleted or wrongly pruned, but Held items, resume state and ownership of moved releases are lost. Verifier recommends folding WR-03 (staged scanner fatal on race/permission error) and WR-05 (every 409 shown as collision) into the gap plan. Gap closure 2026-12-01: plans 25-30 executed (CR-01 startup, idle rule and publication; D-55 queue refusal, support-check postponement and auto-queue pause; WR-03; WR-05). Gate 131.1-28 on the merged result: Python 3292 passed / 62 skipped (macOS, five modules excluded); ruff clean; Angular 776/776, lint clean; e2e type-check clean; Linux arm64 container, native on an arm64 Docker host 3380 passed / 62 rar skips; mutations M13-M25 all caught. SECURITY.md residuals 4 and 6, docs/CONFIGURATION.md and the CHANGELOG draft aligned; limits (a)-(g) documented as accepted by the owner (D-56). Native amd64 Linux and e2e pending PR CI. Re-verification 2026-12-01: human_needed 9/9 (CR-01 closed). Owner ruling the same day: fix WR-01 now; WR-02 and WR-03 go to the backlog. Plans 131.1-31 and 131.1-32 are planned for WR-01 and not yet executed.
-Last activity: 2026-12-01 -- Phase 131.1 WR-01 gap plans 31-32 planned (checker passed, Codex READY TO EXECUTE)
+Phase: 131.1 (staging-based-transfer-ownership) — WR-01 plans 31-32 executed; re-verification gaps_found 20/21 (1 minor gap, owner decision)
+Plan: 32 of 32 executed (WR-01 plans 31-32 executed 2026-12-01)
+Status: Phase 131.1 executed 2026-12-01 on branch gsd/phase-131.1-staging-based-transfer-ownership (stacked on the unmerged Phase 131 branch). Local gates green (Python 3199 passed / 62 rar skips; ruff clean; Angular 760/760; Linux arm64 image 3287 passed). Code review: 1 blocker (CR-01), 6 warnings, SA-01..SA-04 set aside for owner ruling. Verification gaps_found 8/9: CR-01 confirmed by reproduction — a present-but-empty downloads folder (locked share / unmounted volume) retires every staged record at startup and after two idle checks; nothing deleted or wrongly pruned, but Held items, resume state and ownership of moved releases are lost. Verifier recommends folding WR-03 (staged scanner fatal on race/permission error) and WR-05 (every 409 shown as collision) into the gap plan. Gap closure 2026-12-01: plans 25-30 executed (CR-01 startup, idle rule and publication; D-55 queue refusal, support-check postponement and auto-queue pause; WR-03; WR-05). Gate 131.1-28 on the merged result: Python 3292 passed / 62 skipped (macOS, five modules excluded); ruff clean; Angular 776/776, lint clean; e2e type-check clean; Linux arm64 container, native on an arm64 Docker host 3380 passed / 62 rar skips; mutations M13-M25 all caught. SECURITY.md residuals 4 and 6, docs/CONFIGURATION.md and the CHANGELOG draft aligned; limits (a)-(g) documented as accepted by the owner (D-56). Native amd64 Linux and e2e pending PR CI. Re-verification 2026-12-01: human_needed 9/9 (CR-01 closed). Owner ruling the same day: fix WR-01 now; WR-02 and WR-03 go to the backlog. Plans 131.1-31 and 131.1-32 executed 2026-12-01: Python 3320 passed / 62 skipped (macOS exclusions), ruff clean, mutations M26-M38 all caught. Code review re-review: 1 warning (staged scanner checks the root only at scan start; a share drop mid-scan reads as folders gone, so a finished unpublished release can be re-sent to lftp if the share returns within one scan interval), 4 info, SA-01 (gate waits logged at DEBUG only). Re-verification gaps_found 20/21, has_blocking_gaps false; verifier recommends fixing before the tag (owner ruling to close WR-01 fully). docs/CONFIGURATION.md:120 confirmed still accurate.
+Last activity: 2026-12-01 -- Phase 131.1 WR-01 gap plans 31-32 executed; re-verification gaps_found (1 minor)
 
 ## Accumulated Context
 
@@ -244,7 +244,7 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 ## Session Continuity
 
 Last session: 2026-12-01T15:17:25.419Z
-Stopped at: Phase 131.1 gap-closure plans 25-30 executed (30/30 plans); gate 131.1-28 green locally (native amd64 Linux and e2e pending PR CI); re-verification pending
+Stopped at: Phase 131.1 WR-01 plans 31-32 executed (32/32 plans); re-verification gaps_found 20/21 (mid-scan root loss, minor); owner decision: fix now via /bm:plan-phase 131.1 --gaps or backlog; native amd64 Linux and e2e pending PR CI
 Next action: re-verification of Phase 131.1 (bm-verifier) on the gap-closure result; then PR CI (native amd64 Linux, e2e). Phase 131 still needs Linux PR CI at HEAD and owner rulings on WR-01 routing and wall-clock stamps.
 
 **Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
