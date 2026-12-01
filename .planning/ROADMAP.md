@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 18/24 plans executed
+**Plans:** 19/24 plans executed
 
 Plans:
 **Wave 1**
@@ -214,7 +214,7 @@ Plans:
 
 **Wave 8** *(blocked on Wave 7 completion)*
 
-- [ ] 131.1-18-PLAN.md — Remaining downloads-folder-era ownership tests parked under a ledger with a baseline of every test id and one row per parked test; full suite green again
+- [x] 131.1-18-PLAN.md — Remaining downloads-folder-era ownership tests parked under a ledger with a baseline of every test id and one row per parked test; full suite green again
 
 **Wave 9** *(blocked on Wave 8 completion)*
 
