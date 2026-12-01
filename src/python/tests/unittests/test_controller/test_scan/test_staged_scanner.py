@@ -3,10 +3,11 @@ import os
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from common import Constants
-from controller.scan import ScannerError, StagedScanner
+from controller.scan import ScannerError, ScannerProcess, StagedScanner
+from controller.scan import staged_scanner as staged_scanner_module
 from system import SystemScannerError
 
 
@@ -40,14 +41,91 @@ class TestStagedScanner(unittest.TestCase):
         scanner.logger = silent
         return scanner
 
-    def test_missing_staging_root_is_empty(self):
-        self.assertEqual(([], None, None), self._scanner().scan())
+    @staticmethod
+    def _split(files):
+        """(names of the record roots, sorted unread ids from the reserved root)."""
+        unread_name = getattr(staged_scanner_module, "UNREAD_ROOT_NAME", None)
+        roots = [f.name for f in files if f.name != unread_name]
+        unread = []
+        for f in files:
+            if unread_name is not None and f.name == unread_name:
+                unread = sorted(c.name for c in f.children)
+        return roots, unread
 
-    def test_symlinked_staging_root_is_treated_as_absent(self):
+    def _assert_recoverable_failure(self, scanner):
+        with self.assertRaises(ScannerError) as ctx:
+            scanner.scan()
+        self.assertTrue(ctx.exception.recoverable)
+
+    def test_missing_staging_root_is_a_recoverable_failed_scan(self):
+        scanner, records = self._recording_scanner()
+        for _ in range(3):
+            self._assert_recoverable_failure(scanner)
+        self.assertEqual(1, len(self._messages(records, logging.DEBUG, "staging folder")))
+        self.assertEqual([], [r for r in records if r.levelno >= logging.WARNING])
+        for r in records:
+            self.assertNotIn(self.root, r.getMessage())
+            self.assertNotIn(self.temp_dir, r.getMessage())
+
+    def test_symlinked_staging_root_is_a_recoverable_failed_scan(self):
         target = os.path.join(self.temp_dir, "elsewhere")
         os.makedirs(os.path.join(target, ID1))
         os.symlink(target, self.root)
-        self.assertEqual(([], None, None), self._scanner().scan())
+        self._assert_recoverable_failure(self._scanner())
+
+    def test_staging_root_that_is_a_file_is_a_recoverable_failed_scan(self):
+        with open(self.root, "wb") as f:
+            f.write(b"x")
+        self._assert_recoverable_failure(self._scanner())
+
+    def test_missing_root_is_reported_again_after_it_was_back(self):
+        scanner, records = self._recording_scanner()
+
+        def root_lines():
+            return self._messages(records, logging.DEBUG, "staging folder")
+
+        self._assert_recoverable_failure(scanner)
+        self.assertEqual(1, len(root_lines()))
+
+        self._touch(ID1, "A.mkv")
+        files, _, _ = scanner.scan()
+        self.assertEqual(([ID1], []), self._split(files))
+
+        moved = self.root + "-moved"
+        os.rename(self.root, moved)
+        self._assert_recoverable_failure(scanner)
+        self.assertEqual(2, len(root_lines()))
+
+        os.rename(moved, self.root)
+        files, _, _ = scanner.scan()
+        self.assertEqual(([ID1], []), self._split(files))
+
+    def test_scanner_process_stamps_good_and_failed_results_with_a_monotonic_start(self):
+        stub = MagicMock()
+        process = ScannerProcess(scanner=stub, interval_in_ms=0, verbose=False)
+        results = MagicMock()
+        process._ScannerProcess__queue = results
+        with patch("controller.scan.scanner_process.time.monotonic", return_value=4242.5):
+            stub.scan.return_value = ([], None, None)
+            process.run_loop()
+            stub.scan.side_effect = ScannerError("unavailable", recoverable=True)
+            process.run_loop()
+        self.assertEqual(2, results.put.call_count)
+        good, failed = (c.args[0] for c in results.put.call_args_list)
+        self.assertFalse(good.failed)
+        self.assertTrue(failed.failed)
+        self.assertEqual(4242.5, getattr(good, "monotonic_start", None))
+        self.assertEqual(4242.5, getattr(failed, "monotonic_start", None))
+
+    def test_unread_marker_is_absent_when_every_folder_is_read(self):
+        from controller.scan import UNREAD_ROOT_NAME
+        from controller.scan.staged_scanner import is_record_id
+        self._touch(ID1, "A.mkv")
+        self._touch(ID2, "B.mkv")
+        files, _, _ = self._scanner().scan()
+        self.assertNotIn(UNREAD_ROOT_NAME, [f.name for f in files])
+        self.assertEqual([ID1, ID2], [f.name for f in files])
+        self.assertFalse(is_record_id(UNREAD_ROOT_NAME))
 
     def test_lists_record_folders(self):
         self._touch(ID1, "Pack", "e1.mkv", size=10)
@@ -231,7 +309,7 @@ class TestStagedScanner(unittest.TestCase):
         with self._scan_raising_for(ID1, lambda p: PermissionError(13, "Permission denied", p)):
             for _ in range(3):
                 files, _, _ = scanner.scan()
-                self.assertEqual([ID2], [f.name for f in files])
+                self.assertEqual(([ID2], [ID1]), self._split(files))
 
         self.assertEqual(1, len(self._messages(records, logging.WARNING, ID1, "PermissionError")))
         for r in records:
@@ -247,7 +325,7 @@ class TestStagedScanner(unittest.TestCase):
         with self._scan_raising_for(ID1, lambda p: SystemScannerError("unreadable")):
             files, _, _ = scanner.scan()
 
-        self.assertEqual([ID2], [f.name for f in files])
+        self.assertEqual(([ID2], [ID1]), self._split(files))
         self.assertEqual(1, len(self._messages(records, logging.WARNING)))
 
     def test_readable_again_folder_is_reported_again(self):
@@ -257,10 +335,10 @@ class TestStagedScanner(unittest.TestCase):
 
         with self._scan_raising_for(ID1, lambda p: PermissionError(13, "Permission denied", p)):
             files, _, _ = scanner.scan()
-        self.assertEqual([ID2], [f.name for f in files])
+        self.assertEqual(([ID2], [ID1]), self._split(files))
 
         files, _, _ = scanner.scan()
-        self.assertEqual([ID1, ID2], [f.name for f in files])
+        self.assertEqual(([ID1, ID2], []), self._split(files))
 
     def test_root_stat_error_is_recoverable(self):
         self._touch(ID1, "A.mkv")
@@ -280,14 +358,14 @@ class TestStagedScanner(unittest.TestCase):
                 self._scanner().scan()
         self.assertTrue(ctx.exception.recoverable)
 
-    def test_root_vanishing_before_listing_is_empty(self):
+    def test_root_vanishing_before_listing_is_a_recoverable_failed_scan(self):
         self._touch(ID1, "A.mkv")
 
         def vanish(real_scandir):
             raise FileNotFoundError(2, "No such file or directory")
 
         with self._scandir_for_root(vanish):
-            self.assertEqual(([], None, None), self._scanner().scan())
+            self._assert_recoverable_failure(self._scanner())
 
     def test_error_while_iterating_root_is_recoverable(self):
         self._touch(ID1, "A.mkv")
@@ -348,7 +426,7 @@ class TestStagedScanner(unittest.TestCase):
         with self._scandir_for_root(_Listing):
             files, _, _ = scanner.scan()
 
-        self.assertEqual([ID2], [f.name for f in files])
+        self.assertEqual(([ID2], [ID1]), self._split(files))
         self.assertEqual(1, len(self._messages(records, logging.WARNING, ID1)))
 
     def test_unreadable_folder_is_warned_again_after_it_recovered(self):
@@ -373,12 +451,61 @@ class TestStagedScanner(unittest.TestCase):
             len(self._messages(records, logging.DEBUG, ID1, "PermissionError")), 1)
 
         files, _, _ = scanner.scan()
-        self.assertEqual([ID1, ID2], [f.name for f in files])
+        self.assertEqual(([ID1, ID2], []), self._split(files))
         self.assertEqual(1, len(warnings()))
 
         with self._scan_raising_for(ID1, denied):
             scanner.scan()
         self.assertEqual(2, len(warnings()))
+
+    def _lstat_raising_for(self, record_id, exc):
+        real_lstat = os.lstat
+        path = os.path.join(self.root, record_id)
+
+        def lstat(p, *args, **kwargs):
+            if os.fspath(p) == path:
+                raise exc
+            return real_lstat(p, *args, **kwargs)
+        return patch("controller.scan.staged_scanner.os.lstat", side_effect=lstat)
+
+    def test_folder_that_cannot_be_reached_is_unread_not_gone(self):
+        for exc in (PermissionError(13, "Permission denied"), OSError(5, "Input/output error")):
+            with self.subTest(error=type(exc).__name__, errno=exc.errno):
+                shutil.rmtree(self.root, True)
+                self._touch(ID1, "A.mkv")
+                self._touch(ID2, "B.mkv")
+                scanner, records = self._recording_scanner()
+                with self._scan_raising_for(ID1, lambda p: SystemScannerError("unreadable")):
+                    with self._lstat_raising_for(ID1, exc):
+                        files, _, _ = scanner.scan()
+                self.assertEqual(([ID2], [ID1]), self._split(files))
+                self.assertEqual(1, len(self._messages(records, logging.WARNING)))
+
+    def test_folder_replaced_by_a_file_or_a_link_is_not_unread(self):
+        def by_file(path):
+            shutil.rmtree(path)
+            with open(path, "wb") as f:
+                f.write(b"x")
+            return NotADirectoryError(20, "Not a directory", path)
+
+        def by_link(path):
+            shutil.rmtree(path)
+            target = os.path.join(self.temp_dir, "linked-target")
+            os.makedirs(target, exist_ok=True)
+            os.symlink(target, path)
+            return SystemScannerError("replaced")
+
+        for name, replace in (("file", by_file), ("link", by_link)):
+            with self.subTest(replaced_by=name):
+                shutil.rmtree(self.root, True)
+                self._touch(ID1, "A.mkv")
+                self._touch(ID2, "B.mkv")
+                scanner, _ = self._recording_scanner()
+                with self._scan_raising_for(ID1, replace):
+                    files, _, _ = scanner.scan()
+                self.assertEqual(([ID2], []), self._split(files))
+                files, _, _ = scanner.scan()
+                self.assertEqual(([ID2], []), self._split(files))
 
     def test_root_error_is_reported_again_after_a_successful_scan(self):
         self._touch(ID1, "A.mkv")

@@ -3152,3 +3152,34 @@ class TestAutoQueueStagingPause(unittest.TestCase):
         self.assertEqual([self.FILE], self._queued_names())
         self.assertEqual(0, len(self._lines(self.PAUSE_LINE, logging.WARNING)))
         self.assertEqual(0, len(self._lines(self.RESUME_LINE, logging.INFO)))
+
+    # Review WR-01: a transfer recorded in staging waits for a fresh staged listing
+
+    def test_sweep_leaves_out_a_name_whose_staged_listing_is_not_fresh(self):
+        files = []
+        for name in ("a", "b"):
+            f = ModelFile(name, False)
+            f.remote_size = 200
+            f.local_size = 100
+            files.append(f)
+        self.model_files = files
+        self._set_scan(1000)
+        self.controller.is_staging_unavailable.return_value = False
+        fresh = {"a": False, "b": True}
+        self.controller.is_staged_listing_fresh.side_effect = lambda n: fresh[n]
+        auto_queue = AutoQueue(self.context, AutoQueuePersist(), self.controller)
+        auto_queue.process()
+        auto_queue.process()
+        self.assertEqual(["b"], self._queued_names())
+
+        # Fresh now, remote scan clock unchanged: no retry wait was stamped while it waited
+        fresh["a"] = True
+        auto_queue.process()
+        self.assertEqual(["b", "a"], self._queued_names())
+
+    def test_sweep_asks_about_the_staged_listing_after_the_pause_check(self):
+        self.controller.is_staging_unavailable.return_value = True
+        auto_queue = AutoQueue(self.context, AutoQueuePersist(), self.controller)
+        auto_queue.process()
+        self.controller.is_staged_listing_fresh.assert_not_called()
+        self.controller.queue_command.assert_not_called()

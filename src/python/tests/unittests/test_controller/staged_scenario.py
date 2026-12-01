@@ -19,6 +19,7 @@ setting fail_ordinary or fail_strict (True, or a callable answering per call).
 Production code never imports this module.
 """
 
+import contextlib
 import os
 import shutil
 import tempfile
@@ -32,7 +33,7 @@ from controller import Controller
 from controller.controller_persist import ControllerPersist
 from controller.model_builder import ModelBuilder
 from controller.model_pipeline import ModelPipeline
-from controller.scan import LocalScanner, ScannerResult, StagedScanner
+from controller.scan import LocalScanner, ScannerError, ScannerResult, StagedScanner
 from controller.webhook_manager import WebhookManager
 from lftp import LftpJobStatus
 from model import ModelFile
@@ -112,6 +113,9 @@ class StagedScenarioBase(BaseControllerTestCase):
         mono_patch = patch("controller.staged_publish._monotonic", new=lambda: self._mono)
         mono_patch.start()
         self.addCleanup(mono_patch.stop)
+        pipeline_mono_patch = patch("controller.model_pipeline._monotonic", create=True, new=lambda: self._mono)
+        pipeline_mono_patch.start()
+        self.addCleanup(pipeline_mono_patch.stop)
 
         self._remote_listing: "OrderedDict[str, SystemFile]" = OrderedDict()
         self._job_names = []
@@ -322,8 +326,39 @@ class StagedScenarioBase(BaseControllerTestCase):
         return files
 
     def _staged_result(self, offset: float = 0):
-        """A real staged scan stamped offset seconds from the current clock."""
-        return ScannerResult(timestamp=self._clock + timedelta(seconds=offset), files=self._scan_staged())
+        """A real staged scan stamped offset seconds from the current clock, made as the scanner
+        process makes it: a recoverable scanner error is a failed result, and good and failed
+        results carry the harness monotonic clock as their scan start."""
+        stamp = self._clock + timedelta(seconds=offset)
+        try:
+            files = self._scan_staged()
+        except ScannerError as e:
+            if not e.recoverable:
+                raise
+            result = ScannerResult(timestamp=stamp, files=[], failed=True, error_message=str(e))
+        else:
+            result = ScannerResult(timestamp=stamp, files=files)
+        result.monotonic_start = self._mono
+        return result
+
+    @contextlib.contextmanager
+    def _display_scan_failing_for(self, name: str, error: Optional[Exception] = None):
+        """Within the block, the staged scanner's scan of name's record folder raises error
+        (default PermissionError); every other scan is real. The publisher reads staging
+        through its own chain and is not affected."""
+        from system import SystemScanner as RealScanner
+        real_scan = RealScanner.scan
+
+        def scan(this):
+            record_id = self.persist.ownership_id(name)
+            if record_id is not None and os.path.basename(this.path_to_scan) == record_id:
+                if error is not None:
+                    raise error
+                raise PermissionError(13, "Permission denied", this.path_to_scan)
+            return real_scan(this)
+
+        with patch("controller.scan.staged_scanner.SystemScanner.scan", autospec=True, side_effect=scan):
+            yield
 
     def _result(self, spec, real_scan):
         """None for False/None, a scan stamped now for True, a result as given, files stamped now for a list,
@@ -349,7 +384,10 @@ class StagedScenarioBase(BaseControllerTestCase):
         self._tick()
         remote = self._result(remote_scan, self._remote_files)
         local = self._result(local_scan, self._scan_local)
-        staged = self._result(staged_scan, self._scan_staged)
+        if staged_scan is True:
+            staged = self._staged_result()
+        else:
+            staged = self._result(staged_scan, self._scan_staged)
         active = self._result(active_scan, list)
         self.mock_scan_manager.pop_latest_results.return_value = (remote, local, active)
         self.mock_scan_manager.pop_latest_staged_result.return_value = staged

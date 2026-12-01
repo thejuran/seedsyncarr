@@ -26,6 +26,7 @@ Controller.process() on a temporary downloads folder, with lftp mocked
 
 import errno
 import os
+import shutil
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
@@ -515,6 +516,133 @@ class TestStagedSnapshots(_StagedCase):
         self._cycle(local_scan=False, staged_scan=False)
         self.assertEqual(DOWNLOADING, self._state(MOVIE))
         self._assert_no_queue(MOVIE)
+
+
+class TestStagedListingFreshness(_StagedCase):
+    """Review WR-01: the staged listing is kept when a staged scan fails or a record folder
+    cannot be read, and the automatic queue is told whether it is fresh for a name."""
+
+    def _partial_with_job(self):
+        """A transferring record with a partial of 4 of 10 bytes, its job listed, one cycle."""
+        rid = self._movie(staged=4, job=True)
+        self._cycle()
+        self.assertEqual(4, self._fed(MOVIE).file.size)
+        return rid
+
+    def _pipeline(self):
+        return self.controller._Controller__model_pipeline
+
+    def _fresh(self, name=MOVIE):
+        return self._pipeline().staged_listing_fresh(name)
+
+    def _failed_staged(self):
+        result = ScannerResult(timestamp=self._clock, files=[], failed=True, error_message="unavailable")
+        result.monotonic_start = self._mono
+        return result
+
+    def test_failed_staged_scan_keeps_the_listing(self):
+        self._partial_with_job()
+        self._cycle(staged_scan=self._failed_staged())
+        self.assertEqual(4, self._fed(MOVIE).file.size)
+
+    def test_unread_folder_keeps_its_last_listing(self):
+        self._partial_with_job()
+        with self._display_scan_failing_for(MOVIE):
+            for _ in range(2):
+                self._cycle()
+                entry = self._fed(MOVIE)
+                self.assertIsNotNone(entry.file)
+                self.assertEqual(4, entry.file.size)
+
+    def test_kept_listing_of_an_unread_folder_never_beats_a_newer_active_snapshot(self):
+        self._partial_with_job()
+        with self._display_scan_failing_for(MOVIE):
+            self._cycle(active_scan={MOVIE: 8})
+            self.assertEqual(8, self._fed(MOVIE).file.size)
+            for _ in range(2):
+                self._cycle()
+                self.assertEqual(8, self._fed(MOVIE).file.size)
+
+    def test_unread_folder_without_an_earlier_listing_has_no_snapshot(self):
+        self._partial_with_job()
+        self._restart()
+        with self._display_scan_failing_for(MOVIE):
+            self._cycle()
+            self.assertIsNone(self._fed(MOVIE).file)
+
+    def test_staged_listing_fresh_rules(self):
+        self._partial_with_job()
+        self._restart()
+        self.assertTrue(self._fresh("Nothing.mkv"))
+        # No staged scan was fed in this run yet
+        self.assertFalse(self._fresh())
+        self._jobs(MOVIE)
+        self._cycle()
+        # The job is listed
+        self.assertFalse(self._fresh())
+        self._tick()
+        mid = self._staged_result()
+        self._jobs()
+        self._cycle(staged_scan=mid)
+        # That scan started before the job was seen gone
+        self.assertFalse(self._fresh())
+        self._cycle()
+        self.assertTrue(self._fresh())
+        self._cycle(staged_scan=self._failed_staged())
+        self.assertFalse(self._fresh())
+        # A good scan that started before the failed one was read
+        self._cycle(staged_scan=mid)
+        self.assertFalse(self._fresh())
+        self._cycle()
+        self.assertTrue(self._fresh())
+        with self._display_scan_failing_for(MOVIE):
+            self._cycle()
+            self.assertFalse(self._fresh())
+        self._cycle()
+        self.assertTrue(self._fresh())
+
+    def test_record_whose_folder_is_confirmed_absent_qualifies(self):
+        self._partial_with_job()
+        shutil.rmtree(self._record_dir(MOVIE))
+        self._jobs()
+        self._cycles(2)
+        self.assertTrue(self._fresh())
+        self.assertIsNotNone(self._record(MOVIE))
+
+    def test_gate_state_follows_the_record(self):
+        self._partial_with_job()
+        self._jobs()
+        self._cycle()
+        self.persist.ownership_remove(MOVIE)
+        self._cycle()
+        self.assertTrue(self._fresh())
+        self.assertNotIn(MOVIE, self._pipeline()._staged_idle_marks)
+
+        self._seed(MOVIE)
+        self._cycle()
+        self.assertFalse(self._fresh())
+        self._cycle()
+        self.assertTrue(self._fresh())
+
+        # Replaced by a new record of the same name, with no cycle in between
+        old_id = self._record(MOVIE)["id"]
+        self.persist.ownership_remove(MOVIE)
+        self._seed(MOVIE)
+        self.assertNotEqual(old_id, self._record(MOVIE)["id"])
+        self._cycle()
+        self.assertFalse(self._fresh())
+        self._cycle()
+        self.assertTrue(self._fresh())
+
+        # lftp's status unavailable for one cycle
+        self.mock_lftp_manager.status.side_effect = lambda: None
+        self._cycle()
+        self.assertFalse(self._fresh())
+        self.mock_lftp_manager.status.side_effect = self._statuses
+        self._cycle()
+        self.assertFalse(self._fresh())
+        self._cycle()
+        self.assertTrue(self._fresh())
 
 
 class TestStagedHeldRows(_StagedCase):
