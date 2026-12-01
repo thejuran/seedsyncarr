@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 24/30 plans executed (16 waves; 131.1-25 to 131.1-30 are gap closure, planned and not executed)
+**Plans:** 27/30 plans executed
 
 Plans:
 **Wave 1**
@@ -235,9 +235,9 @@ Plans:
 
 **Wave 13** *(gap closure; blocked on Wave 12 completion)*
 
-- [ ] 131.1-25-PLAN.md — A missing staging folder means "unknown, keep everything": staged, Held and publishing records survive an empty-but-present downloads folder at startup, across idle checks and through publication attempts; the empty-listing rule (D-21) reaches the idle rule (verification gap, criterion 3, blocking; first part)
-- [ ] 131.1-26-PLAN.md — Staged scanner: a staging folder that vanishes or cannot be read is skipped and reported instead of stopping the service (review WR-03)
-- [ ] 131.1-27-PLAN.md — A refused queue says why: the "move or delete it" message only for a real collision, "try again in a moment" for a release that is being published or is busy, and its own message when the staging folder is unavailable (review WR-05; UI side of owner decision D-55)
+- [x] 131.1-25-PLAN.md — A missing staging folder means "unknown, keep everything": staged, Held and publishing records survive an empty-but-present downloads folder at startup, across idle checks and through publication attempts; the empty-listing rule (D-21) reaches the idle rule (verification gap, criterion 3, blocking; first part)
+- [x] 131.1-26-PLAN.md — Staged scanner: a staging folder that vanishes or cannot be read is skipped and reported instead of stopping the service (review WR-03)
+- [x] 131.1-27-PLAN.md — A refused queue says why: the "move or delete it" message only for a real collision, "try again in a moment" for a release that is being published or is busy, and its own message when the staging folder is unavailable (review WR-05; UI side of owner decision D-55)
 
 **Wave 14** *(gap closure; blocked on Wave 13 completion)*
 
