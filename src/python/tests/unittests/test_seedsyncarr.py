@@ -7,6 +7,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 import traceback
 import unittest
 import uuid
@@ -1088,3 +1089,68 @@ class TestSeedsyncarrSignalShutdownRequest(unittest.TestCase):
             Seedsyncarr.signal(fake, signal.SIGTERM, None)
 
         fake.context.logger.exception.assert_called_once()
+
+
+class TestSeedsyncarrStrictPersist(unittest.TestCase):
+    """The application gives the controller a second, durable save callback.
+
+    The strict callback writes the controller state with a required sync of
+    the state folder; the ordinary callback and every other save keep their
+    best-effort folder sync.
+    """
+
+    def _app(self):
+        app = Seedsyncarr.__new__(Seedsyncarr)
+        app._Seedsyncarr__persist_lock = threading.Lock()
+        app._Seedsyncarr__controller = None
+        app.context = MagicMock()
+        app.config_path = "/config/settings.cfg"
+        app.controller_persist = MagicMock()
+        app.controller_persist_path = "/config/controller.persist"
+        app.auto_queue_persist = MagicMock()
+        app.auto_queue_persist_path = "/config/autoqueue.persist"
+        return app
+
+    def test_strict_persist_callback_given_to_controller(self):
+        app = self._app()
+        captured = {}
+
+        class _Built(Exception):
+            pass
+
+        def _controller(*args, **kwargs):
+            captured.update(kwargs)
+            raise _Built()
+
+        with patch("seedsyncarr.Controller", side_effect=_controller), \
+                patch("seedsyncarr.WebhookManager"), \
+                patch.object(Seedsyncarr, "_reencrypt_plaintext_if_needed"), \
+                patch.object(Seedsyncarr, "_emit_startup_warnings"), \
+                patch.object(Seedsyncarr, "_emit_decrypt_warnings"):
+            with self.assertRaises(_Built):
+                app.run()
+        strict = captured.get("strict_persist_callback")
+        self.assertTrue(callable(strict))
+        self.assertNotEqual(captured.get("persist_callback"), strict)
+        self.assertEqual(getattr(app, "_persist_controller_durably", None), strict)
+
+    def test_strict_persist_writes_with_required_folder_sync(self):
+        app = self._app()
+        app._persist_controller_durably()
+        app.controller_persist.to_file.assert_called_once_with("/config/controller.persist",
+                                                                strict_dir_fsync=True)
+        app.auto_queue_persist.to_file.assert_not_called()
+        app.context.config.to_file.assert_not_called()
+
+    def test_strict_persist_failure_raises(self):
+        app = self._app()
+        app.controller_persist.to_file.side_effect = OSError("folder sync failed")
+        with self.assertRaises(OSError):
+            app._persist_controller_durably()
+        # The persist lock is released on the failure path.
+        self.assertTrue(app._Seedsyncarr__persist_lock.acquire(blocking=False))
+
+    def test_ordinary_persist_callback_unchanged(self):
+        app = self._app()
+        app._persist_controller_now()
+        app.controller_persist.to_file.assert_called_once_with("/config/controller.persist")

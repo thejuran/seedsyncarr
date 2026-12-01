@@ -156,9 +156,12 @@ class Seedsyncarr:
         # Create controller
         # The persist callback saves the controller persist as soon as an
         # import notice is credited, closing the crash window between the
-        # credit and the next periodic save.
+        # credit and the next periodic save. The strict callback is the
+        # durable save that gates moving a staged transfer into the
+        # downloads folder.
         controller = Controller(self.context, self.controller_persist, webhook_manager,
-                                persist_callback=self._persist_controller_now)
+                                persist_callback=self._persist_controller_now,
+                                strict_persist_callback=self._persist_controller_durably)
         self.__controller = controller
 
         # Create auto queue
@@ -285,6 +288,17 @@ class Seedsyncarr:
         """
         with self.__persist_lock:
             self.controller_persist.to_file(self.controller_persist_path)
+
+    def _persist_controller_durably(self):
+        """Write only the controller persist, now, with a required sync of the state folder.
+
+        Called by the ownership object for the two saves that gate a
+        publication into the downloads folder (before the move and at
+        completion). A failure raises and the publication waits. Shares the
+        persist lock with persist() and _persist_controller_now().
+        """
+        with self.__persist_lock:
+            self.controller_persist.to_file(self.controller_persist_path, strict_dir_fsync=True)
 
     def signal(self, signum: int, _):
         # Signals is a generated enum

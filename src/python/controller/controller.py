@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 import collections
+import os
 import threading
 import time
 from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
@@ -17,6 +18,7 @@ from .completion_gate import CompletionGate, Verdict
 from .transfer_ownership import TRANSIENT_REASONS, TransferOwnership
 from .auto_delete_manager import AutoDeleteManager
 from .model_pipeline import ModelPipeline
+from .staged_publish import StagedPublisher
 from .webhook_manager import WebhookManager
 from .extract import ExtractStatusResult, ExtractCompletedResult
 from .model_builder import ModelBuilder
@@ -53,6 +55,16 @@ _PRUNING_UPGRADE_NOTICE = (
     ", including partial downloads started before this upgrade."
     " Review and clean up these files manually when appropriate."
     " New transfers recorded by SeedSyncarr remain eligible for pruning after import."
+)
+
+# D-45: logged with the D-09 notice above on the same first start after an
+# upgrade of existing state; the D-09 wording is the owner's and must not
+# change.
+_STAGING_UPGRADE_NOTICE = (
+    "Transfer staging upgrade: downloads are now written to a hidden staging folder and moved into the downloads"
+    " folder when complete. Finish active transfers before upgrading. A partial download left in the downloads"
+    " folder by an earlier version is not resumed, adopted or deleted: inspect it, move it aside or delete it, then"
+    " queue the download again."
 )
 
 # Human-readable deferral reasons for AutoDeleteManager's retriable skip codes
@@ -182,7 +194,8 @@ class Controller:
                  context: Context,
                  persist: ControllerPersist,
                  webhook_manager: WebhookManager,
-                 persist_callback: Optional[Callable[[], None]] = None):
+                 persist_callback: Optional[Callable[[], None]] = None,
+                 strict_persist_callback: Optional[Callable[[], None]] = None):
         self.__context = context
         self.__persist = persist
         self.__webhook_manager = webhook_manager
@@ -190,6 +203,10 @@ class Controller:
         # early import credit so a crash before the periodic save cannot lose
         # it. Invoked on the controller thread with no controller lock held.
         self.__persist_callback = persist_callback
+        # Writes the controller persist with a required sync of the state
+        # folder. Only the ownership object calls it, for the two saves that
+        # gate a publication; without it nothing is ever published.
+        self.__strict_persist_callback = strict_persist_callback
         # Pending webhook import notices keyed (root_name, matched_name);
         # controller thread only.
         self.__pending_child_notices: "collections.OrderedDict[Tuple[str, str], _PendingNotice]" = \
@@ -216,6 +233,7 @@ class Controller:
         # corruption log and backup.
         if self.__persist.legacy_upgrade:
             self.logger.warning(_PRUNING_UPGRADE_NOTICE)
+            self.logger.warning(_STAGING_UPGRADE_NOTICE)
             self.__persist.legacy_upgrade = False
             if self.__persist_callback is not None:
                 try:
@@ -364,15 +382,46 @@ class Controller:
             persist=self.__persist,
             logger=self.logger,
             persist_callback=self.__persist_callback,
+            strict_persist_callback=self.__strict_persist_callback,
         )
+        self.__root_reservations = RootReservations()
+        # Publishes finished staged transfers into the downloads folder
+        # (D-05: constructed here so tests can patch it in this module).
+        self.__publisher = StagedPublisher(
+            context=self.__context,
+            ownership=self.__ownership,
+            persist=self.__persist,
+            root_reservations=self.__root_reservations,
+            logger=self.logger,
+        )
+        # Before any command: check that the downloads folder's filesystem
+        # can move without replacing (only when the folder is there; safe
+        # publication is never assumed, so without it the status stays
+        # unknown and the publisher's rate-limited re-check establishes it
+        # later), then resolve publications a crash interrupted. Recovery
+        # saves its own changes.
+        recovered: List[str] = []
+        try:
+            downloads = self.__ownership.downloads_dir()
+            if isinstance(downloads, str) and os.path.isdir(downloads):
+                self.__publisher.probe()
+            else:
+                self.logger.info(
+                    "The safe-move check of the downloads folder is postponed until the folder is available; "
+                    "new transfers wait for it")
+            recovered = self.__publisher.recover_at_startup()
+        except Exception:
+            self.logger.exception("Startup check of staged transfers failed")
+            self.__ownership.set_safe_publish_available(False)
         # lftp has just been started with an empty queue, so no transfer is in
         # flight: an incomplete record with an empty destination is a claim
         # whose transfer never wrote anything (D-20). Runs before any command.
         # With no configured downloads folder this returns [] and touches nothing.
+        # Records with a staging phase are left to the recovery above.
         voided = self.__ownership.void_abandoned_at_startup()
         if voided:
             self.__ownership.persist_now()
-        self.__root_reservations = RootReservations()
+        self.__context.status.controller.safe_publish_available = self.__ownership.safe_publish_available
         self.__command_processor = CommandProcessor(
             lftp_manager=self.__lftp_manager,
             file_op_manager=self.__file_op_manager,
@@ -413,7 +462,16 @@ class Controller:
             completion_gate=self.__completion_gate,
             on_lifecycle_reset=self._on_root_lifecycle_reset,
             ownership=self.__ownership,
+            publisher=self.__publisher,
+            root_reservations=self.__root_reservations,
         )
+        # A publication completed by startup recovery is as fresh as one
+        # made in a cycle: its record must not be retired before the first
+        # downloads scan of this run lists the copy.
+        for name in recovered:
+            record = self.__persist.ownership_get(name) if self.__ownership.is_complete(name) else None
+            if record is not None:
+                self.__model_pipeline.note_published(name, record["is_dir"])
         # An actual submission to lftp restarts the wait for scans that
         # started after the transfer ended before its record can be sealed.
         self.__command_processor.set_transfer_submitted_listener(self.__model_pipeline.note_transfer_submitted)
@@ -690,9 +748,20 @@ class Controller:
             extract_statuses: Current extract statuses, or None.
         """
         if lftp_statuses is not None:
-            self.__active_downloading_file_names = [
-                s.name for s in lftp_statuses if s.state == LftpJobStatus.State.RUNNING
-            ]
+            # A running transfer with a staging record is followed inside its
+            # staging folder, as a (name, record id) pair; everything else,
+            # extractions included, is followed in the downloads folder.
+            staged = self.__ownership.staged_view()
+            entries: List = []
+            for s in lftp_statuses:
+                if s.state != LftpJobStatus.State.RUNNING:
+                    continue
+                record = staged.get(s.name)
+                if record is not None and record.phase == "transferring":
+                    entries.append((s.name, record.id))
+                else:
+                    entries.append(s.name)
+            self.__active_downloading_file_names = entries
 
         # Update the file operation manager's tracking of active extractions
         self.__file_op_manager.update_active_extracting_files(extract_statuses)
@@ -813,6 +882,11 @@ class Controller:
 
         # Retained coordinator stage: calls Controller._should_update_capacity (circular-import guard)
         self._update_controller_status(latest_remote_scan, latest_local_scan)
+
+        # True only after a support check passed (D-50); written every cycle,
+        # next to the scan status, because a failed move or a later re-check
+        # can change it.
+        self.__context.status.controller.safe_publish_available = self.__ownership.safe_publish_available
 
     def __check_webhook_imports(self):
         """
@@ -949,11 +1023,17 @@ class Controller:
                         root_file = self.__model.get_file(root_name)
                     except ModelError:
                         root_file = None
+                    # A staged or unverified item is not downloaded whatever
+                    # its sizes say: a staged size is not a copy in the
+                    # downloads folder, and an unverified copy was not
+                    # confirmed as SeedSyncarr's. Committing it here would
+                    # stop auto-queue from resuming the genuine partial.
                     has_evidence = (
                         root_file is not None and
                         root_file.remote_size is not None and
                         root_file.local_size is not None and
-                        root_file.local_size >= root_file.remote_size
+                        root_file.local_size >= root_file.remote_size and
+                        self.__ownership.phase(root_name) not in ("transferring", "publishing", "unverified")
                     )
                     if not has_evidence:
                         # The root may still be transferring (incident
