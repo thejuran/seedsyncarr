@@ -200,7 +200,21 @@ class AutoQueue:
     candidate for automatic extraction. Other refusals are not retried.
     Repeats are logged at DEBUG, and the controller logs their receipt and
     refusal at DEBUG too.
+
+    Owner decision D-55: while the staging folder is missing from the
+    downloads folder and transfers are recorded in it
+    (Controller.is_staging_unavailable), the sweep sends no queue command at
+    all. The pause is logged once at WARNING and its end once at INFO. The
+    pause itself starts no retry wait, so an item it held back is queued in
+    the first cycle after the folder is back. An item whose command was sent
+    just before the pause keeps the retry wait it already had; that wait is
+    not cleared on recovery. The controller is asked only when there is
+    something to queue.
     """
+
+    PAUSE_MESSAGE = ("Auto-queue is paused: the staging folder is missing from the downloads "
+                     "folder while transfers are recorded in it. Nothing is started until it is back.")
+    RESUME_MESSAGE = "Auto-queue resumed: the staging folder is back."
 
     # Minimum remote-scan-clock seconds between repeated sweep attempts for the
     # same file, so a file stuck in DEFAULT (e.g. lftp errors) is retried
@@ -252,6 +266,8 @@ class AutoQueue:
         # name -> consecutive refusals; presence also means the "will be
         # retried" line was already written
         self.__extract_refusals: Dict[str, int] = {}
+        # True once the pause line was written for the current staging pause
+        self.__staging_pause_logged = False
 
         if self.__enabled:
             persist.add_listener(self.__persist_listener)
@@ -374,6 +390,18 @@ class AutoQueue:
             name: remote_sizes.get(name) for name, _ in survivors
         }
         verdicts = self.__controller.evaluate_completion(gate_candidates)
+
+        # D-55 pause: nothing is stamped and nothing is sent while the staging
+        # folder is unavailable. Asked only when there is something to queue.
+        if survivors:
+            if self.__controller.is_staging_unavailable() is True:
+                if not self.__staging_pause_logged:
+                    self.logger.warning(AutoQueue.PAUSE_MESSAGE)
+                    self.__staging_pause_logged = True
+                survivors = []
+            elif self.__staging_pause_logged:
+                self.logger.info(AutoQueue.RESUME_MESSAGE)
+                self.__staging_pause_logged = False
 
         files_to_queue = []
         for name, pattern in survivors:
