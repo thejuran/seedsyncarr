@@ -398,8 +398,9 @@ class Controller:
         # can move without replacing (only when the folder is there; safe
         # publication is never assumed, so without it the status stays
         # unknown and the publisher's rate-limited re-check establishes it
-        # later), then resolve publications a crash interrupted. Recovery
-        # saves its own changes.
+        # later), then resolve publications a crash interrupted and retire
+        # incomplete records from before transfer staging (with or without
+        # the downloads folder). Recovery saves its own changes.
         recovered: List[str] = []
         try:
             downloads = self.__ownership.downloads_dir()
@@ -413,14 +414,6 @@ class Controller:
         except Exception:
             self.logger.exception("Startup check of staged transfers failed")
             self.__ownership.set_safe_publish_available(False)
-        # lftp has just been started with an empty queue, so no transfer is in
-        # flight: an incomplete record with an empty destination is a claim
-        # whose transfer never wrote anything (D-20). Runs before any command.
-        # With no configured downloads folder this returns [] and touches nothing.
-        # Records with a staging phase are left to the recovery above.
-        voided = self.__ownership.void_abandoned_at_startup()
-        if voided:
-            self.__ownership.persist_now()
         self.__context.status.controller.safe_publish_available = self.__ownership.safe_publish_available
         self.__command_processor = CommandProcessor(
             lftp_manager=self.__lftp_manager,
@@ -430,6 +423,7 @@ class Controller:
             root_reservations=self.__root_reservations,
             completion_gate=self.__completion_gate,
             ownership=self.__ownership,
+            publisher=self.__publisher,
         )
 
         # Auto-delete BFS+coverage collaborator — receives already-constructed instances

@@ -307,11 +307,10 @@ class ModelPipeline:
                     # files, everything else in the folder owned, paths
                     # strictly inside the item's folder, malformed input
                     # ignored) and keeps a result that arrives before
-                    # completion is verified until mark_complete applies it
-                    # later in this same cycle or a later one, so this stage
-                    # only forwards; it never creates a record (D-06).
-                    # Outputs applied at completion are saved by the
-                    # completion pass's own persist_now().
+                    # the release is published until the publication's
+                    # completion applies it, so this stage only forwards; it
+                    # never creates a record (D-06). Outputs applied at
+                    # completion are saved by the publisher.
                     count = self._ownership.add_extracted(
                         result.name,
                         getattr(result, "outputs", None),
@@ -673,19 +672,19 @@ class ModelPipeline:
                 # Runs after the lifecycle reset so a detected re-grab starts the
                 # new lifecycle untracked instead of being immediately re-committed.
                 self._commit_downloaded_membership()
-                candidates, present, staged_evidence = self._collect_ownership_observations()
+                present, staged_evidence = self._collect_ownership_observations()
         else:
             # The builder reports no changes whenever a scan equals the
-            # previous one, yet a completion that could not be verified must
-            # be retried and absence must keep being counted on every cycle
-            # that brings a scan result. With no result at all nothing new was
+            # previous one, yet a publication that could not be made must be
+            # retried and absence must keep being counted on every cycle that
+            # brings a scan result. With no result at all nothing new was
             # learned, so nothing is done.
             if self._ownership is None or (latest_remote_scan is None and latest_local_scan is None):
                 return
             with self._model_lock:
-                candidates, present, staged_evidence = self._collect_ownership_observations()
+                present, staged_evidence = self._collect_ownership_observations()
 
-        self._apply_ownership_observations(candidates, present, lftp_statuses, staged_evidence)
+        self._apply_ownership_observations(present, lftp_statuses, staged_evidence)
 
     # =========================================================================
     # Ownership observations
@@ -772,51 +771,35 @@ class ModelPipeline:
             if name not in in_flight and name not in self._release_marks and self._clock_high is not None:
                 self._release_marks[name] = self._clock_high
 
-    def _collect_ownership_observations(self) -> Tuple[List[Tuple[str, List[str]]], Dict[str, Optional[int]],
+    def _collect_ownership_observations(self) -> Tuple[Dict[str, Optional[int]],
                                                        Dict[str, Tuple[Optional[Dict[str, int]], bool]]]:
         """Read what the model says about owned roots.
 
         Must be called while holding the model lock. Reads only: no disk
         access and no ownership mutation.
 
-        :return: (candidates, present, staged_evidence). candidates lists
-                 (name, rel_paths) for every incomplete owned root without a
-                 staging phase that is DOWNLOADED or EXTRACTED; present maps
-                 every owned root in the model to its local_size;
-                 staged_evidence maps every record in phase transferring or
-                 publishing to (remote_files, too_many), see
-                 _remote_evidence (empty without a publisher).
+        :return: (present, staged_evidence). present maps every owned root
+                 in the model to its local_size; staged_evidence maps every
+                 record in phase transferring or publishing to
+                 (remote_files, too_many), see _remote_evidence (empty
+                 without a publisher).
         """
         if self._ownership is None:
-            return [], {}, {}
+            return {}, {}
         owned = self._ownership.owned_roots()
         staged = self._ownership.staged_view()
         self._ownership_limit_warned.intersection_update(owned)
         model_names = self._model.get_file_names()
-        candidates: List[Tuple[str, List[str]]] = []
         present: Dict[str, Optional[int]] = {}
-        for name, complete in owned.items():
-            if name not in model_names:
-                continue
-            file = self._model.get_file(name)
-            present[name] = file.local_size
-            # Records with a staging phase are completed by the publisher,
-            # never by mark_complete.
-            if name in staged:
-                continue
-            # A complete record is never a candidate again (D-22): it is not
-            # re-verified, and files a follow-up transfer adds stay unrecorded.
-            if complete or file.state not in (ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED):
-                continue
-            rel_paths = self._transferred_rel_paths(name, file)
-            if rel_paths is not None:
-                candidates.append((name, rel_paths))
+        for name in owned:
+            if name in model_names:
+                present[name] = self._model.get_file(name).local_size
         staged_evidence: Dict[str, Tuple[Optional[Dict[str, int]], bool]] = {}
         if self._staging_active():
             for name, record in staged.items():
                 if record.phase in _STAGED_TRANSFER_PHASES:
                     staged_evidence[name] = self._remote_evidence(name, model_names)
-        return candidates, present, staged_evidence
+        return present, staged_evidence
 
     def _remote_evidence(self, name: str, model_names) -> Tuple[Optional[Dict[str, int]], bool]:
         """(remote_files, too_many) of a staged release from the model's seedbox tree.
@@ -884,26 +867,17 @@ class ModelPipeline:
         return rel_paths
 
     def _apply_ownership_observations(self,
-                                      candidates: List[Tuple[str, List[str]]],
                                       present: Dict[str, Optional[int]],
                                       lftp_statuses: Optional[List[LftpJobStatus]],
                                       staged_evidence: Optional[Dict[str, Tuple[Optional[Dict[str, int]], bool]]] = None
                                       ) -> None:
-        """Publish finished staged releases, verify completions for roots lftp is no
-        longer transferring, reconcile records and save.
+        """Publish finished staged releases, reconcile records and save.
 
-        No lock held.
+        Publication is the only way a record becomes complete; nothing found
+        in the downloads folder completes one. No lock held.
         """
         if self._ownership is None:
             return
-        # This runs with no model lock held: mark_complete stats files on
-        # disk, so it must not move under the model lock. The auto-delete
-        # Timer can therefore run between the moment a record is marked
-        # complete and the moment extraction outputs kept for it have been
-        # applied. No lock is added here for that window: TransferOwnership
-        # keeps the pending entry until its application has returned, and its
-        # prune check answers "transfer not verified complete" (retriable)
-        # while the entry is there.
         if lftp_statuses is None:
             # Status unavailable this cycle: no evidence either way.
             in_flight = None
@@ -938,38 +912,6 @@ class ModelPipeline:
                     self._scan_manager.force_local_scan()
             self._ownership.refresh_collision_markers()
 
-        completed = False
-        for name, rel_paths in candidates:
-            # Completion is only verified once lftp has let go of the root.
-            # Right after a re-queue the model can still show a stale
-            # DOWNLOADED state until lftp status catches up, and a record
-            # marked complete is never re-verified. With status unavailable
-            # there is no evidence either way, so nothing is completed in this
-            # cycle; the next cycle that brings a scan result tries again.
-            if in_flight is None or name in in_flight:
-                continue
-            # The model can also still be built from listings made before
-            # lftp let go. A record sealed from such a listing misses the
-            # files lftp wrote later, and those files then block pruning of
-            # the whole folder, because the list is never extended. A scanner
-            # starts its next scan without waiting for the controller, so a
-            # result collected after lftp let go can still describe the
-            # folder as it was before; what counts is when the scan started.
-            # The mark is the highest clock value seen in this run, so a
-            # clock set back cannot make an older scan look newer. This holds
-            # while the host clock does not step backward between a scan's
-            # start and the mark; a scan stamped just before such a step can
-            # still look newer (accepted: it can cost one release its
-            # pruning, never a file). After a daylight-saving fall-back
-            # sealing can wait up to an hour.
-            if not self._evidence_after_release(name):
-                self.logger.debug("Completion of '{}' waits for scans that started after the transfer ended".format(
-                    sanitize_log_value(name)))
-                continue
-            if self._ownership.mark_complete(name, rel_paths):
-                completed = True
-                self._release_marks.pop(name, None)
-
         # reconcile owns the rules; this method only supplies evidence. A
         # successful empty local listing counts as a successful scan for the
         # both-sides absence rule and the abandoned-claim rule, but never
@@ -992,10 +934,9 @@ class ModelPipeline:
             # its record whenever anything else is in the downloads folder.
             fresh_published=set(self._published_bridge),
         )
-        if completed or retired:
-            # A False result is already logged by persist_now. An unsaved
-            # completion is saved by the next successful write; until then a
-            # crash only loses eligibility.
+        if retired:
+            # A False result is already logged by persist_now; the next
+            # successful write saves the retirement.
             self._ownership.persist_now()
 
     def _reserved_staged_names(self) -> set:
