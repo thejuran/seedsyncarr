@@ -18,7 +18,6 @@ from unittest.mock import MagicMock, patch
 from common import Constants, sanitize_log_value
 from controller import staged_publish, transfer_ownership
 from controller.controller_persist import ControllerPersist
-from controller.root_reservation import RootReservations
 from controller.transfer_ownership import ClaimResult, REASON_INCOMPLETE, REASON_NO_RECORD, TransferOwnership
 
 from tests.unittests.test_controller.ownership_support import seed_owned
@@ -1131,34 +1130,3 @@ class TestRevertLostPublication(BaseStagingTestCase):
         self.assertTrue(self.own.revert_lost_publication("Pack", "collision"))
         self.assertEqual(before, sorted(os.walk(self.parent)))
         self.persist_callback.assert_not_called()
-
-
-class TestStartupVoidingIgnoresStagedRecords(BaseStagingTestCase):
-    """void_abandoned_at_startup looks at records without a staging phase only (C7)."""
-
-    def test_recover_void_abandoned_keeps_staged_partial(self):
-        record_id = self._seed("Pack", files={"e1.mkv.lftp": b"p" * 4})
-        self.assertEqual([], self.own.void_abandoned_at_startup())
-        self.assertEqual(record_id, self.own.record_id("Pack"))
-
-    def test_recover_void_abandoned_keeps_publishing_held_and_unverified_records(self):
-        ids = {"P": self._seed("P"), "H": self._seed("H", held_reason="collision"),
-               "U": self._seed("U", phase="unverified")}
-        self._begin("P")
-        self.assertEqual([], self.own.void_abandoned_at_startup())
-        for name, record_id in ids.items():
-            self.assertEqual(record_id, self.own.record_id(name))
-
-    def test_recover_void_abandoned_still_voids_legacy_incomplete(self):
-        self._put_legacy("Empty", True)
-        self.assertEqual(["Empty"], self.own.void_abandoned_at_startup())
-        self.assertFalse(self.own.has_record("Empty"))
-
-    def test_recover_then_void_keeps_partial(self):
-        record_id = self._seed("Pack", files={"e1.mkv.lftp": b"p" * 4})
-        publisher = staged_publish.StagedPublisher(self.context, self.own, self.persist, RootReservations(),
-                                                   MagicMock())
-        self.assertEqual([], publisher.recover_at_startup())
-        self.assertEqual([], self.own.void_abandoned_at_startup())
-        self.assertEqual(record_id, self.own.record_id("Pack"))
-        self.assertTrue(os.path.isfile(staged_path(self.tmp, record_id, "Pack", "e1.mkv.lftp")))

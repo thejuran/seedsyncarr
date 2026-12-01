@@ -635,7 +635,10 @@ class TestPrestartCollision(_TransferCase):
         self.assertEqual(HELD, self._state(MOVIE))
         os.remove(self._path(MOVIE))
         self._cycle()
+        # The marker is dropped at the end of the cycle that first sees the
+        # name free; the model built in the next cycle no longer has it.
         self.assertNotIn(MOVIE, self._own().collision_markers())
+        self._cycle()
         self.assertEqual(DEFAULT, self._state(MOVIE))
         self._queue(MOVIE).on_success.assert_called_once()
         self.assertEqual("transferring", self._own().phase(MOVIE))

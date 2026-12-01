@@ -11,8 +11,9 @@ Contract encoded here:
   staging, nor an unverified copy; both are decided from the ownership
   record, never from the row's state or measured sizes.
 - Dismiss notice removes an unverified notice record and nothing else.
-- While safe publication is unavailable, queueing is refused (USER, 503)
-  or skipped quietly (AUTO).
+- While safe publication is not available (unavailable, or not checked
+  yet and within the re-check spacing), queueing is refused (USER, 503) or
+  skipped quietly (AUTO).
 
 These tests drive a real Controller on a temporary downloads folder, with
 lftp and the file-operation manager mocked, and real folders on disk.
@@ -529,14 +530,29 @@ class TestQueuePublishUnavailable(BaseStagedCommandTestCase):
         self.mock_lftp_manager.queue.assert_called_once()
         self.assertEqual("Show", self.mock_lftp_manager.queue.call_args.args[0])
 
-    def test_publish_status_unknown_does_not_refuse_before_the_switch(self):
+    def _unknown_status(self):
         # The controller checks support at startup when the downloads folder
         # exists; put the status back to unknown (the state of a run started
         # without the folder) to pin the queue command's answer for it.
         self._own()._safe_publish_status = "unknown"
         self.assertEqual("unknown", self._own().safe_publish_status)
         self._remote_root("Show")
+
+    def test_publish_status_unknown_rechecked_before_queue(self):
+        """D-50: an unchecked status is checked at the queue; a passed check lets the transfer start."""
+        self._unknown_status()
+        self.controller._Controller__publisher._last_probe = None
         callback = self._queue("Show")
         callback.on_success.assert_called_once()
         self.mock_lftp_manager.queue.assert_called_once()
+        self.assertEqual("available", self._own().safe_publish_status)
+
+    def test_publish_status_unknown_refused_within_recheck_spacing(self):
+        """D-50: unknown is not available; within the re-check spacing the queue is refused with 503."""
+        self._unknown_status()
+        callback = self._queue("Show")
+        message = self._assert_failed(callback, 503)
+        self.assertEqual(PUBLISH_UNAVAILABLE, message)
+        self.mock_lftp_manager.queue.assert_not_called()
+        self.assertIsNone(self._record("Show"))
 

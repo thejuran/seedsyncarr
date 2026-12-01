@@ -2262,21 +2262,58 @@ class TestStagedPublisherCrashRecovery(_PublisherCase):
         self.assertTrue(os.path.isfile(os.path.join(root, orphans[0], "x.mkv")))
 
     def test_recover_without_downloads_folder_is_noop(self):
+        """Without a downloads folder no staged record is changed and nothing on disk is read."""
         rid = self._seed_file()
         os.remove(self._staged(rid, self.FILE))
         for value in (None, os.path.join(self.parent, "missing")):
             with self.subTest(local_path=value):
                 self.context.config.lftp.local_path = value
-                self.assertEqual([], self.pub.recover_at_startup())
+                with patch.object(staged_publish, "open_downloads_dir", side_effect=AssertionError("disk read")), \
+                        patch.object(staged_publish.os, "lstat", side_effect=AssertionError("disk read")):
+                    self.assertEqual([], self.pub.recover_at_startup())
                 self.assertEqual("transferring", self._rec(self.FILE)["phase"])
+                self.assertEqual(rid, self._rec(self.FILE)["id"])
 
-    def test_recover_leaves_legacy_records_alone(self):
+    def test_recover_without_downloads_folder_still_retires_legacy_incomplete(self):
+        """C6: the legacy retirement reads the state only, so it also runs without a downloads folder."""
         self.persist.ownership_put("Legacy", self._record(complete=False))
-        seed_owned(self.persist, "Done.mkv", False)
-        records = {name: self._rec(name) for name in ("Legacy", "Done.mkv")}
-        self.assertEqual([], self.pub.recover_at_startup())
-        for name, record in records.items():
-            self.assertEqual(record, self._rec(name))
+        rid = self._seed_file()
+        for value in (None, os.path.join(self.parent, "missing")):
+            with self.subTest(local_path=value):
+                self.persist.ownership_put("Legacy", self._record(complete=False))
+                self.context.config.lftp.local_path = value
+                saves = self.ordinary.n
+                self.assertEqual(["Legacy"], self.pub.recover_at_startup())
+                self.assertIsNone(self._rec("Legacy"))
+                self.assertEqual(saves + 1, self.ordinary.n)
+                self.assertEqual(rid, self._rec(self.FILE)["id"])
+                self.assertIn("Ownership record for 'Legacy' retired: started before transfer staging; not owned",
+                              [str(c.args[0]) for c in self.logger.info.call_args_list if c.args])
+
+    def test_recover_retires_legacy_incomplete_keeps_legacy_complete(self):
+        """D-05, D-44: an incomplete record from before staging is not owned; a complete one is kept."""
+        os.makedirs(self._dl("Legacy"))
+        partial = self._dl("Legacy", "e1.mkv.lftp")
+        with open(partial, "wb") as f:
+            f.write(b"p" * 4)
+        done = self._dl("Done.mkv")
+        with open(done, "wb") as f:
+            f.write(b"d" * 10)
+        self.persist.ownership_put("Legacy", self._record(complete=False))
+        seed_owned(self.persist, "Done.mkv", False, files={"Done.mkv": dict(self._lident(done), run="previous")})
+        done_record = self._rec("Done.mkv")
+        before = {path: (os.lstat(path).st_ino, os.lstat(path).st_mtime_ns, open(path, "rb").read())
+                  for path in (partial, done)}
+        self.assertEqual(["Legacy"], self.pub.recover_at_startup())
+        self.assertIsNone(self._rec("Legacy"))
+        self.assertEqual(done_record, self._rec("Done.mkv"))
+        self.assertTrue(self.own.is_complete("Done.mkv"))
+        self.assertIsNone(self.own.content_reason("Done.mkv"))
+        after = {path: (os.lstat(path).st_ino, os.lstat(path).st_mtime_ns, open(path, "rb").read())
+                 for path in (partial, done)}
+        self.assertEqual(before, after)
+        on_disk = ControllerPersist.from_str(self.ordinary.saved[-1])
+        self.assertIsNone(on_disk.ownership_get("Legacy"))
 
     def test_recover_survives_one_bad_record(self):
         for name in ("A.mkv", "B.mkv"):

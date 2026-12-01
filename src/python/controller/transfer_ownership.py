@@ -1418,80 +1418,12 @@ class TransferOwnership:
 
     # Completion
 
-    def mark_complete(self, name: str, rel_paths: List[str]) -> bool:
-        """
-        Capture the identity of every transferred file and mark the record complete.
-
-        Identity is captured once, at verified completion, and never
-        refreshed (D-19). A complete record is never extended: files a
-        follow-up transfer adds stay unrecorded and later block pruning of
-        the folder (D-22). Never creates a record (D-06). A single-file
-        record is not marked complete while any lftp leftover of the file is
-        next to it, because lftp renames its temp file to the final name when
-        a transfer succeeds.
-        """
-        record = self._persist.ownership_get(name)
-        if record is None or record["complete"]:
-            return False
-        root_path = self._root_path(name)
-        if root_path is None:
-            return False
-        if not isinstance(rel_paths, (list, tuple)):
-            return False
-        if len(rel_paths) > ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT:
-            return False
-        if not all(self._clean_rel(rel) for rel in rel_paths):
-            return False
-        if not record["is_dir"] and any(rel != name for rel in rel_paths):
-            return False
-        # lftp renames its temp file to the final name when a transfer
-        # succeeds, so a leftover next to a final file means the final file
-        # was not produced by that rename. The size of the leftover does not
-        # matter here. Refusing only withholds completion; whether the claim
-        # is given up is reconcile's decision, which has the lftp evidence.
-        if not record["is_dir"]:
-            try:
-                found = next((p for p in self._file_leftover_paths(root_path) if self._lexists(p)), None)
-            except (OSError, ValueError) as e:
-                self.logger.debug("Leftover check of '{}' failed: {}".format(
-                    sanitize_log_value(name), type(e).__name__))
-                self._log_changed(
-                    name, "complete",
-                    "Transfer of '{}' not verified complete: could not check for leftover lftp files; it is "
-                    "not eligible for pruning yet".format(sanitize_log_value(name)))
-                return False
-            if found is not None:
-                self._log_changed(
-                    name, "complete",
-                    "Transfer of '{}' not verified complete: leftover lftp file '{}' is next to it".format(
-                        sanitize_log_value(name), sanitize_log_value(os.path.basename(found))))
-                return False
-        files = {}
-        for rel in rel_paths:
-            path = os.path.join(root_path, *rel.split("/")) if record["is_dir"] else root_path
-            identity = self._stat_identity(path)
-            if identity is None:
-                self._log_changed(
-                    name, "complete",
-                    "Could not verify the transferred files of '{}' on disk ({}); it is not eligible for "
-                    "pruning yet".format(sanitize_log_value(name), sanitize_log_value(rel)),
-                    level="warning")
-                return False
-            identity["run"] = self._run_id
-            files[rel] = identity
-        if not self._persist.ownership_mark_complete(name, files):
-            return False
-        self.logger.info("Transfer of '{}' verified complete; eligible for pruning after import".format(
-            sanitize_log_value(name)))
-        self._apply_pending_extraction(name, record["id"])
-        return True
-
     def _apply_pending_extraction(self, name: str, record_id: str) -> None:
         """
         Apply the extraction results kept for name to its now complete record.
 
         ownership_mark_complete and this application are two steps, and the
-        pipeline calls mark_complete with no model lock held, so the
+        publisher completes a record with no model lock held, so the
         auto-delete Timer can run between them. In that gap the record is
         complete and the extracted files on disk are not on it yet; a content
         check would call them unowned and give the release up for good. The
@@ -1570,7 +1502,7 @@ class TransferOwnership:
         path alone for one it could not identify; sources_complete is True
         only when it could list them all; record_id is the record generation
         the extraction was submitted under. Results for an incomplete record
-        are kept and applied by mark_complete. Never raises on malformed input
+        are kept and applied when its publication completes. Never raises on malformed input
         and never creates a record (D-03, D-06).
 
         :return: The number of outputs recorded now; 0 when refused or kept
@@ -1831,7 +1763,7 @@ class TransferOwnership:
         """
         try:
             # The kept extraction entry is read before the record, never
-            # after. mark_complete marks the record complete first and applies
+            # after. A publication marks the record complete first and applies
             # the extraction outputs kept for it second, with no model lock
             # held, so this can run on the auto-delete Timer thread between
             # the two: the record is complete and the extracted files on disk
@@ -2194,38 +2126,3 @@ class TransferOwnership:
         self._persist.ownership_set_absent_since(name, None)
         with self._lock:
             self._absence_run.discard(record_id)
-
-    def void_abandoned_at_startup(self) -> List[str]:
-        """
-        Void every incomplete record without a staging phase whose destination is empty on disk.
-
-        lftp runs as a child of this process and starts with an empty queue,
-        so at startup no transfer is in flight; an incomplete record with
-        nothing on disk is therefore a claim whose transfer never wrote
-        anything, including a claim whose withdrawal could not be saved before
-        a crash. An empty leftover temp file counts as nothing written. A
-        release folder holding only empty sub-folders and empty leftover files
-        counts as nothing written, and so does one too large or too deep to
-        check to the end in which only such things were seen. The Controller
-        calls this once, before any command. A missing downloads folder is not
-        evidence of anything, so nothing is voided then.
-
-        :return: The names voided
-        """
-        if not self._local_folder_present():
-            return []
-        voided = []
-        for name, complete in self._persist.ownership_states().items():
-            # Records with a staging phase are judged by
-            # StagedPublisher.recover_at_startup, never by what is or is not
-            # in the downloads folder.
-            if self._persist.ownership_phase(name) != "legacy":
-                continue
-            if complete:
-                continue
-            record = self._persist.ownership_get(name)
-            if record is None or not self._destination_is_empty(name, record["is_dir"], exhausted_is_empty=True):
-                continue
-            if self.retire(name, _CAUSE_ABANDONED_STARTUP):
-                voided.append(name)
-        return voided

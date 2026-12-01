@@ -517,6 +517,7 @@ _COMPLETED = "completed"
 
 _CAUSE_PUBLICATION_LOST = "publication interrupted; nothing was found"
 _CAUSE_ABANDONED_STARTUP = "transfer abandoned before writing anything (found at startup)"
+_CAUSE_LEGACY_NOT_OWNED = "started before transfer staging; not owned"
 
 
 class _Resolution(NamedTuple):
@@ -1103,9 +1104,16 @@ class StagedPublisher:
         """
         Resolve every staged record left by the previous run; returns the names whose record changed.
 
-        Called once at startup, before any transfer is queued. Records in
-        phase transferring, publishing and unverified follow the recovery
-        table (_resolve); then the staging root is listed once, completed
+        Called once at startup, before any transfer is queued. First, every
+        incomplete record from before transfer staging is retired as not
+        owned (D-05, D-44): its transfer wrote into the downloads folder,
+        where SeedSyncarr cannot tell its bytes from anyone else's. That step
+        reads the state only, touches nothing on disk and runs whether or not
+        the downloads folder is there, so such a record can never be completed
+        from a copy that appears once the folder is mounted; complete records
+        from before staging are kept. Then, with the downloads folder present,
+        records in phase transferring, publishing and unverified follow the
+        recovery table (_resolve); then the staging root is listed once, completed
         records whose id-named folder is still there are checked (the move
         of a completed publication may not have survived a power loss), and
         staging folders that belong to no record are reported, never
@@ -1113,10 +1121,12 @@ class StagedPublisher:
         publication was completed (every completion of the pass is put back
         to publishing when it fails), the ordinary save otherwise.
         """
+        changed: List[str] = self._retire_legacy_incomplete()
         downloads = self._ownership.downloads_dir()
         if not self._downloads_present(downloads):
-            return []
-        changed: List[str] = []
+            if changed:
+                self._ownership.persist_now()
+            return changed
         completed: List[str] = []
         untrusted: set = set()
         for name, record in self._ownership.staged_view().items():
@@ -1165,6 +1175,16 @@ class StagedPublisher:
         elif changed:
             self._ownership.persist_now()
         return changed + confirmed
+
+    def _retire_legacy_incomplete(self) -> List[str]:
+        """Retire every incomplete record without a staging phase; returns their names. No disk access."""
+        retired: List[str] = []
+        for name, complete in self._ownership.owned_roots().items():
+            if complete or self._ownership.phase(name) != "legacy":
+                continue
+            if self._ownership.retire(name, _CAUSE_LEGACY_NOT_OWNED):
+                retired.append(name)
+        return retired
 
     def _recover_published(self, downloads: str, skip) -> List[str]:
         """
