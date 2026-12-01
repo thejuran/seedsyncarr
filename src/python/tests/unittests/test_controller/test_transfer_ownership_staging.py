@@ -954,6 +954,32 @@ class TestReconcileStagedRecords(BaseStagingTestCase):
             self.assertEqual([], self._reconcile({}, 1000.0 + k))
         self.assertEqual(record_id, self.own.record_id("Pack"))
 
+    def test_reconcile_staged_folder_without_files_retired_after_two_idle_checks(self):
+        """A release folder that holds no file at all can never be published (begin_publication
+        refuses an empty identity map); the idle rule ends its claim as it does for a vacant folder."""
+        record_id = self._seed("Pack", files={})
+        os.makedirs(staged_path(self.tmp, record_id, "Pack", "a", "b"))
+        self.assertEqual([], self._reconcile({}, 1000.0))
+        self.assertEqual([("Pack", CAUSE_ABANDONED)], self._reconcile({}, 1001.0))
+        self.assertFalse(self.own.has_record("Pack"))
+        self.assertTrue(os.path.isdir(staged_path(self.tmp, record_id, "Pack", "a", "b")))
+
+    def test_reconcile_staged_folder_with_any_file_kept(self):
+        for label, rel in (("empty file", "e1.mkv"), ("empty leftover", "a/e1.mkv.lftp")):
+            with self.subTest(label):
+                name = "Pack-" + label.replace(" ", "-")
+                record_id = self._seed(name, files={rel: b""})
+                for k in range(3):
+                    self.assertEqual([], self._reconcile({}, 1000.0 + k))
+                self.assertEqual(record_id, self.own.record_id(name))
+
+    def test_reconcile_staged_folder_without_files_linked_is_kept(self):
+        record_id = self._seed("Pack", files={})
+        os.symlink(self._decoy(), staged_path(self.tmp, record_id, "Pack", "sub"))
+        for k in range(3):
+            self.assertEqual([], self._reconcile({}, 1000.0 + k))
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+
     def test_reconcile_unverified_kept_while_copy_present(self):
         record_id = self._seed("Pack", phase="unverified")
         self._write("Pack/e1.mkv")
