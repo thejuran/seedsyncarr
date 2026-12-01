@@ -1,3 +1,4 @@
+import os
 import threading
 from unittest.mock import ANY, MagicMock, patch
 
@@ -524,7 +525,11 @@ class TestAutoDeleteRootReservation(BaseAutoDeleteRearmTestCase):
 
         captured[0].release()
         self._queue_and_process_command(Controller.Command.Action.QUEUE, INCIDENT_ROOT)
-        self.mock_lftp_manager.queue.assert_called_once_with(INCIDENT_ROOT, False)
+        self.mock_lftp_manager.queue.assert_called_once_with(INCIDENT_ROOT, False, ANY)
+        # the accepted queue writes into the release's own staging folder
+        target = self.mock_lftp_manager.queue.call_args.args[2]
+        self.assertTrue(target.endswith(
+            os.path.join(".seedsyncarr-transferring", self.persist.ownership_id(INCIDENT_ROOT))), target)
 
     def test_queue_stays_refused_after_delete_local_returns_until_subprocess_exits(self):
         se, captured = self._capturing_delete_local()
@@ -544,7 +549,7 @@ class TestAutoDeleteRootReservation(BaseAutoDeleteRearmTestCase):
 
         captured[0].release()
         self._queue_and_process_command(Controller.Command.Action.QUEUE, INCIDENT_ROOT)
-        self.mock_lftp_manager.queue.assert_called_once_with(INCIDENT_ROOT, False)
+        self.mock_lftp_manager.queue.assert_called_once_with(INCIDENT_ROOT, False, ANY)
 
     def test_manual_delete_local_keeps_root_reserved_until_subprocess_exits(self):
         se, captured = self._capturing_delete_local()
@@ -564,13 +569,13 @@ class TestAutoDeleteRootReservation(BaseAutoDeleteRearmTestCase):
 
         captured[0].release()
         self._queue_and_process_command(Controller.Command.Action.QUEUE, INCIDENT_ROOT)
-        self.mock_lftp_manager.queue.assert_called_once_with(INCIDENT_ROOT, False)
+        self.mock_lftp_manager.queue.assert_called_once_with(INCIDENT_ROOT, False, ANY)
 
     def test_auto_delete_defers_while_queue_submission_holds_root(self):
         submitting = threading.Event()
         proceed = threading.Event()
 
-        def _queue(_name, _is_dir):
+        def _queue(_name, _is_dir, _local_dir):
             submitting.set()
             proceed.wait(timeout=self.WAIT)
         self.mock_lftp_manager.queue.side_effect = _queue
@@ -661,7 +666,9 @@ class TestAutoDeleteCancelledOnLifecycleReset(BaseAutoDeleteRearmTestCase):
     def _arm_deferred(self):
         """Arm a Timer through a retriable deferral (non-zero re-arm counter)."""
         self._make_controller_started()
-        self._set_model_file(self._make_file(state=ModelFile.State.DOWNLOADING, is_dir=True))
+        mock_file = self._make_file(state=ModelFile.State.DOWNLOADING, is_dir=True)
+        mock_file.name = INCIDENT_ROOT
+        self._set_model_file(mock_file)
         self._fire(INCIDENT_ROOT)
         self.assertIn(INCIDENT_ROOT, self._pending())
         self.assertEqual(1, self._rearms()[INCIDENT_ROOT])

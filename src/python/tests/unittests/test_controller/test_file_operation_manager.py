@@ -600,6 +600,7 @@ class TestFileOperationManager(unittest.TestCase):
         reservations = RootReservations()
         mock_lftp = MagicMock()
         mock_lftp.submitted_unobserved_file_names.return_value = []
+        staging_dir = "/downloads/.seedsyncarr-transferring/0123456789abcdef0123456789abcdef"
         processor = CommandProcessor(
             lftp_manager=mock_lftp,
             file_op_manager=manager,
@@ -607,7 +608,14 @@ class TestFileOperationManager(unittest.TestCase):
             logger=logging.getLogger("test_launch_window"),
             root_reservations=reservations,
             completion_gate=MagicMock(**{"verdict.return_value": Verdict.proven()}),
-            ownership=MagicMock(**{"claim.return_value": ClaimResult.UNOWNED}),
+            ownership=MagicMock(**{
+                "destination_collision.return_value": False,
+                "phase.return_value": None,
+                "claim.return_value": ClaimResult.FRESH,
+                "persist_now.return_value": True,
+                "ensure_staging_dir.return_value": staging_dir,
+            }),
+            publisher=MagicMock(**{"ensure_probed.return_value": True}),
         )
         mock_file = self._named_file()
         mock_file.remote_size = 1234
@@ -659,7 +667,7 @@ class TestFileOperationManager(unittest.TestCase):
                 mock_file, Controller.Command(Controller.Command.Action.QUEUE, "f")
             )
             self.assertTrue(ok)
-            mock_lftp.queue.assert_called_once_with("f", False)
+            mock_lftp.queue.assert_called_once_with("f", False, staging_dir)
         finally:
             proceed.set()
             launcher.join(timeout=5)

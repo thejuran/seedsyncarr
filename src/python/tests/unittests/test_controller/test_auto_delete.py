@@ -23,6 +23,8 @@ class BaseAutoDeleteTestCase(BaseControllerTestCase):
             context=self.mock_context,
             persist=self.persist,
             webhook_manager=self.mock_webhook_manager,
+            persist_callback=self.persist_callback,
+            strict_persist_callback=self.strict_persist_callback,
         )
         # Auto-delete refuses to act on entries SeedSyncarr never downloaded
         # (evidence gate). Seed the canonical names used by these tests so

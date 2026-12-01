@@ -1,6 +1,7 @@
 import threading
 import time
-from unittest.mock import MagicMock, patch
+import os
+from unittest.mock import ANY, MagicMock, patch
 
 from controller import Controller
 from controller.arr_queue import ArrTarget, QueueRecord
@@ -170,15 +171,21 @@ class TestControllerCommandQueue(BaseControllerTestCase):
         self._queue_and_process_command(
             Controller.Command.Action.QUEUE, "file", [mock_cb]
         )
-        self.mock_lftp_manager.queue.assert_called_once_with("file", False)
+        self.mock_lftp_manager.queue.assert_called_once_with("file", False, ANY)
         mock_cb.on_success.assert_called_once()
+        # lftp's target is the release's own staging folder, named by its record id
+        target = self.mock_lftp_manager.queue.call_args.args[2]
+        record_id = self.persist.ownership_id("file")
+        self.assertIsNotNone(record_id)
+        self.assertTrue(
+            target.endswith(os.path.join(".seedsyncarr-transferring", record_id)), target)
 
     def test_queue_directory_calls_lftp_with_is_dir_true(self):
         self._add_file_to_model("dir", is_dir=True, remote_size=5000)
         self._queue_and_process_command(
             Controller.Command.Action.QUEUE, "dir"
         )
-        self.mock_lftp_manager.queue.assert_called_once_with("dir", True)
+        self.mock_lftp_manager.queue.assert_called_once_with("dir", True, ANY)
 
     def test_queue_no_remote_size_returns_404(self):
         self._add_file_to_model("file", remote_size=None)
@@ -1590,7 +1597,7 @@ class TestControllerCommandQueueOrigin(BaseControllerTestCase):
     def test_auto_queue_proceeds_when_unguarded(self):
         self._add_file_to_model("file", remote_size=1000)
         self._process_queue_command(Controller.Command.Origin.AUTO)
-        self.mock_lftp_manager.queue.assert_called_once_with("file", False)
+        self.mock_lftp_manager.queue.assert_called_once_with("file", False, ANY)
 
     def test_user_queue_clears_tracking_for_fresh_lifecycle(self):
         # A user explicitly queueing a file is a deliberate re-download: all
@@ -1602,7 +1609,7 @@ class TestControllerCommandQueueOrigin(BaseControllerTestCase):
         self.persist.imported_file_names.add("file")
         self.persist.add_imported_child("file", "child.mkv")
         self._process_queue_command(Controller.Command.Origin.USER)
-        self.mock_lftp_manager.queue.assert_called_once_with("file", False)
+        self.mock_lftp_manager.queue.assert_called_once_with("file", False, ANY)
         self.assertNotIn("file", self.persist.stopped_file_names)
         self.assertNotIn("file", self.persist.downloaded_file_names)
         self.assertNotIn("file", self.persist.imported_file_names)
@@ -1756,7 +1763,7 @@ class TestQueueCompletionGate(BaseControllerTestCase):
         self.mock_completion_gate.verdict.return_value = Verdict.hold("still_downloading")
         cb, _ = self._queue(release_unverified=True)
         cb.on_success.assert_called_once()
-        self.mock_lftp_manager.queue.assert_called_once_with(self.NAME, False)
+        self.mock_lftp_manager.queue.assert_called_once_with(self.NAME, False, ANY)
         self.assertEqual(1, len(self._warnings_containing("Manual release of unverified")))
 
     def test_release_approval_is_not_remembered(self):
@@ -1790,7 +1797,7 @@ class TestQueueCompletionGate(BaseControllerTestCase):
         self.mock_completion_gate.verdict.return_value = Verdict.not_required()
         cb, _ = self._queue()
         cb.on_success.assert_called_once()
-        self.mock_lftp_manager.queue.assert_called_once_with(self.NAME, False)
+        self.mock_lftp_manager.queue.assert_called_once_with(self.NAME, False, ANY)
 
     def test_verdict_receives_name_and_remote_size(self):
         self._queue()
