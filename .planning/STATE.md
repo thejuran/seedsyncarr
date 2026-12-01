@@ -3,9 +3,9 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: verifying
-stopped_at: "Phase 131.1 gap-closure plans 25-30 executed (30/30 plans); gate 131.1-28 green locally (native amd64 Linux and e2e pending PR CI); re-verification pending"
-last_updated: "2026-12-01T15:20:00.000Z"
-last_activity: 2026-12-01 -- Phase 131.1 gap-closure plans 25-30 executed; gate 131.1-28 complete
+stopped_at: "Phase 131.1 re-verification 2026-12-01 human_needed (9/9 criteria; CR-01 closed): Linux PR CI (native amd64 + e2e) and owner decision on review warnings WR-01/WR-02/WR-03 pending; NAS checks carried to Phase 134"
+last_updated: "2026-12-01T15:32:35.000Z"
+last_activity: 2026-12-01 -- Phase 131.1 re-verification human_needed (9/9); gap-closure code review 3 warnings
 progress:
   total_phases: 6
   completed_phases: 1
@@ -25,10 +25,10 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 131.1 (staging-based-transfer-ownership) — GAP CLOSURE EXECUTED, RE-VERIFICATION PENDING
+Phase: 131.1 (staging-based-transfer-ownership) — RE-VERIFIED human_needed (9/9 criteria; PR CI and owner decision on WR-01..WR-03 pending)
 Plan: 30 of 30 executed (gap-closure plans 25-30 executed 2026-12-01)
 Status: Phase 131.1 executed 2026-12-01 on branch gsd/phase-131.1-staging-based-transfer-ownership (stacked on the unmerged Phase 131 branch). Local gates green (Python 3199 passed / 62 rar skips; ruff clean; Angular 760/760; Linux arm64 image 3287 passed). Code review: 1 blocker (CR-01), 6 warnings, SA-01..SA-04 set aside for owner ruling. Verification gaps_found 8/9: CR-01 confirmed by reproduction — a present-but-empty downloads folder (locked share / unmounted volume) retires every staged record at startup and after two idle checks; nothing deleted or wrongly pruned, but Held items, resume state and ownership of moved releases are lost. Verifier recommends folding WR-03 (staged scanner fatal on race/permission error) and WR-05 (every 409 shown as collision) into the gap plan. Gap closure 2026-12-01: plans 25-30 executed (CR-01 startup, idle rule and publication; D-55 queue refusal, support-check postponement and auto-queue pause; WR-03; WR-05). Gate 131.1-28 on the merged result: Python 3292 passed / 62 skipped (macOS, five modules excluded); ruff clean; Angular 776/776, lint clean; e2e type-check clean; Linux arm64 container, native on an arm64 Docker host 3380 passed / 62 rar skips; mutations M13-M25 all caught. SECURITY.md residuals 4 and 6, docs/CONFIGURATION.md and the CHANGELOG draft aligned; limits (a)-(g) documented as accepted by the owner (D-56). Native amd64 Linux and e2e pending PR CI.
-Last activity: 2026-12-01 -- Phase 131.1 gap-closure plans 25-30 executed; gate 131.1-28 complete
+Last activity: 2026-12-01 -- Phase 131.1 re-verification human_needed (9/9); gap-closure code review 3 warnings
 
 ## Accumulated Context
 
