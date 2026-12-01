@@ -20,7 +20,7 @@ from controller import staged_publish, transfer_ownership
 from controller.controller_persist import ControllerPersist
 from controller.transfer_ownership import ClaimResult, REASON_INCOMPLETE, REASON_NO_RECORD, TransferOwnership
 
-from tests.unittests.test_controller.ownership_support import seed_owned
+from tests.unittests.test_controller.ownership_support import seed_legacy_owned
 from tests.unittests.test_controller.staging_support import seed_staged, staged_path
 from tests.unittests.test_controller.test_transfer_ownership import (
     BaseTransferOwnershipTestCase, CAUSE_ABANDONED, CAUSE_LOCAL_GONE, IDENT_FIELDS, THRESHOLD,
@@ -611,7 +611,7 @@ class TestHeldAndUnverified(BaseStagingTestCase):
         publishing = self._seed("Publishing", phase="publishing")
         unverified = self._seed("Unverified", phase="unverified")
         self._seed("Published", phase="published")
-        seed_owned(self.persist, "Legacy")
+        seed_legacy_owned(self.persist, "Legacy")
         view = self.own.staged_view()
         self.assertEqual({"Transferring", "Publishing", "Unverified"}, set(view))
         self.assertEqual(transfer_ownership.StagedRecord(transferring, False, "transferring", "collision"),
@@ -851,7 +851,7 @@ class TestPendingMatchesDestination(BaseStagingTestCase):
         self.assertFalse(self.own.pending_matches_destination("T"))
         self._seed("U", True, phase="unverified")
         self.assertFalse(self.own.pending_matches_destination("U"))
-        seed_owned(self.persist, "L.mkv", False)
+        seed_legacy_owned(self.persist, "L.mkv", False)
         self.assertFalse(self.own.pending_matches_destination("L.mkv"))
         self.assertFalse(self.own.pending_matches_destination("Unknown"))
 
@@ -1029,7 +1029,7 @@ class TestReconcileStagedRecords(BaseStagingTestCase):
 
     def test_reconcile_published_record_follows_existing_rules(self):
         self._seed("Pub.mkv", False, phase="published")
-        seed_owned(self.persist, "Leg.mkv", False)
+        seed_legacy_owned(self.persist, "Leg.mkv", False)
         result = self._reconcile({"Pub.mkv": None, "Leg.mkv": None, "Other": 5}, 1000.0)
         self.assertEqual({("Pub.mkv", CAUSE_LOCAL_GONE), ("Leg.mkv", CAUSE_LOCAL_GONE)}, set(result))
 
@@ -1106,7 +1106,7 @@ class TestRevertLostPublication(BaseStagingTestCase):
         self._seed("P")
         self._begin("P")
         self._seed("U", phase="unverified")
-        seed_owned(self.persist, "L.mkv", False)
+        seed_legacy_owned(self.persist, "L.mkv", False)
         for name in ("T", "P", "U", "L.mkv"):
             with self.subTest(name=name):
                 before = self.persist.ownership_get(name)

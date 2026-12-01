@@ -17,7 +17,7 @@ from controller.controller_persist import ControllerPersist
 from controller.transfer_ownership import REASON_NO_RECORD, TransferOwnership
 
 from tests.unittests.test_controller.ownership_support import (
-    fake_identity, install_disk_mirror, seed_owned,
+    fake_identity, install_disk_mirror, seed_legacy_owned, seed_owned,
 )
 
 
@@ -44,6 +44,25 @@ class TestOwnershipSupport(unittest.TestCase):
         self.assertEqual(record_id, self.persist.ownership_id("Show.S01E01.mkv"))
         self.assertIsNone(self.own.record_reason("Show.S01E01.mkv"))
         self.assertIsNone(self.own.content_reason("Show.S01E01.mkv"))
+
+    def test_seeded_record_is_a_published_staged_record(self):
+        seed_owned(self.persist, "Show.S01E05.mkv")
+        record = self.persist.ownership_get("Show.S01E05.mkv")
+        self.assertTrue(record["complete"])
+        self.assertEqual("published", record["phase"])
+        self.assertEqual({}, record["pending_files"])
+        self.assertIsNone(record["held_reason"])
+        self.assertEqual("published", self.persist.ownership_phase("Show.S01E05.mkv"))
+        self.assertTrue(self.own.is_complete("Show.S01E05.mkv"))
+
+    def test_legacy_seed_is_a_complete_record_without_staging_keys(self):
+        seed_legacy_owned(self.persist, "Old.S01E01.mkv")
+        record = self.persist.ownership_get("Old.S01E01.mkv")
+        self.assertTrue(record["complete"])
+        for key in ("phase", "pending_files", "held_reason"):
+            self.assertNotIn(key, record)
+        self.assertEqual("legacy", self.persist.ownership_phase("Old.S01E01.mkv"))
+        self.assertTrue(self.own.is_complete("Old.S01E01.mkv"))
 
     def test_seeded_directory_root_is_eligible_under_mirror(self):
         install_disk_mirror(self)

@@ -26,7 +26,7 @@ from controller.controller_persist import ControllerPersist
 from controller.root_reservation import RootReservations
 from controller.transfer_ownership import REASON_NO_RECORD, REASON_UNOWNED_PREFIX, TransferOwnership
 
-from tests.unittests.test_controller.ownership_support import seed_owned
+from tests.unittests.test_controller.ownership_support import seed_legacy_owned
 from tests.unittests.test_controller.staging_support import seed_staged, staged_path
 from tests.unittests.test_controller.test_transfer_ownership import BaseTransferOwnershipTestCase
 
@@ -2300,7 +2300,7 @@ class TestStagedPublisherCrashRecovery(_PublisherCase):
         with open(done, "wb") as f:
             f.write(b"d" * 10)
         self.persist.ownership_put("Legacy", self._record(complete=False))
-        seed_owned(self.persist, "Done.mkv", False, files={"Done.mkv": dict(self._lident(done), run="previous")})
+        seed_legacy_owned(self.persist, "Done.mkv", False, files={"Done.mkv": dict(self._lident(done), run="previous")})
         done_record = self._rec("Done.mkv")
         before = {path: (os.lstat(path).st_ino, os.lstat(path).st_mtime_ns, open(path, "rb").read())
                   for path in (partial, done)}
