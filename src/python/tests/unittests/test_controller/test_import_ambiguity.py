@@ -56,6 +56,8 @@ class TestAmbiguousWebhookImport(BaseAutoDeleteTestCase):
             context=self.mock_context,
             persist=self.persist,
             webhook_manager=self.wm,
+            persist_callback=self.persist_callback,
+            strict_persist_callback=self.strict_persist_callback,
         )
         self._make_controller_started()
 

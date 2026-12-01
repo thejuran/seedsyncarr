@@ -168,6 +168,8 @@ class BaseImportCreditTestCase(BaseAutoDeleteTestCase):
             context=self.mock_context,
             persist=self.persist,
             webhook_manager=self.wm,
+            persist_callback=self.persist_callback,
+            strict_persist_callback=self.strict_persist_callback,
         )
         self._make_controller_started()
 
@@ -244,6 +246,7 @@ class TestEarlyChildCredit(BaseImportCreditTestCase):
             persist=self.persist,
             webhook_manager=self.wm,
             persist_callback=callback,
+            strict_persist_callback=self.strict_persist_callback,
         )
         self._make_controller_started()
         self._put(_transferring_pack(done=(1, 2, 3)))
@@ -319,6 +322,8 @@ class TestEarlyChildCredit(BaseImportCreditTestCase):
             context=self.mock_context,
             persist=self.persist,
             webhook_manager=self.wm,
+            persist_callback=self.persist_callback,
+            strict_persist_callback=self.strict_persist_callback,
         )
         self._make_controller_started()
         self._put(_committed_pack())
