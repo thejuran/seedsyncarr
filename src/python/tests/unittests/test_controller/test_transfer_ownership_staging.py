@@ -18,11 +18,14 @@ from unittest.mock import MagicMock, patch
 from common import Constants, sanitize_log_value
 from controller import staged_publish, transfer_ownership
 from controller.controller_persist import ControllerPersist
-from controller.transfer_ownership import REASON_NO_RECORD, TransferOwnership
+from controller.root_reservation import RootReservations
+from controller.transfer_ownership import ClaimResult, REASON_INCOMPLETE, REASON_NO_RECORD, TransferOwnership
 
 from tests.unittests.test_controller.ownership_support import seed_owned
 from tests.unittests.test_controller.staging_support import seed_staged, staged_path
-from tests.unittests.test_controller.test_transfer_ownership import BaseTransferOwnershipTestCase
+from tests.unittests.test_controller.test_transfer_ownership import (
+    BaseTransferOwnershipTestCase, CAUSE_ABANDONED, CAUSE_LOCAL_GONE, IDENT_FIELDS, THRESHOLD,
+)
 
 
 HELD_REASONS = ("collision", "source_gone", "publish_failed", "staged_invalid")
@@ -752,3 +755,377 @@ class TestStrictSave(BaseStagingTestCase):
         own = self._build(ordinary=False, strict=False)
         self.assertFalse(own.persist_now())
         self.assertFalse(own.persist_now(strict=True))
+
+
+class TestPendingMatchesDestination(BaseStagingTestCase):
+    """pending_matches_destination: the exact identity match a pending publication is completed on (D-23, D-51)."""
+
+    def _over_destination(self, name="Pack", is_dir=True):
+        """A publishing record whose pending identities are those of the files now at the destination."""
+        if is_dir:
+            paths = {"e1.mkv": self._write(name + "/e1.mkv"),
+                     "sub/e2.mkv": self._write(name + "/sub/e2.mkv", b"y" * 4)}
+        else:
+            paths = {name: self._write(name)}
+        pending = {rel: {field: self._ident(path)[field] for field in IDENT_FIELDS} for rel, path in paths.items()}
+        self._seed(name, is_dir)
+        self._begin(name, pending)
+        return paths
+
+    def _set_pending(self, name, rel, **changes):
+        record = self.persist.ownership_get(name)
+        record["pending_files"][rel].update(changes)
+        self.persist.ownership_put(name, record)
+
+    def test_pending_matches_exact(self):
+        self._over_destination("Pack", True)
+        self._over_destination("a.mkv", False)
+        self.assertTrue(self.own.pending_matches_destination("Pack"))
+        self.assertTrue(self.own.pending_matches_destination("a.mkv"))
+        self.assertEqual([], self._messages("warning"))
+
+    def test_pending_matches_single_field_mismatch(self):
+        for field in ("size", "mtime_ns", "ino"):
+            with self.subTest(field=field):
+                name = "Pack-" + field
+                self._over_destination(name, True)
+                value = self.persist.ownership_get(name)["pending_files"]["e1.mkv"][field]
+                self._set_pending(name, "e1.mkv", **{field: value + 1})
+                self.assertFalse(self.own.pending_matches_destination(name))
+
+    def test_pending_matches_device_compared_only_within_the_run(self):
+        self._over_destination()
+        dev = self.persist.ownership_get("Pack")["pending_files"]["sub/e2.mkv"]["dev"]
+        self._set_pending("Pack", "sub/e2.mkv", dev=dev + 1)
+        self.assertFalse(self.own.pending_matches_destination("Pack"))
+        self._set_pending("Pack", "sub/e2.mkv", run="0" * 32)
+        self.assertTrue(self.own.pending_matches_destination("Pack"))
+
+    def test_pending_matches_missing_file(self):
+        self._over_destination()
+        os.remove(self._path("Pack/sub/e2.mkv"))
+        self.assertFalse(self.own.pending_matches_destination("Pack"))
+
+    def test_pending_matches_link_at_root(self):
+        self._over_destination()
+        aside = os.path.join(self.parent, "aside")
+        os.rename(self._path("Pack"), aside)
+        os.symlink(aside, self._path("Pack"))
+        self.assertFalse(self.own.pending_matches_destination("Pack"))
+
+    def test_pending_matches_link_below(self):
+        self._over_destination()
+        aside = os.path.join(self.parent, "aside-sub")
+        os.rename(self._path("Pack/sub"), aside)
+        os.symlink(aside, self._path("Pack/sub"))
+        self.assertFalse(self.own.pending_matches_destination("Pack"))
+
+    def test_pending_matches_link_as_file(self):
+        self._over_destination()
+        aside = os.path.join(self.parent, "aside-e1.mkv")
+        os.rename(self._path("Pack/e1.mkv"), aside)
+        os.symlink(aside, self._path("Pack/e1.mkv"))
+        self.assertFalse(self.own.pending_matches_destination("Pack"))
+
+    def test_pending_matches_wrong_root_type(self):
+        with self.subTest("folder record, file at the destination"):
+            self._over_destination("Pack", True)
+            shutil.rmtree(self._path("Pack"))
+            self._write("Pack")
+            self.assertFalse(self.own.pending_matches_destination("Pack"))
+        with self.subTest("file record, folder at the destination"):
+            self._over_destination("a.mkv", False)
+            os.remove(self._path("a.mkv"))
+            os.mkdir(self._path("a.mkv"))
+            self.assertFalse(self.own.pending_matches_destination("a.mkv"))
+
+    def test_pending_matches_requires_publishing(self):
+        self._seed("T", True)
+        self._write("T/e1.mkv")
+        self.assertFalse(self.own.pending_matches_destination("T"))
+        self._seed("U", True, phase="unverified")
+        self.assertFalse(self.own.pending_matches_destination("U"))
+        seed_owned(self.persist, "L.mkv", False)
+        self.assertFalse(self.own.pending_matches_destination("L.mkv"))
+        self.assertFalse(self.own.pending_matches_destination("Unknown"))
+
+    def test_pending_matches_os_error(self):
+        self._over_destination()
+        target = self._path("Pack")
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError(13, "Permission denied", path)
+            return real(path, *args, **kwargs)
+        with patch.object(os, "lstat", lstat):
+            self.assertFalse(self.own.pending_matches_destination("Pack"))
+
+    def test_pending_matches_mismatch_logs_one_warning_without_path(self):
+        self._over_destination()
+        os.remove(self._path("Pack/sub/e2.mkv"))
+        self.assertFalse(self.own.pending_matches_destination("Pack"))
+        self._assert_one_warning("Pack", "missing")
+
+
+class TestReconcileStagedRecords(BaseStagingTestCase):
+    """reconcile with staging phases (RESEARCH Pitfalls 1 and 2; D-51; PRUNE-07)."""
+
+    def _vacant(self, name="Pack", is_dir=True, **kwargs):
+        """A transferring record whose record folder exists and is empty."""
+        record_id = self._seed(name, is_dir, **kwargs)
+        release = staged_path(self.tmp, record_id, name)
+        if is_dir:
+            shutil.rmtree(release)
+        else:
+            os.remove(release)
+        return record_id
+
+    def test_reconcile_keeps_staged_partial_over_many_idle_checks(self):
+        record_id = self._seed("Pack", files={"e1.mkv.lftp": b"p" * 4})
+        for k in range(5):
+            self.assertEqual([], self._reconcile({"Pack": None}, 1000.0 + k))
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+        self.assertEqual("transferring", self.own.phase("Pack"))
+
+    def test_reconcile_keeps_staged_record_when_remote_and_local_absent(self):
+        record_id = self._seed("Pack")
+        for now in (1000.0, 1000.0 + THRESHOLD + 1, 1000.0 + 3 * THRESHOLD):
+            self.assertEqual([], self._reconcile({}, now))
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+
+    def test_reconcile_keeps_held_records(self):
+        ids = {}
+        for reason in HELD_REASONS:
+            ids[reason] = self._seed(reason, True, held_reason=reason)
+        for k in range(5):
+            self.assertEqual([], self._reconcile({}, 1000.0 + k * THRESHOLD))
+        for reason, record_id in ids.items():
+            self.assertEqual(record_id, self.own.record_id(reason))
+            self.assertEqual(reason, self.own.held_reason(reason))
+
+    def test_reconcile_vacant_staging_retired_after_two_idle_checks(self):
+        record_id = self._vacant()
+        self.assertEqual([], self._reconcile({}, 1000.0))
+        self.assertTrue(self.own.has_record("Pack"))
+        self.assertEqual([("Pack", CAUSE_ABANDONED)], self._reconcile({}, 1001.0))
+        self.assertFalse(self.own.has_record("Pack"))
+        self.assertFalse(os.path.lexists(staged_path(self.tmp, record_id)))
+        self.assertTrue(os.path.isdir(self.root))
+
+    def test_reconcile_vacant_staging_with_destination_becomes_unverified(self):
+        self._vacant()
+        path = self._write("Pack/e1.mkv")
+        self.assertEqual([], self._reconcile({"Pack": 10}, 1000.0))
+        result = self._reconcile({"Pack": 10}, 1001.0)
+        self.assertEqual(["Pack"], [name for name, _ in result])
+        record = self.persist.ownership_get("Pack")
+        self.assertEqual("unverified", record["phase"])
+        self.assertEqual({}, record["files"])
+        self.assertTrue(os.path.isfile(path))
+
+    def test_reconcile_vacant_not_retired_while_in_flight(self):
+        for label, overrides in (("in flight", {"in_flight": {"Pack"}}),
+                                 ("no lftp status", {"in_flight": None}),
+                                 ("local scan failed", {"local_scan_ok": False})):
+            with self.subTest(label):
+                record_id = self._vacant()
+                for k in range(3):
+                    self.assertEqual([], self._reconcile({}, 1000.0 + k, **overrides))
+                self.assertEqual(record_id, self.own.record_id("Pack"))
+                self.assertEqual("transferring", self.own.phase("Pack"))
+                self.own.retire("Pack", "test")
+
+    def test_reconcile_vacant_not_counted_while_reservation_held(self):
+        self._vacant()
+        self._write("Pack/e1.mkv")
+        for k in range(5):
+            self.assertEqual([], self._reconcile({"Pack": 10}, 1000.0 + k, busy={"Pack"}))
+        self.assertEqual("transferring", self.own.phase("Pack"))
+        self.assertEqual([], self._reconcile({"Pack": 10}, 2000.0))
+        self.assertEqual(["Pack"], [name for name, _ in self._reconcile({"Pack": 10}, 2001.0)])
+        self.assertEqual("unverified", self.own.phase("Pack"))
+
+    def test_reconcile_empty_leftover_in_staging_keeps_record(self):
+        record_id = self._vacant()
+        with open(staged_path(self.tmp, record_id, "e1.mkv.lftp"), "wb"):
+            pass
+        for k in range(3):
+            self.assertEqual([], self._reconcile({}, 1000.0 + k))
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+
+    def test_reconcile_unverified_kept_while_copy_present(self):
+        record_id = self._seed("Pack", phase="unverified")
+        self._write("Pack/e1.mkv")
+        for k in range(10):
+            self.assertEqual([], self._reconcile({"Pack": 10}, 1000.0 + k * THRESHOLD))
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+        self.assertEqual("unverified", self.own.phase("Pack"))
+
+    def test_reconcile_unverified_retired_when_copy_gone(self):
+        with self.subTest("copy gone, local scan ok"):
+            self._seed("Pack", phase="unverified")
+            mocks = {name: MagicMock() for name in ("rmdir", "remove", "unlink")}
+            rmtree = MagicMock()
+            with patch.object(os, "rmdir", mocks["rmdir"]), patch.object(os, "remove", mocks["remove"]), \
+                    patch.object(os, "unlink", mocks["unlink"]), patch.object(shutil, "rmtree", rmtree):
+                self.assertEqual([], self._reconcile({}, 1000.0))
+                self.assertTrue(self.own.has_record("Pack"))
+                self.assertEqual(["Pack"], [name for name, _ in self._reconcile({}, 1001.0)])
+            self.assertFalse(self.own.has_record("Pack"))
+            for mock in list(mocks.values()) + [rmtree]:
+                mock.assert_not_called()
+        with self.subTest("local scan failed"):
+            self._seed("Pack", phase="unverified")
+            for k in range(3):
+                self.assertEqual([], self._reconcile({}, 2000.0 + k, local_scan_ok=False))
+            self.assertTrue(self.own.has_record("Pack"))
+            self.own.retire("Pack", "test")
+        with self.subTest("destination unreadable"):
+            self._seed("Pack", phase="unverified")
+            target = self._path("Pack")
+            real = os.lstat
+
+            def lstat(path, *args, **kwargs):
+                if path == target:
+                    raise PermissionError(13, "Permission denied", path)
+                return real(path, *args, **kwargs)
+            with patch.object(os, "lstat", lstat):
+                for k in range(3):
+                    self.assertEqual([], self._reconcile({}, 3000.0 + k))
+            self.assertTrue(self.own.has_record("Pack"))
+
+    def test_reconcile_published_record_follows_existing_rules(self):
+        self._seed("Pub.mkv", False, phase="published")
+        seed_owned(self.persist, "Leg.mkv", False)
+        result = self._reconcile({"Pub.mkv": None, "Leg.mkv": None, "Other": 5}, 1000.0)
+        self.assertEqual({("Pub.mkv", CAUSE_LOCAL_GONE), ("Leg.mkv", CAUSE_LOCAL_GONE)}, set(result))
+
+    def test_reconcile_fresh_published_not_retired_as_local_gone(self):
+        self._seed("Pub.mkv", False, phase="published")
+        present = {"Pub.mkv": None, "Other": 5}
+        for k in range(5):
+            self.assertEqual([], self._reconcile(present, 1000.0 + k, fresh_published={"Pub.mkv"}))
+        self.assertEqual("published", self.own.phase("Pub.mkv"))
+        self.assertEqual([("Pub.mkv", CAUSE_LOCAL_GONE)], self._reconcile(present, 2000.0))
+
+    def test_reconcile_fresh_published_absent_from_model_not_counted(self):
+        self._seed("Pub.mkv", False, phase="published")
+        for now in (1000.0, 1000.0 + THRESHOLD + 1, 1000.0 + 3 * THRESHOLD):
+            self.assertEqual([], self._reconcile({"Other": 5}, now, fresh_published={"Pub.mkv"}))
+        self.assertTrue(self.own.has_record("Pub.mkv"))
+        self.assertIsNone(self._absent_since("Pub.mkv"))
+
+    def test_reconcile_fresh_published_exemption_ends(self):
+        self._seed("Pub.mkv", False, phase="published")
+        self.assertEqual([], self._reconcile({"Pub.mkv": 10, "Other": 5}, 1000.0))
+        self.assertTrue(self.own.has_record("Pub.mkv"))
+        self.assertEqual([("Pub.mkv", CAUSE_LOCAL_GONE)], self._reconcile({"Pub.mkv": None, "Other": 5}, 1001.0))
+
+    def test_reconcile_fresh_published_ignores_other_phases(self):
+        record_id = self._seed("T", files={"e1.mkv.lftp": b"p" * 4})
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("L", True))
+        fresh = {"T", "L"}
+        present = {"T": None, "L": None, "Other": 5}
+        self.assertEqual([], self._reconcile(present, 1000.0, fresh_published=fresh))
+        self.assertEqual([("L", CAUSE_ABANDONED)], self._reconcile(present, 1001.0, fresh_published=fresh))
+        self.assertEqual(record_id, self.own.record_id("T"))
+
+    def test_reconcile_legacy_records_unchanged(self):
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("Pack", True))
+        self.assertEqual("legacy", self.own.phase("Pack"))
+        self.assertEqual([], self._reconcile({"Pack": None}, 1000.0))
+        self.assertEqual([("Pack", CAUSE_ABANDONED)], self._reconcile({"Pack": None}, 1001.0))
+
+
+class TestRevertLostPublication(BaseStagingTestCase):
+    """revert_lost_publication: a completed record whose release is still in staging (D-39)."""
+
+    def _published(self, name="Pack", is_dir=True):
+        record_id = uuid.uuid4().hex
+        self.persist.ownership_put(name, {
+            "id": record_id, "claimed_at": 5.0, "is_dir": is_dir, "complete": True,
+            "files": {"e1.mkv": dict(_identity(1), run="r" * 32)},
+            "extracted": {"e1.txt": dict(_identity(2), run="r" * 32)},
+            "absent_since": None, "phase": "published", "pending_files": {}, "held_reason": None,
+        })
+        return record_id
+
+    def test_recover_revert_lost_publication_to_transferring(self):
+        for held in (None, "collision"):
+            with self.subTest(held=held):
+                name = "Pack-{}".format(held)
+                record_id = self._published(name)
+                self.assertTrue(self.own.revert_lost_publication(name, held))
+                record = self.persist.ownership_get(name)
+                self.assertEqual("transferring", record["phase"])
+                self.assertFalse(record["complete"])
+                self.assertEqual({}, record["files"])
+                self.assertEqual({}, record["extracted"])
+                self.assertEqual({}, record["pending_files"])
+                self.assertEqual(held, record["held_reason"])
+                self.assertEqual(record_id, record["id"])
+                self.assertTrue(record["is_dir"])
+                self.assertEqual(5.0, record["claimed_at"])
+                self.assertEqual(REASON_INCOMPLETE, self.own.content_reason(name))
+
+    def test_recover_revert_lost_publication_refuses_other_phases(self):
+        self._seed("T")
+        self._seed("P")
+        self._begin("P")
+        self._seed("U", phase="unverified")
+        seed_owned(self.persist, "L.mkv", False)
+        for name in ("T", "P", "U", "L.mkv"):
+            with self.subTest(name=name):
+                before = self.persist.ownership_get(name)
+                self.assertFalse(self.own.revert_lost_publication(name, None))
+                self.assertEqual(before, self.persist.ownership_get(name))
+        self.assertFalse(self.own.revert_lost_publication("Unknown", None))
+        self.assertFalse(self.own.has_record("Unknown"))
+
+    def test_recover_revert_lost_publication_refuses_other_reasons(self):
+        self._published()
+        before = self.persist.ownership_get("Pack")
+        for reason in ("source_gone", "publish_failed", "staged_invalid", "unverified", "x"):
+            with self.subTest(reason=reason):
+                self.assertFalse(self.own.revert_lost_publication("Pack", reason))
+                self.assertEqual(before, self.persist.ownership_get("Pack"))
+
+    def test_recover_revert_lost_publication_no_save_no_file_operation(self):
+        self._published()
+        self._write("Pack/e1.mkv")
+        before = sorted(os.walk(self.parent))
+        self.assertTrue(self.own.revert_lost_publication("Pack", "collision"))
+        self.assertEqual(before, sorted(os.walk(self.parent)))
+        self.persist_callback.assert_not_called()
+
+
+class TestStartupVoidingIgnoresStagedRecords(BaseStagingTestCase):
+    """void_abandoned_at_startup looks at records without a staging phase only (C7)."""
+
+    def test_recover_void_abandoned_keeps_staged_partial(self):
+        record_id = self._seed("Pack", files={"e1.mkv.lftp": b"p" * 4})
+        self.assertEqual([], self.own.void_abandoned_at_startup())
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+
+    def test_recover_void_abandoned_keeps_publishing_held_and_unverified_records(self):
+        ids = {"P": self._seed("P"), "H": self._seed("H", held_reason="collision"),
+               "U": self._seed("U", phase="unverified")}
+        self._begin("P")
+        self.assertEqual([], self.own.void_abandoned_at_startup())
+        for name, record_id in ids.items():
+            self.assertEqual(record_id, self.own.record_id(name))
+
+    def test_recover_void_abandoned_still_voids_legacy_incomplete(self):
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("Empty", True))
+        self.assertEqual(["Empty"], self.own.void_abandoned_at_startup())
+        self.assertFalse(self.own.has_record("Empty"))
+
+    def test_recover_then_void_keeps_partial(self):
+        record_id = self._seed("Pack", files={"e1.mkv.lftp": b"p" * 4})
+        publisher = staged_publish.StagedPublisher(self.context, self.own, self.persist, RootReservations(),
+                                                   MagicMock())
+        self.assertEqual([], publisher.recover_at_startup())
+        self.assertEqual([], self.own.void_abandoned_at_startup())
+        self.assertEqual(record_id, self.own.record_id("Pack"))
+        self.assertTrue(os.path.isfile(staged_path(self.tmp, record_id, "Pack", "e1.mkv.lftp")))
