@@ -25,6 +25,9 @@ can never replace anything. This module holds the building blocks:
 - capture_staged_tree: the identity of every regular file of a staged
   release, read through descriptors opened without following links, refusing
   anything that is not plain release content.
+- StagedPublisher: the one place that moves a finished, checked release from
+  its staging folder into the downloads folder and makes its ownership
+  durable as part of that move.
 """
 
 import ctypes
@@ -34,10 +37,11 @@ import os
 import shutil
 import stat
 import sys
+import time
 import uuid
 from typing import Dict, List, NamedTuple, Optional
 
-from common import Constants
+from common import Constants, sanitize_log_value
 
 _logger = logging.getLogger(Constants.SERVICE_NAME).getChild("StagedPublish")
 
@@ -462,3 +466,384 @@ def _capture_folder(parent_fd: int, name: str, node_limit: int) -> StagedTree:
     if problem is not None:
         return _refused(problem)
     return StagedTree(True, files, None)
+
+
+# Publication
+
+PUBLISHED = "published"
+WAITING = "waiting"
+HELD = "held"
+BUSY = "busy"
+
+# Consecutive checks on which lftp must have let go of a release.
+_IDLE_CHECKS_REQUIRED = 2
+# Successful seedbox scans (told apart by their scan id) that must miss a
+# release before it is held as gone from the seedbox.
+_SOURCE_GONE_CHECKS = 2
+# Seconds before a release whose last full check was unsuccessful is walked again.
+_RECHECK_SECONDS = 10.0
+# Seconds between support checks while safe publication is not available.
+_REPROBE_SECONDS = 30.0
+# Entries read when capturing a staged tree; the value of
+# _AUTO_DELETE_BFS_NODE_LIMIT, not imported so that this module does not
+# depend on the auto-delete manager.
+_NODE_LIMIT = 10_000
+
+# The monotonic clock used for the retry spacing and the re-check rate limit.
+_monotonic = time.monotonic
+
+_HELD_STAGED_INVALID = "staged_invalid"
+_HELD_SOURCE_GONE = "source_gone"
+
+# Chain problems that may clear by themselves (wait) and tree problems that
+# mean the staged copy is partial or briefly unreadable (wait); every other
+# problem means the staged copy cannot be trusted (hold).
+_CHAIN_WAIT_PROBLEMS = frozenset({"missing", "unreadable"})
+_TREE_WAIT_PROBLEMS = frozenset({"missing", "leftover", "unreadable"})
+
+_IDENTITY_KEYS = ("ino", "size", "mtime_ns", "dev")
+
+
+class PublishEvidence(NamedTuple):
+    """
+    What the caller knows about one release at this cycle.
+
+    idle: lftp status was available this cycle and the release is neither a
+    listed job nor submitted and unobserved. remote_ok: the seedbox listing in
+    use comes from a successful scan that started after lftp let go of the
+    release. remote_files: path to size of every file of the release on the
+    seedbox, in the key format of StagedTree.files; None when the release is
+    not in the seedbox listing. too_many: the release has more files than can
+    be verified. remote_scan_id: the start time of the seedbox scan the
+    listing comes from (two evidences with the same value describe the same
+    scan); None when no scan is known.
+    """
+    idle: bool
+    remote_ok: bool
+    remote_files: Optional[Dict[str, int]]
+    too_many: bool
+    remote_scan_id: Optional[float]
+
+
+def _errno_text(err: OSError):
+    """(errno name, strerror text) of err, safe for an error without an errno."""
+    code = err.errno
+    if not isinstance(code, int):
+        return "unknown", "no error number"
+    return errno.errorcode.get(code, str(code)), os.strerror(code)
+
+
+class StagedPublisher:
+    """
+    Publishes a finished staged release into the downloads folder.
+
+    Ordering guarantee: the identities recorded as transferred are captured
+    from SeedSyncarr's own staged files and written to the state file before
+    the move; nothing found in the downloads folder afterwards is ever
+    recorded. The move is one no-replace move of the release folder, or of
+    the single file, and the record is marked complete and saved after it.
+    try_publish answers "published" only after that save succeeded.
+
+    Durability is a gate at three points, and a failure at any of them stops
+    the publication where it is. Before the move, the record with the staged
+    identities is saved through the strict save (state file content synced,
+    atomic replace, and the state folder synced, each of which must succeed);
+    on a failure nothing is moved, the record is put back to transferring and
+    the attempt is repeated on a later cycle. After the move, the staging
+    record folder and the downloads folder are both synced; when either sync
+    fails the record stays publishing, the answer is "waiting", and a later
+    cycle repeats the syncs before anything is confirmed; a release is never
+    reported published on a move that was not synced. At completion, the
+    completing save is strict as well; when it fails the record is put back
+    to publishing. Every other save made here (held reasons, the unverified
+    notice) is best-effort, because none of them grants anything.
+
+    Fail-closed outcomes: a partial staged copy waits in staging; a staged
+    copy that can never match, a collision at the destination, a release gone
+    from the seedbox and a failed move are held with their staged data kept;
+    a release that changed between capture and move becomes an unverified
+    notice with no files and no delete authority. There is no copy fallback.
+
+    The staging folders are reached only through a chain of descriptors from
+    the downloads folder (staging root, then record folder), each opened
+    without following links and each an app-owned directory with mode 0700;
+    the move is made by descriptor and bare name, so replacing a folder after
+    it was opened cannot redirect it.
+
+    For a process running as the app user, a same-name, same-size
+    replacement of a staged file before the capture is not detected (D-53,
+    owner-accepted). A redirect of lftp's path-based writes before
+    publication is not prevented; it is only detected here as a swapped chain
+    and the release is held (D-54, the owner-accepted app-user trust
+    boundary).
+
+    A record left in phase publishing (by a failed sync, a failed completing
+    save or a crash) is resolved by recover_at_startup and the in-run
+    resolution of publishing records, not by try_publish.
+
+    All per-record counters are used only on the controller thread.
+    """
+
+    def __init__(self, context, ownership, persist, root_reservations, logger):
+        # Single-underscore storage for injected collaborators, as in
+        # TransferOwnership and ModelPipeline.
+        self._context = context
+        self._ownership = ownership
+        self._persist = persist
+        self._root_reservations = root_reservations
+        self.logger = logger.getChild("StagedPublisher")
+        # Keyed by record id; entries for ids no longer staged are dropped at
+        # the start of every try_publish.
+        self._idle_counts: Dict[str, int] = {}
+        self._gone_counts: Dict[str, tuple] = {}
+        self._last_unsuccessful: Dict[str, float] = {}
+        self._last_move_error: Dict[str, str] = {}
+        self._last_probe: Optional[float] = None
+
+    # Support check (D-50)
+
+    def probe(self) -> bool:
+        """Run the no-replace support check now and record its outcome on the ownership object."""
+        self._last_probe = _monotonic()
+        downloads = self._ownership.downloads_dir()
+        available = bool(downloads) and probe_no_replace(downloads)
+        self._ownership.set_safe_publish_available(available)
+        return available
+
+    def ensure_probed(self) -> bool:
+        """
+        True when safe publication is available.
+
+        Otherwise the support check is run again, at most once every
+        _REPROBE_SECONDS; this is the only way availability comes back.
+        """
+        if self._ownership.safe_publish_available:
+            return True
+        if self._last_probe is not None and _monotonic() - self._last_probe < _REPROBE_SECONDS:
+            return False
+        return self.probe()
+
+    # Counters
+
+    def _drop_stale(self, live_ids) -> None:
+        for counters in (self._idle_counts, self._gone_counts, self._last_unsuccessful, self._last_move_error):
+            for record_id in [rid for rid in counters if rid not in live_ids]:
+                del counters[record_id]
+
+    def _forget(self, record_id: str) -> None:
+        self._idle_counts.pop(record_id, None)
+        self._gone_counts.pop(record_id, None)
+        self._last_unsuccessful.pop(record_id, None)
+
+    def _unsuccessful(self, record_id: str, outcome: str, held_changed: bool) -> str:
+        """Finish an unsuccessful full check: save a changed held reason, note the time."""
+        if held_changed:
+            self._ownership.persist_now()
+        self._last_unsuccessful[record_id] = _monotonic()
+        return outcome
+
+    def _hold(self, name: str, record, reason: str, held_changed: bool) -> str:
+        if record.held_reason != reason and self._ownership.set_held(name, reason):
+            held_changed = True
+        return self._unsuccessful(record.id, HELD, held_changed)
+
+    # Publication
+
+    def try_publish(self, name: str, evidence: PublishEvidence) -> str:
+        """
+        Publish name's staged release when it is finished and checked.
+
+        Returns PUBLISHED, WAITING, HELD or BUSY; nothing else is returned and
+        nothing is raised for a disk or move error.
+        """
+        view = self._ownership.staged_view()
+        self._drop_stale({record.id for record in view.values()})
+        record = view.get(name)
+        if record is None or record.phase != "transferring":
+            return WAITING
+        record_id = record.id
+        if name in self._persist.stopped_file_names:
+            self._idle_counts.pop(record_id, None)
+            return WAITING
+        if not evidence.idle:
+            self._idle_counts.pop(record_id, None)
+            return WAITING
+        idle_count = min(self._idle_counts.get(record_id, 0) + 1, _IDLE_CHECKS_REQUIRED)
+        self._idle_counts[record_id] = idle_count
+        if idle_count < _IDLE_CHECKS_REQUIRED:
+            return WAITING
+        if not self.ensure_probed():
+            return WAITING
+        last = self._last_unsuccessful.get(record_id)
+        if last is not None and _monotonic() - last < _RECHECK_SECONDS:
+            return WAITING
+        reservation = self._root_reservations.acquire(name, "publish")
+        if reservation is None:
+            return BUSY
+        try:
+            return self._publish_reserved(name, record, evidence)
+        finally:
+            reservation.release()
+
+    def _publish_reserved(self, name: str, record, evidence: PublishEvidence) -> str:
+        record_id = record.id
+        if evidence.too_many:
+            return self._hold(name, record, _HELD_STAGED_INVALID, False)
+        if not evidence.remote_ok:
+            return self._unsuccessful(record_id, WAITING, False)
+        remote = evidence.remote_files
+        if remote is None:
+            count, last_scan = self._gone_counts.get(record_id, (0, None))
+            scan_id = evidence.remote_scan_id
+            if scan_id is None or scan_id == last_scan:
+                return self._unsuccessful(record_id, WAITING, False)
+            count += 1
+            self._gone_counts[record_id] = (count, scan_id)
+            if count >= _SOURCE_GONE_CHECKS:
+                return self._hold(name, record, _HELD_SOURCE_GONE, False)
+            return self._unsuccessful(record_id, WAITING, False)
+        self._gone_counts.pop(record_id, None)
+        held_changed = False
+        if record.held_reason == _HELD_SOURCE_GONE:
+            held_changed = self._ownership.clear_held(name)
+        if self._ownership.destination_collision(name):
+            return self._hold(name, record, "collision", held_changed)
+        downloads = self._ownership.downloads_dir()
+        if downloads is None:
+            return self._unsuccessful(record_id, WAITING, held_changed)
+
+        dl_fd = root_fd = rec_fd = None
+        try:
+            try:
+                dl_fd = open_downloads_dir(downloads)
+                root_fd = open_staging_root(dl_fd)
+                rec_fd = open_record_dir(root_fd, record_id)
+            except StagingTrustError as e:
+                if e.problem in _CHAIN_WAIT_PROBLEMS:
+                    self.logger.debug("Staging folder of '{}' not ready: {}".format(
+                        sanitize_log_value(name), e.problem))
+                    return self._unsuccessful(record_id, WAITING, held_changed)
+                self._ownership.log_once(
+                    name, "publish-chain",
+                    "Staging folder of '{}' cannot be trusted ({}); nothing is moved".format(
+                        sanitize_log_value(name), e.problem),
+                    level="warning")
+                return self._hold(name, record, _HELD_STAGED_INVALID, held_changed)
+
+            tree = capture_staged_tree(rec_fd, name, record.is_dir, _NODE_LIMIT)
+            if not tree.ok:
+                if tree.problem in _TREE_WAIT_PROBLEMS:
+                    return self._unsuccessful(record_id, WAITING, held_changed)
+                return self._hold(name, record, _HELD_STAGED_INVALID, held_changed)
+            for path, identity in tree.files.items():
+                remote_size = remote.get(path)
+                if remote_size is None or identity["size"] > remote_size:
+                    return self._hold(name, record, _HELD_STAGED_INVALID, held_changed)
+            for path, remote_size in remote.items():
+                staged = tree.files.get(path)
+                if staged is None or staged["size"] < remote_size:
+                    return self._unsuccessful(record_id, WAITING, held_changed)
+
+            if not self._ownership.begin_publication(name, tree.files):
+                # Includes a release with no files at all: nothing can be
+                # recorded for it, so it is never published.
+                self._ownership.log_once(
+                    name, "publish",
+                    "Publication of '{}' postponed: the staged copy cannot be recorded".format(
+                        sanitize_log_value(name)),
+                    level="debug")
+                return self._unsuccessful(record_id, WAITING, held_changed)
+            if not self._ownership.persist_now(strict=True):
+                self._ownership.abort_publication(name, None)
+                self._ownership.log_once(
+                    name, "publish",
+                    "Publication of '{}' postponed: its ownership record could not be saved durably".format(
+                        sanitize_log_value(name)))
+                return self._unsuccessful(record_id, WAITING, held_changed)
+
+            try:
+                no_replace_rename(rec_fd, name, dl_fd, name)
+            except OSError as err:
+                return self._move_failed(name, record, err)
+
+            for folder, fd in (("staging", rec_fd), ("downloads", dl_fd)):
+                try:
+                    fsync_dir_fd(fd)
+                except OSError as err:
+                    self._ownership.log_once(
+                        name, "publish-sync",
+                        "Publication of '{}' is not confirmed yet: the {} folder could not be synced ({})".format(
+                            sanitize_log_value(name), folder, _errno_text(err)[0]),
+                        level="warning")
+                    return WAITING
+
+            moved = capture_staged_tree(dl_fd, name, record.is_dir, _NODE_LIMIT, check_siblings=False)
+            if not self._matches(tree.files, moved):
+                self._ownership.mark_unverified(name)
+                self._ownership.persist_now()
+                self.logger.error(
+                    "The moved copy of '{}' does not match what was staged; it was not recorded".format(
+                        sanitize_log_value(name)))
+                self._forget(record_id)
+                return HELD
+        finally:
+            for fd in (rec_fd, root_fd, dl_fd):
+                if fd is not None:
+                    _close_quietly(fd)
+
+        return self._complete(name, record_id)
+
+    @staticmethod
+    def _matches(captured: Dict[str, dict], moved: StagedTree) -> bool:
+        """Every captured file is in the moved release with the same identity; extras are ignored."""
+        if not moved.ok:
+            return False
+        for path, identity in captured.items():
+            found = moved.files.get(path)
+            if found is None or any(found[key] != identity[key] for key in _IDENTITY_KEYS):
+                return False
+        return True
+
+    def _move_failed(self, name: str, record, err: OSError) -> str:
+        reason = classify_rename_error(err)
+        if reason == REASON_SAFE_PUBLISH_UNAVAILABLE:
+            # Check the platform again at once: a failing check turns safe
+            # publication off for the whole app (the status says why, the
+            # record keeps no reason); a passing one means only this release
+            # failed.
+            reason = REASON_PUBLISH_FAILED if self.probe() else None
+        self._ownership.abort_publication(name, reason)
+        self._ownership.persist_now()
+        code, text = _errno_text(err)
+        message = "Moving '{}' into the downloads folder failed: {} ({}); the staged copy is kept".format(
+            sanitize_log_value(name), code, text)
+        # A held release is tried again on later cycles; the same failure is
+        # logged at ERROR once per record and at DEBUG while it repeats.
+        repeated = self._last_move_error.get(record.id) == message
+        self._last_move_error[record.id] = message
+        (self.logger.debug if repeated else self.logger.error)(message)
+        self._last_unsuccessful[record.id] = _monotonic()
+        return HELD
+
+    def _complete(self, name: str, record_id: str) -> str:
+        if not self._ownership.complete_publication(name):
+            self._ownership.log_once(
+                name, "publish-complete",
+                "Publication of '{}' could not be completed; it stays pending".format(sanitize_log_value(name)),
+                level="warning")
+            return WAITING
+        if not self._ownership.persist_now(strict=True):
+            self._ownership.reopen_publication(name)
+            self._ownership.log_once(
+                name, "publish-complete",
+                "Completion of '{}' could not be saved durably; it stays pending".format(sanitize_log_value(name)),
+                level="error")
+            return WAITING
+        if self._ownership.confirm_completion(name):
+            # Ordinary save of the extraction outputs recorded on
+            # confirmation; persist_now logs a failure, and the outputs stay
+            # in memory for the next save.
+            self._ownership.persist_now()
+        self._ownership.remove_vacant_staging_dir(name)
+        self._forget(record_id)
+        return PUBLISHED
