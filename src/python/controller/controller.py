@@ -624,6 +624,23 @@ class Controller:
         """
         return self.__ownership.staging_unavailable() is True
 
+    def is_staged_listing_fresh(self, filename: str) -> bool:
+        """
+        Check whether the staged listing is fresh enough to queue a transfer recorded in staging.
+
+        Review WR-01: a transfer recorded in the staging folder is resumed or
+        queued again only on a staged scan that is newer than the last
+        outage of the staging folder and the last lftp job of that name, and
+        that could read its staging folder. The AutoQueue uses it to wait for
+        such a scan, so a finished release waiting to be moved is never
+        submitted to lftp again on a missing, old or incomplete listing.
+
+        :param filename: Name of the file to check
+        :return: True when the name has no transfer recorded in staging, or
+                 when the staged listing qualifies for it
+        """
+        return self.__model_pipeline.staged_listing_fresh(filename)
+
     def is_file_downloaded(self, filename: str) -> bool:
         """
         Check if a file was previously downloaded successfully.

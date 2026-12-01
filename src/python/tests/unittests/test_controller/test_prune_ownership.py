@@ -51,7 +51,7 @@ from controller.controller import _STAGING_UPGRADE_NOTICE
 from controller.controller_persist import ControllerPersist
 from controller.extract import ExtractCompletedResult
 from controller.model_pipeline import ModelPipeline
-from controller.scan import ScannerResult, StagedScanner
+from controller.scan import ScannerError, ScannerResult, StagedScanner
 from controller.staged_publish import PUBLISHED
 from controller.webhook_manager import WebhookManager
 from lftp import LftpError
@@ -209,8 +209,14 @@ class BaseOwnershipScenarioTestCase(BaseControllerTestCase):
         return path
 
     def _staged_scan(self):
-        """A real scan of the staging folder, stamped at the harness clock."""
-        files, _, _ = StagedScanner(self.tmp).scan()
+        """A real scan of the staging folder, stamped at the harness clock; a recoverable
+        scanner error is a failed result, as the scanner process makes it."""
+        try:
+            files, _, _ = StagedScanner(self.tmp).scan()
+        except ScannerError as e:
+            if not e.recoverable:
+                raise
+            return ScannerResult(timestamp=self._clock, files=[], failed=True, error_message=str(e))
         return ScannerResult(timestamp=self._clock, files=files)
 
     def _publish_owned(self, name, is_dir, rel_files):

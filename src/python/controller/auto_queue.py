@@ -205,11 +205,24 @@ class AutoQueue:
     downloads folder and transfers are recorded in it
     (Controller.is_staging_unavailable), the sweep sends no queue command at
     all. The pause is logged once at WARNING and its end once at INFO. The
-    pause itself starts no retry wait, so an item it held back is queued in
-    the first cycle after the folder is back. An item whose command was sent
+    pause itself starts no retry wait, so an item it held back is queued
+    after the folder is back and a qualifying successful staged scan,
+    started after that, has been read. An item whose command was sent
     just before the pause keeps the retry wait it already had; that wait is
     not cleared on recovery. The controller is asked only when there is
     something to queue.
+
+    Review WR-01: a name with a transfer recorded in staging is queued
+    automatically only when the staged listing is fresh for it
+    (Controller.is_staged_listing_fresh): read from a good staged scan that
+    started after the last failed staged scan and after lftp let go of the
+    name, and that could read the name's staging folder. After a restart,
+    after the staging folder is back, or after a job ended, such a name is
+    therefore queued only after a qualifying successful staged scan has been
+    read, subject to the existing retry rules. While staged scans keep
+    failing or lftp's job list is unavailable it waits. A name that waits is
+    not stamped with a retry wait. A name without such a record is never
+    delayed.
     """
 
     PAUSE_MESSAGE = ("Auto-queue is paused: the staging folder is missing from the downloads "
@@ -402,6 +415,17 @@ class AutoQueue:
             elif self.__staging_pause_logged:
                 self.logger.info(AutoQueue.RESUME_MESSAGE)
                 self.__staging_pause_logged = False
+
+        # Review WR-01: a transfer recorded in staging waits for a fresh
+        # staged listing; nothing is stamped for a name that waits.
+        waiting = []
+        for name, pattern in survivors:
+            if self.__controller.is_staged_listing_fresh(name) is False:
+                self.logger.debug("Staged listing not fresh for '{}'; not queueing yet".format(
+                    sanitize_log_value(name)))
+                continue
+            waiting.append((name, pattern))
+        survivors = waiting
 
         files_to_queue = []
         for name, pattern in survivors:

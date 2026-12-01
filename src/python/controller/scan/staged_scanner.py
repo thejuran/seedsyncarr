@@ -13,6 +13,21 @@ from system import SystemScanner, SystemFile, SystemScannerError
 RECORD_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 
 
+# Name of the extra root that lists the record folders a scan could not read
+# (its children are named by their record ids). It starts with a dot, so it
+# can never be a record id and never be taken for a record's root.
+UNREAD_ROOT_NAME = ".unread"
+
+# Marker kept in place of an exception type name while the staging root is
+# missing; no exception type name can equal it.
+_ROOT_MISSING = "<missing>"
+
+# How a record folder whose listing failed was found by os.lstat
+_FOLDER_ABSENT = "absent"
+_FOLDER_REPLACED = "replaced"
+_FOLDER_UNREAD = "unread"
+
+
 def is_record_id(value) -> bool:
     return isinstance(value, str) and RECORD_ID_PATTERN.fullmatch(value) is not None
 
@@ -30,10 +45,16 @@ class StagedScanner(IScanner):
     the local listing, so it can drive progress without ever looking like a
     file in the downloads folder.
 
-    A record folder that vanished between listing and scanning is skipped, and
-    one that cannot be read is left out of that scan and reported once per
-    folder and kind of error. The scanner never stops the service: its data is
-    for display only, and the publisher and the ownership rules read staging
+    A missing staging root (or one that is not a directory) says nothing
+    about the staged transfers: under D-55 it is the sign of an unmounted or
+    locked share, so it is a failed scan that is tried again, never an empty
+    listing. A record folder that vanished between listing and scanning, or
+    was replaced by something that is not a directory, is left out. A record
+    folder that still exists but cannot be read is reported as unread (under
+    the reserved root UNREAD_ROOT_NAME), so that its last listing is kept and
+    the transfer is not queued again; each is reported once per folder and
+    kind of error. The scanner never stops the service: its data is for
+    display only, and the publisher and the ownership rules read staging
     through their own trusted chain, so an unreadable staging root is a failed
     scan that is tried again at the next interval.
     """
@@ -42,7 +63,8 @@ class StagedScanner(IScanner):
         self.logger = logging.getLogger("StagedScanner")
         # (record id, exception type name) pairs already reported at WARNING
         self.__reported_folder_errors: Set[Tuple[str, str]] = set()
-        # Exception type name of the root failure already reported at ERROR
+        # Exception type name of the root failure already reported at ERROR,
+        # or _ROOT_MISSING while a missing root has been reported at DEBUG
         self.__reported_root_error: Optional[str] = None
 
     @overrides(IScanner)
@@ -51,22 +73,24 @@ class StagedScanner(IScanner):
 
     @overrides(IScanner)
     def scan(self) -> Tuple[List[SystemFile], Optional[int], Optional[int]]:
-        # A missing staging root (or one replaced by a symbolic link) means
-        # nothing is staged; it is not a scan failure.
+        # A missing staging root (or one replaced by a symbolic link or a
+        # file) says nothing about the staged transfers (D-55: an unmounted or
+        # locked share): the scan failed and is tried again, and the last
+        # listing is kept. A record folder that cannot be read is reported as
+        # unread, never left out silently.
         try:
             root_stat = os.lstat(self.__staging_root)
         except FileNotFoundError:
-            self.__reported_root_error = None
-            return [], None, None
+            self.__root_unavailable()
         except OSError as e:
             self.__root_failed(e)
         if not stat.S_ISDIR(root_stat.st_mode):
-            self.__reported_root_error = None
-            return [], None, None
+            self.__root_unavailable()
 
         # Collect the record folders first; the per-folder scans run after the
         # root listing is closed, so an error there never fails the listing.
         record_dirs: List[Tuple[str, str]] = []
+        unread: Set[str] = set()
         try:
             with os.scandir(self.__staging_root) as entries:
                 for entry in entries:
@@ -75,14 +99,14 @@ class StagedScanner(IScanner):
                     try:
                         is_dir = entry.is_dir(follow_symlinks=False)
                     except OSError as e:
-                        self.__folder_failed(entry.name, e)
+                        if self.__classify_failed_folder(entry.name, entry.path, e) == _FOLDER_UNREAD:
+                            unread.add(entry.name)
                         continue
                     if is_dir:
                         record_dirs.append((entry.name, entry.path))
         except FileNotFoundError:
             # Removed between the first check and the listing
-            self.__reported_root_error = None
-            return [], None, None
+            self.__root_unavailable()
         except OSError as e:
             self.__root_failed(e)
         self.__reported_root_error = None
@@ -97,25 +121,48 @@ class StagedScanner(IScanner):
                 root = SystemFile(record_id, sum(child.size for child in children), True)
                 for child in children:
                     root.add_child(child)
-            except (SystemScannerError, FileNotFoundError, NotADirectoryError) as e:
-                if not os.path.lexists(record_path):
-                    # Published or deleted between listing and scanning
-                    self.logger.debug("Staging folder {} is gone; skipped".format(record_id))
-                    continue
-                self.__folder_failed(record_id, e)
-                continue
-            except OSError as e:
-                self.__folder_failed(record_id, e)
+            except (SystemScannerError, OSError) as e:
+                if self.__classify_failed_folder(record_id, record_path, e) == _FOLDER_UNREAD:
+                    unread.add(record_id)
                 continue
             self.__folder_recovered(record_id)
             result.append(root)
 
+        if unread:
+            marker = SystemFile(UNREAD_ROOT_NAME, 0, True)
+            for record_id in sorted(unread):
+                marker.add_child(SystemFile(record_id, 0, True))
+            result.append(marker)
         return result, None, None
 
-    def __folder_failed(self, record_id: str, error: Exception):
+    def __classify_failed_folder(self, record_id: str, record_path: str, error: Exception) -> str:
+        """Tell a record folder that is gone from one that could not be read.
+
+        Only an os.lstat that confirms the absence (FileNotFoundError or
+        NotADirectoryError) means gone; a path that is no longer a directory
+        was replaced and is left out; anything else, including a permission
+        or traversal error, means the folder is unread.
+        """
+        try:
+            folder_stat = os.lstat(record_path)
+        except (FileNotFoundError, NotADirectoryError):
+            # Published or deleted between listing and scanning
+            self.logger.debug("Staging folder {} is gone; skipped".format(record_id))
+            return _FOLDER_ABSENT
+        except OSError:
+            self.__folder_failed(record_id, error, unread=True)
+            return _FOLDER_UNREAD
+        if not stat.S_ISDIR(folder_stat.st_mode):
+            self.__folder_failed(record_id, error, unread=False)
+            return _FOLDER_REPLACED
+        self.__folder_failed(record_id, error, unread=True)
+        return _FOLDER_UNREAD
+
+    def __folder_failed(self, record_id: str, error: Exception, unread: bool):
         # The exception text carries the full path, so only its type is logged
         key = (record_id, type(error).__name__)
-        message = "Staging folder {} could not be read ({}); left out of the scan".format(*key)
+        outcome = "reported as unread" if unread else "left out of the scan"
+        message = "Staging folder {} could not be read ({}); {}".format(key[0], key[1], outcome)
         if key in self.__reported_folder_errors:
             self.logger.debug(message)
         else:
@@ -126,6 +173,15 @@ class StagedScanner(IScanner):
         self.__reported_folder_errors = {
             key for key in self.__reported_folder_errors if key[0] != record_id
         }
+
+    def __root_unavailable(self) -> NoReturn:
+        # A missing root is normal on a fresh install: DEBUG only, once per
+        # change of condition, and without the path.
+        if self.__reported_root_error != _ROOT_MISSING:
+            self.__reported_root_error = _ROOT_MISSING
+            self.logger.debug("The transfer staging folder is not there; the staged scan is tried "
+                              "again and the last listing is kept")
+        raise ScannerError(Localization.Error.LOCAL_SERVER_SCAN, recoverable=True)
 
     def __root_failed(self, error: Exception) -> NoReturn:
         error_type = type(error).__name__

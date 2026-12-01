@@ -12,8 +12,16 @@ Contract encoded here (CR-01, STAGE-03, D-36, D-48, D-49):
 - Once the real folder is back, the records are shown as before.
 - D-55: while the staging root is missing and a transfer is recorded in it,
   nothing is queued, neither by the automatic queue nor by hand, and no
-  staging root is made in the stand-in. Transfers resume by themselves when
-  the folder is back, within the automatic queue's normal retry wait.
+  staging root is made in the stand-in. Transfers resume by themselves
+  once the folder is back and a fresh staged scan has been read, within the
+  automatic queue's normal retry wait.
+- Review WR-01: a missing staging root or an unreadable record folder is
+  never read as "nothing staged". A finished release waiting to be moved
+  keeps its last staged listing and is not submitted to lftp again: the
+  automatic queue waits for a successful staged scan that started after the
+  last failed one and after lftp let go of the name, also after a restart,
+  after an outage, when a job ended after the last staged scan, and when a
+  resumed job ended before lftp ever listed it.
   Delete staged copy ends the pause for a transferring record once no other
   such record is left; it is refused for a record that is being published.
 
@@ -26,6 +34,8 @@ import os
 import shutil
 from unittest.mock import MagicMock, patch
 
+from datetime import timedelta
+
 from common import Constants
 from controller import AutoQueue, AutoQueuePersist, Controller
 from controller.command_processor import REFUSAL_STAGING_UNAVAILABLE
@@ -36,6 +46,7 @@ from tests.unittests.test_controller.staged_scenario import StagedScenarioBase
 from tests.unittests.test_controller.staging_support import staged_path
 
 DEFAULT = ModelFile.State.DEFAULT
+DOWNLOADING = ModelFile.State.DOWNLOADING
 HELD = ModelFile.State.HELD
 
 Action = Controller.Command.Action
@@ -47,6 +58,8 @@ PUB = "Pub.mkv"
 GONE = "Gone.mkv"
 BACK = "Back.mkv"
 NEW = "New.mkv"
+FIN = "Fin.mkv"
+PACK = "Pack"
 
 
 def _tree_snapshot(path):
@@ -388,6 +401,8 @@ class TestStagingUnavailablePause(_UnmountedFolderHelpers, StagedScenarioBase):
         partial_id = records[PARTIAL]["id"]
         self._restart()
         self._cycle()
+        # A staged scan that started after the partial was first seen in this run
+        self._cycle()
         self._build_auto_queue()
         self.assertEqual(DEFAULT, self._state(PARTIAL))
         first_scan = self.mock_context.status.controller.latest_remote_scan_time
@@ -419,6 +434,258 @@ class TestStagingUnavailablePause(_UnmountedFolderHelpers, StagedScenarioBase):
                 break
         self.assertEqual([(PARTIAL, False, staged_path(self.dl, partial_id))], self._lftp_queued())
         self.assertEqual(partial_id, self._record(PARTIAL)["id"])
+
+    # A finished release waiting to be moved (review WR-01)
+
+    def _finished_waiting(self, name, files):
+        """name staged complete with its job listed, after a restart and one cycle; a real AutoQueue."""
+        self._remote(name, files)
+        self._seed(name, is_dir=not isinstance(files, int))
+        self._stage(name, files)
+        self._save_state()
+        self._restart()
+        self._jobs(name)
+        self._cycle()
+        self._build_auto_queue()
+        total = files if isinstance(files, int) else sum(files.values())
+        self.assertEqual(DOWNLOADING, self._state(name))
+        self.assertEqual("transferring", self._record(name)["phase"])
+        self.assertEqual(total, self._row(name).staged_size)
+        return self._record(name)["id"]
+
+    def _assert_published_without_a_queue(self, name, record_id, limit=6):
+        for _ in range(limit):
+            self._cycle()
+            if self._record(name)["phase"] == "published":
+                break
+        self.assertEqual("published", self._record(name)["phase"])
+        self.mock_lftp_manager.queue.assert_not_called()
+        self.assertEqual(record_id, self._record(name)["id"])
+
+    def _pass_before_the_next_staged_scan(self):
+        self.auto_queue.process()
+        self._cycle(staged_scan=False)
+
+    def _partial_saved(self):
+        """A transferring partial (4 of 10 bytes) listed on the seedbox; saved."""
+        self._remote(PARTIAL, 10)
+        rid = self._seed(PARTIAL, is_dir=False)
+        self._stage_partial(PARTIAL, PARTIAL, 4)
+        self._save_state()
+        return rid
+
+    def _stale_partial_then_complete(self):
+        """FIN: the last staged scan held a partial; a newer active scan shows completion."""
+        self._remote(FIN, 10)
+        self._seed(FIN, is_dir=False)
+        self._stage_partial(FIN, FIN, 4)
+        self._save_state()
+        self._restart()
+        self._jobs(FIN)
+        self._cycle()
+        self._build_auto_queue()
+        self._stage(FIN, 10)
+        self._cycle(staged_scan=False, active_scan={FIN: 10})
+        self.assertEqual(DOWNLOADING, self._state(FIN))
+        self.assertEqual(10, self._row(FIN).staged_size)
+        return self._record(FIN)["id"]
+
+    def test_finished_unpublished_release_stays_syncing_while_the_folder_is_away(self):
+        record_id = self._finished_waiting(FIN, 10)
+        records = self._snapshot_records(FIN)
+        self._unmount()
+        self._jobs()
+        for _ in range(3):
+            self._round()
+            self.assertEqual(DOWNLOADING, self._state(FIN))
+            self.assertEqual(10, self._row(FIN).staged_size)
+            self._assert_records(records)
+            self._assert_stand_in_empty()
+            self.mock_lftp_manager.queue.assert_not_called()
+        self._remount()
+        self._assert_published_without_a_queue(FIN, record_id)
+
+    def test_finished_unpublished_release_is_not_queued_again_after_the_folder_is_back(self):
+        record_id = self._finished_waiting(FIN, 10)
+        self._unmount()
+        self._jobs()
+        self._rounds(3)
+        self._remount()
+        self._pass_before_the_next_staged_scan()
+        self.mock_lftp_manager.queue.assert_not_called()
+        self._assert_published_without_a_queue(FIN, record_id)
+
+    def test_finished_unpublished_folder_release_is_not_queued_again_after_the_folder_is_back(self):
+        record_id = self._finished_waiting(PACK, {"e1.mkv": 5, "e2.mkv": 5})
+        self._unmount()
+        self._jobs()
+        self._rounds(3)
+        self._remount()
+        self._pass_before_the_next_staged_scan()
+        self.mock_lftp_manager.queue.assert_not_called()
+        self._assert_published_without_a_queue(PACK, record_id)
+
+    def test_finished_release_is_not_queued_again_after_a_restart_while_the_folder_was_away(self):
+        self._remote(FIN, 10)
+        record_id = self._seed(FIN, is_dir=False)
+        self._stage(FIN, 10)
+        self._save_state()
+        self._unmount()
+        self._restart()
+        self._build_auto_queue()
+        self._rounds(2)
+        self._remount()
+        self._pass_before_the_next_staged_scan()
+        self.mock_lftp_manager.queue.assert_not_called()
+        self._assert_published_without_a_queue(FIN, record_id)
+
+    def test_release_finished_after_the_last_staged_scan_is_not_queued_again(self):
+        record_id = self._stale_partial_then_complete()
+        self._unmount()
+        self._jobs()
+        self._rounds(2)
+        self._remount()
+        self._pass_before_the_next_staged_scan()
+        self.mock_lftp_manager.queue.assert_not_called()
+        self._assert_published_without_a_queue(FIN, record_id)
+
+    def test_release_whose_job_just_ended_is_not_queued_before_a_fresh_staged_scan(self):
+        # Also the case of a share that drops within one scan interval of
+        # completion: no staged scan has started since the job ended.
+        record_id = self._stale_partial_then_complete()
+        self._jobs()
+        self._cycle(staged_scan=False)
+        self.assertEqual(DEFAULT, self._state(FIN))
+        self.assertEqual(4, self._row(FIN).staged_size)
+        self._pass_before_the_next_staged_scan()
+        self.mock_lftp_manager.queue.assert_not_called()
+        self._assert_published_without_a_queue(FIN, record_id)
+
+    def test_scan_result_from_the_outage_read_late_does_not_open_the_queue(self):
+        partial_id = self._partial_saved()
+        self._restart()
+        self._cycle()
+        self._build_auto_queue()
+        # A good scan that started after the partial's own mark and before the outage
+        self._tick()
+        before = self._staged_result()
+        self._unmount()
+        during = self._staged_result()
+        self._rounds(2)
+        self._remount()
+
+        self._cycle(staged_scan=during)
+        self._pass_before_the_next_staged_scan()
+        self.mock_lftp_manager.queue.assert_not_called()
+
+        self._cycle(staged_scan=before)
+        self._pass_before_the_next_staged_scan()
+        self.mock_lftp_manager.queue.assert_not_called()
+
+        self._cycle()
+        self._pass_before_the_next_staged_scan()
+        self.assertEqual([(PARTIAL, False, staged_path(self.dl, partial_id))], self._lftp_queued())
+
+    def test_kept_partial_resumes_by_itself_after_a_fresh_staged_scan(self):
+        partial_id = self._partial_saved()
+        self._unmount()
+        self._restart()
+        self._build_auto_queue()
+        self._rounds(2)
+        self._remount()
+        self._pass_before_the_next_staged_scan()
+        self.mock_lftp_manager.queue.assert_not_called()
+        for _ in range(3):
+            self._round()
+            if self.mock_lftp_manager.queue.called:
+                break
+        self.assertEqual([(PARTIAL, False, staged_path(self.dl, partial_id))], self._lftp_queued())
+        self.assertEqual(partial_id, self._record(PARTIAL)["id"])
+
+    def test_kept_partial_resumes_after_the_wall_clock_went_back(self):
+        partial_id = self._partial_saved()
+        self._unmount()
+        self._restart()
+        self._build_auto_queue()
+        self._rounds(2)
+        self._remount()
+        self._pass_before_the_next_staged_scan()
+        # The wall clock alone steps back; the monotonic clock does not
+        self._clock = self._clock - timedelta(hours=2)
+        for _ in range(3):
+            self._round()
+            if self.mock_lftp_manager.queue.called:
+                break
+        self.assertEqual([(PARTIAL, False, staged_path(self.dl, partial_id))], self._lftp_queued())
+        self.assertEqual(partial_id, self._record(PARTIAL)["id"])
+
+    def test_resumed_job_that_ends_before_its_first_status_poll_is_not_queued_again(self):
+        partial_id = self._partial_saved()
+        self._restart()
+        self._cycles(2)
+        self._build_auto_queue()
+        # Resumed by hand; a manual queue stamps no retry wait
+        _, callback = self._user_queue(PARTIAL)
+        callback.on_success.assert_called_once()
+        self.assertEqual(1, len(self._lftp_queued()))
+        # The job runs and ends without ever being listed
+        self._stage(PARTIAL, 10)
+        self.assertEqual(DEFAULT, self._state(PARTIAL))
+        self.assertEqual(4, self._row(PARTIAL).staged_size)
+        self.auto_queue.process()
+        self._cycle(staged_scan=False, remote_scan=False)
+        self.assertEqual(1, len(self._lftp_queued()))
+        for _ in range(6):
+            self._cycle()
+            if self._record(PARTIAL)["phase"] == "published":
+                break
+        self.assertEqual("published", self._record(PARTIAL)["phase"])
+        self.assertEqual(1, len(self._lftp_queued()))
+        self.assertEqual(partial_id, self._record(PARTIAL)["id"])
+
+    def test_new_item_without_a_record_is_queued_without_waiting(self):
+        self._remote(NEW, 10)
+        self._save_state()
+        self._restart()
+        self._build_auto_queue()
+        self._cycle(staged_scan=False)
+        self.auto_queue.process()
+        self._cycle(staged_scan=False)
+        self.assertEqual([NEW], [args[0] for args in self._lftp_queued()])
+
+    def test_unreadable_record_folder_keeps_a_finished_release_out_of_the_queue(self):
+        record_id = self._finished_waiting(FIN, 10)
+        self._jobs()
+        with self._display_scan_failing_for(FIN):
+            for _ in range(2):
+                self._cycle(remote_scan=False)
+                self.auto_queue.process()
+                self._cycle(remote_scan=False)
+                self.mock_lftp_manager.queue.assert_not_called()
+                self.assertEqual(DOWNLOADING, self._state(FIN))
+                self.assertEqual(10, self._row(FIN).staged_size)
+        self._assert_published_without_a_queue(FIN, record_id)
+
+    def test_unreadable_record_folder_after_a_restart_is_not_queued(self):
+        self._remote(FIN, 10)
+        record_id = self._seed(FIN, is_dir=False)
+        self._stage(FIN, 10)
+        self._save_state()
+        with self._display_scan_failing_for(FIN):
+            self._restart()
+            self._build_auto_queue()
+            # Feeds the seedbox listing, without which the row is no candidate
+            self._cycle()
+            self._cycle(remote_scan=False)
+            row = self._row(FIN)
+            self.assertEqual(DEFAULT, row.state)
+            self.assertEqual(10, row.remote_size)
+            self.assertTrue(row.local_size is None or row.local_size < 10)
+            self.assertEqual("transferring", self._record(FIN)["phase"])
+            self.auto_queue.process()
+            self._cycle(remote_scan=False)
+            self.mock_lftp_manager.queue.assert_not_called()
+        self._assert_published_without_a_queue(FIN, record_id)
 
     def test_interrupted_support_check_then_restart_keeps_every_record(self):
         records = self._three_records()
