@@ -551,11 +551,16 @@ class TransferOwnership:
         Create (when absent) and verify name's staging folder; return its path, or None.
 
         Called before every queue, fresh or resumed. The folders are opened
-        as a chain of descriptors from the downloads folder: the staging root
-        and the record folder are opened without following links, made with
-        mode 0700 when absent, and must be real directories owned by the app
-        user with mode 0700 (an existing record folder is never adjusted; an
-        existing app-owned staging root is tightened to 0700) (D-53).
+        as a chain of descriptors from the downloads folder, each without
+        following links, and must be real directories owned by the app user
+        with mode 0700 (D-53). The staging root is made by
+        ensure_staging_root before the claim and is only opened here: by now
+        a record exists, and a missing root must never be answered by making
+        a new one (D-55), so it is refused with the problem "missing". An
+        existing app-owned root with other permission bits is set to 0700 on
+        the opened descriptor. The record folder is made (mode 0700) when
+        absent, by descriptor inside the opened root; an existing record
+        folder is never adjusted.
 
         lftp writes by path name, so the last step checks the path itself:
         the folder the path resolves to now, following links as lftp will,
@@ -582,7 +587,7 @@ class TransferOwnership:
         dl_fd = root_fd = rec_fd = None
         try:
             dl_fd = staged_publish.open_downloads_dir(downloads)
-            root_fd = staged_publish.open_staging_root(dl_fd, create=True)
+            root_fd = staged_publish.open_staging_root(dl_fd, create=False, tighten_existing=True)
             rec_fd = staged_publish.open_record_dir(root_fd, record_id, create=True)
             verified = os.fstat(rec_fd)
             current = os.stat(path)
