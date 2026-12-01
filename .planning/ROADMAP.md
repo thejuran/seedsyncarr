@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 28/30 plans executed
+**Plans:** 29/30 plans executed
 
 Plans:
 **Wave 1**
@@ -245,7 +245,7 @@ Plans:
 
 **Wave 15** *(gap closure; blocked on Wave 14 completion)*
 
-- [ ] 131.1-30-PLAN.md — The automatic queue pauses with one log line while the staging folder is unavailable and resumes by itself within its normal retry wait (owner decision D-55); controller-level proof with a real auto-queue, the real Delete staged copy command and an interrupted safe-move check (verification gap, criterion 3, blocking; third part)
+- [x] 131.1-30-PLAN.md — The automatic queue pauses with one log line while the staging folder is unavailable and resumes by itself within its normal retry wait (owner decision D-55); controller-level proof with a real auto-queue, the real Delete staged copy command and an interrupted safe-move check (verification gap, criterion 3, blocking; third part)
 
 **Wave 16** *(gap closure; blocked on Wave 15 completion)*
 
