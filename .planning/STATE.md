@@ -2,15 +2,15 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: gaps_found
-stopped_at: "Phase 131.1 gap closure planned: plans 25-30 (waves 13-16) passed bm-plan-checker and Codex review (round 4 READY TO EXECUTE); owner decisions D-55, D-56 recorded and wording approved; next /bm:execute-phase 131.1 --gaps-only"
-last_updated: "2026-12-01T11:43:05.000Z"
-last_activity: 2026-12-01 -- Phase 131.1 gap-closure plans revised, round 2 (plans 25-30, owner decision D-55)
+status: verifying
+stopped_at: "Phase 131.1 gap-closure plans 25-30 executed (30/30 plans); gate 131.1-28 green locally (native amd64 Linux and e2e pending PR CI); re-verification pending"
+last_updated: "2026-12-01T15:20:00.000Z"
+last_activity: 2026-12-01 -- Phase 131.1 gap-closure plans 25-30 executed; gate 131.1-28 complete
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 51
-  completed_plans: 21
+  completed_plans: 49
   percent: 17
 ---
 
@@ -25,10 +25,10 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 131.1 (staging-based-transfer-ownership) — GAPS FOUND
-Plan: 24 of 30 executed (gap-closure plans 25-30 planned, not executed)
-Status: Phase 131.1 executed 2026-12-01 on branch gsd/phase-131.1-staging-based-transfer-ownership (stacked on the unmerged Phase 131 branch). Local gates green (Python 3199 passed / 62 rar skips; ruff clean; Angular 760/760; Linux arm64 image 3287 passed). Code review: 1 blocker (CR-01), 6 warnings, SA-01..SA-04 set aside for owner ruling. Verification gaps_found 8/9: CR-01 confirmed by reproduction — a present-but-empty downloads folder (locked share / unmounted volume) retires every staged record at startup and after two idle checks; nothing deleted or wrongly pruned, but Held items, resume state and ownership of moved releases are lost. Verifier recommends folding WR-03 (staged scanner fatal on race/permission error) and WR-05 (every 409 shown as collision) into the gap plan.
-Last activity: 2026-12-01 -- Phase 131.1 gap-closure plans revised, round 2 (plans 25-30, owner decision D-55)
+Phase: 131.1 (staging-based-transfer-ownership) — GAP CLOSURE EXECUTED, RE-VERIFICATION PENDING
+Plan: 30 of 30 executed (gap-closure plans 25-30 executed 2026-12-01)
+Status: Phase 131.1 executed 2026-12-01 on branch gsd/phase-131.1-staging-based-transfer-ownership (stacked on the unmerged Phase 131 branch). Local gates green (Python 3199 passed / 62 rar skips; ruff clean; Angular 760/760; Linux arm64 image 3287 passed). Code review: 1 blocker (CR-01), 6 warnings, SA-01..SA-04 set aside for owner ruling. Verification gaps_found 8/9: CR-01 confirmed by reproduction — a present-but-empty downloads folder (locked share / unmounted volume) retires every staged record at startup and after two idle checks; nothing deleted or wrongly pruned, but Held items, resume state and ownership of moved releases are lost. Verifier recommends folding WR-03 (staged scanner fatal on race/permission error) and WR-05 (every 409 shown as collision) into the gap plan. Gap closure 2026-12-01: plans 25-30 executed (CR-01 startup, idle rule and publication; D-55 queue refusal, support-check postponement and auto-queue pause; WR-03; WR-05). Gate 131.1-28 on the merged result: Python 3292 passed / 62 skipped (macOS, five modules excluded); ruff clean; Angular 776/776, lint clean; e2e type-check clean; Linux arm64 container, native on an arm64 Docker host 3380 passed / 62 rar skips; mutations M13-M25 all caught. SECURITY.md residuals 4 and 6, docs/CONFIGURATION.md and the CHANGELOG draft aligned; limits (a)-(g) documented as accepted by the owner (D-56). Native amd64 Linux and e2e pending PR CI.
+Last activity: 2026-12-01 -- Phase 131.1 gap-closure plans 25-30 executed; gate 131.1-28 complete
 
 ## Accumulated Context
 
@@ -83,6 +83,10 @@ Last activity: 2026-12-01 -- Phase 131.1 gap-closure plans revised, round 2 (pla
 ### Decisions
 
 Decisions are logged in PROJECT.md Key Decisions table.
+
+**Phase 131.1 gap closure (2026-12-01).**
+
+- 131.1-28: SECURITY.md residual 6 gained one sentence (a staging folder without a record is not shown, is counted at startup, and is removed by hand); residual 4 gained the D-55 pause and its cost; limits (a)-(g) stand in their own paragraph after case 6, accepted by the project owner (D-56). Criterion 3 closure claimed as "closed, with D-56 accepted limits"; re-verification decides.
 
 **Phase 130 (2026-11-20 to 2026-11-29): 1.8.1 released and deployed.**
 
@@ -237,9 +241,9 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 
 ## Session Continuity
 
-Last session: 2026-11-30T19:40:31.637Z
-Stopped at: Phase 131.1 executed (24/24 plans), verification gaps_found (CR-01 blocking)
-Next action: `/bm:plan-phase 131.1 --gaps` (Codex plan review alongside the plan checker), after owner rulings on SA-01 (complete staged copy whose seedbox source vanished) and whether WR-03/WR-05 join the gap plan. Phase 131 still needs Linux PR CI at HEAD and owner rulings on WR-01 routing and wall-clock stamps.
+Last session: 2026-12-01T15:17:25.419Z
+Stopped at: Phase 131.1 gap-closure plans 25-30 executed (30/30 plans); gate 131.1-28 green locally (native amd64 Linux and e2e pending PR CI); re-verification pending
+Next action: re-verification of Phase 131.1 (bm-verifier) on the gap-closure result; then PR CI (native amd64 Linux, e2e). Phase 131 still needs Linux PR CI at HEAD and owner rulings on WR-01 routing and wall-clock stamps.
 
 **Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
 
@@ -256,7 +260,7 @@ Earlier context: Reliability follows at Phase 121. Owner rotates credentials on 
 
 ## Operator Next Steps
 
-- Phase 131.1 gap closure: re-run the plan checker and the Codex review on the revised plans 25-30; owner sign-off on the proposed D-55 wording (refusal toast, server refusal sentence, two auto-queue log lines) and a ruling on the open limits plan 28 will list; then /clear and /bm:execute-phase 131.1 --gaps-only (plans 25-30, waves 13-16)
+- Phase 131.1: gap-closure plans 25-30 executed 2026-12-01; next is re-verification, then native amd64 Linux and e2e in PR CI
 - Phase 131 re-verification still needs Linux PR CI at HEAD and the two carried owner rulings (WR-01 routing, wall-clock scan stamps)
 - Before the 1.8.2 tag: NAS walkthrough of Phase 131.1 — stop/resume of a folder and a single-file transfer resumes from staging with no re-download of finished data; a hand-placed copy is never pruned (131.1-VALIDATION.md manual checks; joins Phase 134 gates)
 - Before the 1.8.2 tag: NAS check that a folder transfer stopped before writing leaves only empty folders and empty lftp temp/status files, and its claim is dropped (Phase 134 criterion 5)
