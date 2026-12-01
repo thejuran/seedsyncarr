@@ -76,6 +76,12 @@ once to the app log at the first start after the upgrade. (STAGE-06)
 - Staged data is kept until you delete it; it is never removed automatically.
 - If the downloads folder cannot do a safe move, new transfers are paused and a
   notice is shown. (STAGE-01)
+- New transfers also pause while the staging folder is missing from the
+  downloads folder and transfers are recorded in it (for example when the share
+  is not mounted). They resume by themselves when it is back, within the normal
+  retry wait of automatic queueing. If the folder was removed on purpose, see
+  the configuration reference (docs/CONFIGURATION.md, transfer staging) for how
+  to end the pause. (STAGE-03)
 - Stop and resume continue from the staged data. (STAGE-02)
 
 ## [1.8.1] - 2026-11-22
