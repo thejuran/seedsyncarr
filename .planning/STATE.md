@@ -2,10 +2,10 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: verifying
-stopped_at: "Phase 131.1 gap plans 131.1-33/34 executed (34/34); re-verification human_needed (33/33 must-haves, no gaps; D-57 limit deferred to backlog 999.11); pending: Linux PR CI + e2e, NAS checks, owner rulings incl. new SA-01 (stable inode assumption)"
-last_updated: "2026-12-02T01:49:04.000Z"
-last_activity: 2026-12-02 -- Phase 131.1 gap plans 33-34 executed, re-verified human_needed
+status: "Phase 131.1 draft PR #160 open for Linux CI; NAS checks and owner rulings pending"
+stopped_at: "Phase 131.1 shipped as draft PR #160 (34/34 plans executed, re-verified human_needed 33/33); waiting on Linux PR CI, NAS walkthrough checks (Phase 134 gate) and owner rulings SA-01/02/04 and inode-stability SA-01"
+last_updated: "2026-12-02T03:23:33.272Z"
+last_activity: 2026-12-01
 progress:
   total_phases: 6
   completed_phases: 1
@@ -27,8 +27,8 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 Phase: 131.1 (staging-based-transfer-ownership) — VERIFYING (human_needed)
 Plan: 34 of 34
-Status: All plans executed; awaiting Linux PR CI, NAS checks and owner rulings
-Last activity: 2026-12-02 -- Phase 131.1 gap plans 33-34 executed, re-verified human_needed
+Status: Phase 131.1 draft PR #160 open for Linux CI; NAS checks and owner rulings pending
+Last activity: 2026-12-01
 
 ## Accumulated Context
 
