@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 32/34 plans complete
+**Plans:** 33/34 plans executed
 
 Plans:
 **Wave 1**
@@ -261,7 +261,7 @@ Plans:
 
 **Wave 19** *(gap closure; blocked on Wave 18 completion)*
 
-- [ ] 131.1-33-PLAN.md — Review warning WR-01, the path found at re-verification 2026-12-01: a staging folder that is gone or replaced when the scanner checks it during a staged scan is a failed scan, not a list of deleted folders, so a finished release waiting to be moved stays Syncing and is not queued again when the share is back. Not closed, accepted by the owner for 1.8.2 (D-57; full closure is backlog 999.11): a folder that is away and back as the same directory while one release is listed
+- [x] 131.1-33-PLAN.md — Review warning WR-01, the path found at re-verification 2026-12-01: a staging folder that is gone or replaced when the scanner checks it during a staged scan is a failed scan, not a list of deleted folders, so a finished release waiting to be moved stays Syncing and is not queued again when the share is back. Not closed, accepted by the owner for 1.8.2 (D-57; full closure is backlog 999.11): a folder that is away and back as the same directory while one release is listed
 
 **Wave 20** *(gap closure; blocked on Wave 19 completion)*
 
