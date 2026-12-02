@@ -49,7 +49,14 @@ class StagedScanner(IScanner):
     about the staged transfers: under D-55 it is the sign of an unmounted or
     locked share, so it is a failed scan that is tried again, never an empty
     listing. A record folder that vanished between listing and scanning, or
-    was replaced by something that is not a directory, is left out. A record
+    was replaced by something that is not a directory, is left out, but its
+    absence is trusted only while the staging root is still the directory the
+    scan started on (same device and inode). A root that went away or was
+    replaced during the scan is a failed scan like a missing one (D-55: a
+    share that drops in the middle of a scan says nothing about the staged
+    transfers). The root is looked at before a folder is taken as gone and
+    once before a good result is returned; a root that goes away and is back
+    as the same directory between two looks is not seen. A record
     folder that still exists but cannot be read is reported as unread (under
     the reserved root UNREAD_ROOT_NAME), so that its last listing is kept and
     the transfer is not queued again; each is reported once per folder and
@@ -86,6 +93,7 @@ class StagedScanner(IScanner):
             self.__root_failed(e)
         if not stat.S_ISDIR(root_stat.st_mode):
             self.__root_unavailable()
+        root_identity = (root_stat.st_dev, root_stat.st_ino)
 
         # Collect the record folders first; the per-folder scans run after the
         # root listing is closed, so an error there never fails the listing.
@@ -99,7 +107,8 @@ class StagedScanner(IScanner):
                     try:
                         is_dir = entry.is_dir(follow_symlinks=False)
                     except OSError as e:
-                        if self.__classify_failed_folder(entry.name, entry.path, e) == _FOLDER_UNREAD:
+                        if self.__classify_failed_folder(entry.name, entry.path, e,
+                                                         root_identity) == _FOLDER_UNREAD:
                             unread.add(entry.name)
                         continue
                     if is_dir:
@@ -122,11 +131,18 @@ class StagedScanner(IScanner):
                 for child in children:
                     root.add_child(child)
             except (SystemScannerError, OSError) as e:
-                if self.__classify_failed_folder(record_id, record_path, e) == _FOLDER_UNREAD:
+                if self.__classify_failed_folder(record_id, record_path, e,
+                                                 root_identity) == _FOLDER_UNREAD:
                     unread.add(record_id)
                 continue
             self.__folder_recovered(record_id)
             result.append(root)
+
+        # SystemScanner skips entries that vanish while it reads a folder, so a
+        # folder scan can come back empty without an error when the root went
+        # away under it; only a look at the root itself shows that.
+        if not self.__root_unchanged(root_identity):
+            self.__root_unavailable()
 
         if unread:
             marker = SystemFile(UNREAD_ROOT_NAME, 0, True)
@@ -135,17 +151,24 @@ class StagedScanner(IScanner):
             result.append(marker)
         return result, None, None
 
-    def __classify_failed_folder(self, record_id: str, record_path: str, error: Exception) -> str:
+    def __classify_failed_folder(self, record_id: str, record_path: str, error: Exception,
+                                 root_identity: Tuple[int, int]) -> str:
         """Tell a record folder that is gone from one that could not be read.
 
         Only an os.lstat that confirms the absence (FileNotFoundError or
         NotADirectoryError) means gone; a path that is no longer a directory
         was replaced and is left out; anything else, including a permission
-        or traversal error, means the folder is unread.
+        or traversal error, means the folder is unread. Absence is trusted
+        only while the staging root is still the directory the scan started
+        on: with the root gone, os.lstat of every record folder answers
+        FileNotFoundError (or NotADirectoryError when the root became a
+        file), which is not a sign of a published or deleted folder.
         """
         try:
             folder_stat = os.lstat(record_path)
         except (FileNotFoundError, NotADirectoryError):
+            if not self.__root_unchanged(root_identity):
+                self.__root_unavailable()
             # Published or deleted between listing and scanning
             self.logger.debug("Staging folder {} is gone; skipped".format(record_id))
             return _FOLDER_ABSENT
@@ -173,6 +196,14 @@ class StagedScanner(IScanner):
         self.__reported_folder_errors = {
             key for key in self.__reported_folder_errors if key[0] != record_id
         }
+
+    def __root_unchanged(self, root_identity: Tuple[int, int]) -> bool:
+        # Whether the staging root is still the directory the scan started on
+        try:
+            root_stat = os.lstat(self.__staging_root)
+        except OSError:
+            return False
+        return stat.S_ISDIR(root_stat.st_mode) and (root_stat.st_dev, root_stat.st_ino) == root_identity
 
     def __root_unavailable(self) -> NoReturn:
         # A missing root is normal on a fresh install: DEBUG only, once per
