@@ -2,15 +2,15 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: executing
-stopped_at: "Phase 131.1 gap plans 131.1-33/34 planned (32/34 executed); owner D-57 accepts the away-and-back residual, full closure backlog 999.11; next /bm:execute-phase 131.1 --gaps-only; native amd64 Linux and e2e pending PR CI"
-last_updated: "2026-12-02T01:15:01.691Z"
-last_activity: 2026-12-02 -- Phase 131.1 execution started
+status: verifying
+stopped_at: "Phase 131.1 gap plans 131.1-33/34 executed (34/34); re-verification human_needed (33/33 must-haves, no gaps; D-57 limit deferred to backlog 999.11); pending: Linux PR CI + e2e, NAS checks, owner rulings incl. new SA-01 (stable inode assumption)"
+last_updated: "2026-12-02T01:49:04.000Z"
+last_activity: 2026-12-02 -- Phase 131.1 gap plans 33-34 executed, re-verified human_needed
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 55
-  completed_plans: 53
+  completed_plans: 55
   percent: 17
 ---
 
@@ -25,14 +25,16 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 131.1 (staging-based-transfer-ownership) — EXECUTING
-Plan: 33 of 34
-Status: Executing Phase 131.1
-Last activity: 2026-12-02 -- Phase 131.1 execution started
+Phase: 131.1 (staging-based-transfer-ownership) — VERIFYING (human_needed)
+Plan: 34 of 34
+Status: All plans executed; awaiting Linux PR CI, NAS checks and owner rulings
+Last activity: 2026-12-02 -- Phase 131.1 gap plans 33-34 executed, re-verified human_needed
 
 ## Accumulated Context
 
 ### Roadmap Evolution
+
+- 2026-12-02: Phase 131.1 gap plans 131.1-33 (staged scanner keeps the root identity; a root lost after the listing is a failed scan) and 131.1-34 (mutations M39-M47, suites, VALIDATION and HUMAN-UAT records) executed. Code review of the change: 0 critical, 0 warning, IN-01 (misleading per-folder WARNING on an EIO root drop), SA-01 (check assumes stable inode numbers; CIFS noserverino/some FUSE mounts could make staged scans fail repeatedly) for owner ruling. Re-verification human_needed, 33/33 must-haves, no gaps; T-131.1-33-03 deferred under D-57 to backlog 999.11. Local full suite: clean post-merge run; test_app_process.py flaky under load on macOS (also on main), Linux PR CI decides.
 
 - 2026-12-01: Phase 131.1 remaining WR-01 path (staging root lost mid-scan, after the root listing): owner started gap planning (`/bm:plan-phase 131.1 --gaps`), choosing to fix before the 1.8.2 tag rather than backlog it, consistent with the earlier ruling to close WR-01 fully. Gap plans 131.1-33 (tdd, wave 19: staged scanner keeps the root's device and inode and fails the scan if the root changed before a folder is classified absent or a good result is returned) and 131.1-34 (mutations M39-M47, full suite, VALIDATION and HUMAN-UAT records, wave 20) planned after three plan-checker and three Codex rounds (WR-01 tail rounds 1-3). Owner decision D-57 (131.1-CONTEXT.md): ship this narrowed fix in 1.8.2 and accept limit T-131.1-33-03 (a root away and back as the same directory while one record folder is listed is not detected; a finished release can be fetched again); full closure (handle-based staged traversal) is backlog 999.11. Nothing implemented.
 
