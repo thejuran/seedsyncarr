@@ -700,7 +700,9 @@ class TestController(unittest.TestCase):
 
     @pytest.mark.timeout(20)
     def test_command_queue_directory(self):
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        persist_path = os.path.join(TestController.work_dir, "controller.persist")
+        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager,
+                                     persist_callback=lambda: self.controller_persist.to_file(persist_path))
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -743,9 +745,32 @@ class TestController(unittest.TestCase):
         self.assertFalse(dcmp.right_only)
         self.assertFalse(dcmp.diff_files)
 
+        # Real lftp, real scanners, real model builder, real state file (PRUNE-01, PRUNE-07); runs in PR CI, not on macOS.
+        while True:
+            record = self.controller_persist.ownership_get("ra")
+            if record is not None and record["complete"]:
+                break
+            self.controller.process()
+        self.assertEqual({"raa", "rab/raba", "rab/rabb"}, set(record["files"].keys()))
+        ownership = self.controller._Controller__ownership
+        for rel, identity in record["files"].items():
+            st = os.lstat(os.path.join(TestController.temp_dir, "local", "ra", *rel.split("/")))
+            self.assertEqual(st.st_size, identity["size"])
+            self.assertEqual(st.st_mtime_ns, identity["mtime_ns"])
+            self.assertEqual(st.st_ino, identity["ino"])
+            self.assertEqual(st.st_dev, identity["dev"])
+            self.assertEqual(ownership._run_id, identity["run"])
+        self.assertIsNone(ownership.content_reason("ra"))
+        self.assertTrue(os.path.isfile(persist_path))
+        with open(persist_path) as f:
+            reloaded = ControllerPersist.from_str(f.read())
+        self.assertEqual(record, reloaded.ownership_get("ra"))
+
     @pytest.mark.timeout(20)
     def test_command_queue_file(self):
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        persist_path = os.path.join(TestController.work_dir, "controller.persist")
+        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager,
+                                     persist_callback=lambda: self.controller_persist.to_file(persist_path))
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -785,6 +810,27 @@ class TestController(unittest.TestCase):
         fcmp = cmp(os.path.join(TestController.temp_dir, "remote", "rc"),
                    os.path.join(TestController.temp_dir, "local", "rc"))
         self.assertTrue(fcmp)
+
+        # Real lftp, real scanners, real model builder, real state file (PRUNE-01, PRUNE-07); runs in PR CI, not on macOS.
+        while True:
+            record = self.controller_persist.ownership_get("rc")
+            if record is not None and record["complete"]:
+                break
+            self.controller.process()
+        self.assertEqual({"rc"}, set(record["files"].keys()))
+        ownership = self.controller._Controller__ownership
+        for rel, identity in record["files"].items():
+            st = os.lstat(os.path.join(TestController.temp_dir, "local", rel))
+            self.assertEqual(st.st_size, identity["size"])
+            self.assertEqual(st.st_mtime_ns, identity["mtime_ns"])
+            self.assertEqual(st.st_ino, identity["ino"])
+            self.assertEqual(st.st_dev, identity["dev"])
+            self.assertEqual(ownership._run_id, identity["run"])
+        self.assertIsNone(ownership.content_reason("rc"))
+        self.assertTrue(os.path.isfile(persist_path))
+        with open(persist_path) as f:
+            reloaded = ControllerPersist.from_str(f.read())
+        self.assertEqual(record, reloaded.ownership_get("rc"))
 
     @pytest.mark.timeout(20)
     def test_command_queue_invalid(self):

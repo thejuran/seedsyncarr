@@ -35,6 +35,12 @@ reservation is held across lftp.queue and across the deletion child on
 purpose, but nothing ever waits for a reservation: acquire() is
 non-blocking and callers decide what to do on conflict (defer, 409, or a
 quiet skip).
+
+An extraction that can publish outside its own release folder (a single-file
+archive extracted into the downloads folder, or any extraction when the
+extraction folder overlaps the downloads folder) uses any_held() to wait
+until no other root is being queued or deleted. Nothing waits on a
+reservation for this either: the caller polls once per controller cycle.
 """
 
 import threading
@@ -91,6 +97,11 @@ class RootReservations:
         with self.__lock:
             token = self.__held.get(name)
             return token.holder if token is not None else None
+
+    def any_held(self, exclude: Optional[str] = None) -> bool:
+        """Return True when at least one name other than ``exclude`` is held."""
+        with self.__lock:
+            return any(name != exclude for name in self.__held)
 
     def _release(self, token: RootReservation) -> None:
         with self.__lock:

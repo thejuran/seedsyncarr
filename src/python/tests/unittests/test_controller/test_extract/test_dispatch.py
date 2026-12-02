@@ -1,6 +1,6 @@
 import unittest
 import os
-from unittest.mock import patch, MagicMock, call
+from unittest.mock import ANY, patch, MagicMock, call
 import time
 import threading
 import logging
@@ -16,7 +16,8 @@ from controller.extract import ExtractDispatch, ExtractDispatchError, ExtractLis
 
 class DummyExtractListener(ExtractListener):
     @overrides(ExtractListener)
-    def extract_completed(self, name: str, is_dir: bool):
+    def extract_completed(self, name: str, is_dir: bool, outputs=None, sources=None,
+                          ownership_id=None, seq=0, sources_complete=False):
         pass
 
     @overrides(ExtractListener)
@@ -149,7 +150,7 @@ class TestExtractDispatch(unittest.TestCase):
                 or self.listener.extract_completed.call_count < 1:
             pass
         self.assertEqual(1, self.mock_extract_archive.call_count)
-        self.listener.extract_completed.assert_called_once_with("aaa", False)
+        self.listener.extract_completed.assert_called_once_with("aaa", False, outputs=ANY, sources=ANY, ownership_id=None, seq=0, sources_complete=ANY)
         self.listener.extract_failed.assert_not_called()
 
     @pytest.mark.timeout(2)
@@ -173,6 +174,90 @@ class TestExtractDispatch(unittest.TestCase):
         self.listener.extract_completed.assert_not_called()
         self.listener.extract_failed.assert_called_once_with("aaa", False)
 
+    @staticmethod
+    def _wait_until(predicate, timeout_secs=3.0):
+        """Poll predicate until it is true or the deadline passes; a dead worker ends as a failed assertion."""
+        deadline = time.monotonic() + timeout_secs
+        while not predicate():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        return True
+
+    def _assert_unexpected_worker_error_closes_request(self, error: Exception):
+        """An error that is not an ExtractError ends the task as failed and closes its request."""
+        self.mock_is_archive.return_value = True
+        self.mock_extract_archive.side_effect = error
+        self.listener.extract_request_closed = MagicMock()
+
+        mf = ModelFile("aaa", False)
+        mf.local_size = 100
+
+        self.dispatch.add_listener(self.listener)
+        self.dispatch.extract(mf, seq=7)
+
+        self._wait_until(lambda: self.listener.extract_request_closed.call_count >= 1)
+        self.listener.extract_failed.assert_called_once_with("aaa", False)
+        self.listener.extract_request_closed.assert_called_once_with(7)
+        self.listener.extract_completed.assert_not_called()
+
+    @pytest.mark.timeout(5)
+    def test_unexpected_worker_error_permission_error_closes_request(self):
+        self._assert_unexpected_worker_error_closes_request(PermissionError("denied"))
+
+    @pytest.mark.timeout(5)
+    def test_unexpected_worker_error_os_error_closes_request(self):
+        self._assert_unexpected_worker_error_closes_request(OSError("io"))
+
+    @pytest.mark.timeout(5)
+    def test_unexpected_worker_error_runtime_error_closes_request(self):
+        self._assert_unexpected_worker_error_closes_request(RuntimeError("boom"))
+
+    @pytest.mark.timeout(5)
+    def test_unexpected_worker_error_value_error_closes_request(self):
+        self._assert_unexpected_worker_error_closes_request(ValueError("bad"))
+
+    @pytest.mark.timeout(5)
+    def test_unexpected_worker_error_worker_survives_for_next_task(self):
+        self.mock_is_archive.return_value = True
+        self.mock_extract_archive.side_effect = [PermissionError("denied"), None]
+        self.listener.extract_request_closed = MagicMock()
+
+        mf1 = ModelFile("aaa", False)
+        mf1.local_size = 100
+        mf2 = ModelFile("bbb", False)
+        mf2.local_size = 100
+
+        self.dispatch.add_listener(self.listener)
+        self.dispatch.extract(mf1, seq=7)
+        self.dispatch.extract(mf2, seq=8)
+
+        self._wait_until(lambda: self.listener.extract_completed.call_count >= 1)
+        self.listener.extract_completed.assert_called_once_with(
+            "bbb", False, outputs=ANY, sources=ANY, ownership_id=None, seq=8, sources_complete=ANY
+        )
+        self.listener.extract_failed.assert_called_once_with("aaa", False)
+        self.listener.extract_request_closed.assert_called_once_with(7)
+
+    @pytest.mark.timeout(5)
+    def test_unexpected_worker_error_logged_with_traceback(self):
+        self.mock_is_archive.return_value = True
+        self.mock_extract_archive.side_effect = PermissionError("denied")
+        self.listener.extract_request_closed = MagicMock()
+        mock_logger = MagicMock()
+        self.dispatch.logger = mock_logger
+
+        mf = ModelFile("aaa", False)
+        mf.local_size = 100
+
+        self.dispatch.add_listener(self.listener)
+        self.dispatch.extract(mf, seq=7)
+
+        self._wait_until(lambda: self.listener.extract_request_closed.call_count >= 1)
+        messages = [str(c.args[0]) for c in mock_logger.exception.call_args_list if c.args]
+        self.assertTrue(any("Unexpected error during extraction" in m for m in messages),
+                        "logger.exception calls: {}".format(messages))
+
     @pytest.mark.timeout(5)
     def test_extract_calls_listeners_in_correct_sequence(self):
         self.mock_is_archive.return_value = True
@@ -194,7 +279,7 @@ class TestExtractDispatch(unittest.TestCase):
 
         listener_calls = []
 
-        def _completed(name, is_dir):
+        def _completed(name, is_dir, **_kwargs):
             listener_calls.append((True, name, is_dir))
 
         def _failed(name, is_dir):
@@ -253,7 +338,7 @@ class TestExtractDispatch(unittest.TestCase):
                 or self.listener.extract_completed.call_count < 1:
             pass
         self.assertEqual(1, self.mock_extract_archive.call_count)
-        self.listener.extract_completed.assert_called_once_with("aaa", False)
+        self.listener.extract_completed.assert_called_once_with("aaa", False, outputs=ANY, sources=ANY, ownership_id=None, seq=0, sources_complete=ANY)
         self.listener.extract_failed.assert_not_called()
 
     def test_extract_dir_raises_error_on_empty_dir(self):
@@ -335,7 +420,7 @@ class TestExtractDispatch(unittest.TestCase):
         self.dispatch.extract(a)
         while self.listener.extract_completed.call_count < 1:
             pass
-        self.listener.extract_completed.assert_called_once_with("a", True)
+        self.listener.extract_completed.assert_called_once_with("a", True, outputs=ANY, sources=ANY, ownership_id=None, seq=0, sources_complete=ANY)
 
         golden_calls = {
             (
@@ -402,7 +487,7 @@ class TestExtractDispatch(unittest.TestCase):
         self.dispatch.extract(a)
         while self.listener.extract_completed.call_count < 1:
             pass
-        self.listener.extract_completed.assert_called_once_with("a", True)
+        self.listener.extract_completed.assert_called_once_with("a", True, outputs=ANY, sources=ANY, ownership_id=None, seq=0, sources_complete=ANY)
 
         golden_calls = {
             (
@@ -467,7 +552,7 @@ class TestExtractDispatch(unittest.TestCase):
         self.dispatch.extract(a)
         while self.listener.extract_completed.call_count < 1:
             pass
-        self.listener.extract_completed.assert_called_once_with("a", True)
+        self.listener.extract_completed.assert_called_once_with("a", True, outputs=ANY, sources=ANY, ownership_id=None, seq=0, sources_complete=ANY)
 
         golden_calls = {
             (
@@ -538,7 +623,7 @@ class TestExtractDispatch(unittest.TestCase):
         self.dispatch.extract(a)
         while self.listener.extract_completed.call_count < 1:
             pass
-        self.listener.extract_completed.assert_called_once_with("a", True)
+        self.listener.extract_completed.assert_called_once_with("a", True, outputs=ANY, sources=ANY, ownership_id=None, seq=0, sources_complete=ANY)
 
         golden_calls = {
             (
@@ -669,7 +754,7 @@ class TestExtractDispatch(unittest.TestCase):
         self.send_count = 2
         while self.listener.extract_completed.call_count < 1:
             pass
-        self.listener.extract_completed.assert_called_with("a", True)
+        self.listener.extract_completed.assert_called_with("a", True, outputs=ANY, sources=ANY, ownership_id=None, seq=0, sources_complete=ANY)
 
         status = self.dispatch.status()
         self.assertEqual(2, len(status))
@@ -684,7 +769,7 @@ class TestExtractDispatch(unittest.TestCase):
         self.send_count = 3
         while self.listener.extract_completed.call_count < 2:
             pass
-        self.listener.extract_completed.assert_called_with("b", True)
+        self.listener.extract_completed.assert_called_with("b", True, outputs=ANY, sources=ANY, ownership_id=None, seq=0, sources_complete=ANY)
 
         status = self.dispatch.status()
         self.assertEqual(1, len(status))
@@ -696,7 +781,7 @@ class TestExtractDispatch(unittest.TestCase):
         self.send_count = 4
         while self.listener.extract_completed.call_count < 3:
             pass
-        self.listener.extract_completed.assert_called_with("c", False)
+        self.listener.extract_completed.assert_called_with("c", False, outputs=ANY, sources=ANY, ownership_id=None, seq=0, sources_complete=ANY)
 
         status = self.dispatch.status()
         self.assertEqual(0, len(status))
@@ -732,7 +817,7 @@ class TestExtractDispatch(unittest.TestCase):
                 self.listener.extract_completed.call_count < 1:
             pass
         time.sleep(0.01)
-        self.listener.extract_completed.assert_called_once_with("a", False)
+        self.listener.extract_completed.assert_called_once_with("a", False, outputs=ANY, sources=ANY, ownership_id=None, seq=0, sources_complete=ANY)
         self.listener.extract_failed.assert_not_called()
         self.assertEqual(1, self.mock_extract_archive.call_count)
 
@@ -849,7 +934,7 @@ class TestExtractDispatchThreadSafety(unittest.TestCase):
         second_listener.extract_completed = MagicMock()
         second_listener.extract_failed = MagicMock()
 
-        def _on_complete(name, is_dir):
+        def _on_complete(name, is_dir, **_kwargs):
             # Add another listener during notification -- would fail without copy-under-lock
             self.dispatch.add_listener(second_listener)
         self.listener.extract_completed = MagicMock(side_effect=_on_complete)
@@ -865,6 +950,6 @@ class TestExtractDispatchThreadSafety(unittest.TestCase):
             pass
         time.sleep(0.01)
 
-        self.listener.extract_completed.assert_called_once_with("aaa", False)
+        self.listener.extract_completed.assert_called_once_with("aaa", False, outputs=ANY, sources=ANY, ownership_id=None, seq=0, sources_complete=ANY)
         # Second listener was added during notification, should not have been called for this event
         second_listener.extract_completed.assert_not_called()

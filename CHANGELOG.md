@@ -4,10 +4,58 @@ All notable changes to SeedSyncarr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+Draft notes for 1.8.2. This release makes Post-Import Pruning delete only what
+SeedSyncarr itself transferred. Read the upgrade notice before upgrading if you
+use pruning.
+
+### Upgrade notice
+
+> Pruning safety upgrade: existing files without a SeedSyncarr ownership record will no longer be automatically deleted, including partial downloads started before this upgrade. Review and clean up these files manually when appropriate. New transfers recorded by SeedSyncarr remain eligible for pruning after import.
+
+Before this release, a file in the downloads folder could be pruned when its
+name and size matched a seedbox item and an import webhook arrived, even if
+SeedSyncarr never transferred it. Pruning now needs SeedSyncarr's own record of
+the transfer. No such record exists for anything downloaded before the upgrade,
+so those files stay until you remove them. The same message is written once to
+the app log at the first start after the upgrade. (PRUNE-04, PRUNE-05)
+
+- Downgrading to 1.8.1 or earlier discards the new ownership records. The
+  older version then prunes by its old rule again, and after upgrading once
+  more every release already on disk counts as pre-upgrade.
+
+### Security
+
+- Post-Import Pruning now deletes a local release only when SeedSyncarr holds
+  its own ownership record for it, written before the transfer started into an
+  empty destination, and the transfer was verified complete. An import
+  webhook, a name and size match, or the old "downloaded" list never
+  authorizes a deletion on its own. (PRUNE-01, PRUNE-02, PRUNE-03, PRUNE-04)
+- A release folder is pruned only when every file in it is one SeedSyncarr
+  transferred or extracted and is unchanged since. A folder holding any other
+  file, such as subtitles added by another tool or metadata files
+  (`.DS_Store`, `@eaDir`, `Thumbs.db`), is left in place whole. (PRUNE-02)
+
+### Changed
+
+- When an imported release is not pruned for one of these reasons, the app
+  log says so once, with the reason and the file that blocked it. (PRUNE-06)
+- Releases SeedSyncarr transfers after the upgrade, including interrupted
+  transfers it resumes and releases it extracts, are pruned as before after
+  import and the safety delay. (PRUNE-07)
+- A transfer is not started when its ownership record cannot be written to the
+  state file (for example a full or read-only config volume); the command
+  fails and the log says why. Nothing is transferred or changed, and the item
+  can be retried once the storage problem is fixed. (PRUNE-01)
+- A release folder that receives more files from a follow-up transfer after
+  its first transfer was verified complete is not pruned automatically and
+  needs manual cleanup; the log names the added file. (PRUNE-02)
+
 ## [1.8.1] - 2026-11-22
 
-A patch release with two fixes. Upgrading from 1.8.0 needs
-no configuration changes.
+A patch release with two fixes and a small security improvement. Upgrading
+from 1.8.0 needs no configuration changes.
 
 ### Fixed
 
@@ -19,11 +67,17 @@ no configuration changes.
   half-stopped, and one part of the web service failing to stop no longer
   prevents the rest from stopping. (WEB-01, WEB-02)
 
+### Security
+
+- Saving a password, API key, token or webhook secret no longer repeats the
+  value back in the server's reply; the reply now says the setting was
+  updated. Save also refuses a Sonarr or Radarr API key that contains invalid
+  characters, with a message saying so. (ARR-01)
+
 ### Changed
 
-- Development-only dependency updates for test and lint tooling; nothing
-  inside the Docker image, the web UI or the PyPI package changed because of
-  them.
+- A development-only dependency update for test tooling; nothing inside the
+  Docker image, the web UI or the PyPI package changed because of it.
 
 ## [1.8.0] - 2026-10-28
 

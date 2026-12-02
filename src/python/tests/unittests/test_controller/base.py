@@ -37,6 +37,11 @@ class BaseControllerTestCase(unittest.TestCase):
         self.mock_file_op_manager = self.mock_file_op_manager_cls.return_value
         self.mock_mp_logger = self.mock_mp_logger_cls.return_value
         self.mock_memory_monitor = self.mock_memory_monitor_cls.return_value
+        # The manager is a MagicMock, whose unconfigured methods return a
+        # truthy mock. The auto-delete Timer defers while an extraction is
+        # pending, so the harness states the default: nothing is being
+        # extracted.
+        self.mock_file_op_manager.is_extraction_pending.return_value = False
 
         # Completion gate: patched to PROVEN by default so queue tests keep
         # testing queue behavior; gate-specific tests override the verdicts or

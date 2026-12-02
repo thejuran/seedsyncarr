@@ -281,12 +281,51 @@
 - Sessions: 8 days (2026-10-21 → 2026-10-28), 309 commits.
 - Notable: the two live-check phases (122, 123) accounted for 34 of the 52 plans.
 
+## Milestone: v1.8.1 — Configuration and Shutdown Correctness
+
+**Shipped:** 2026-11-29 (tag `v1.8.1`; GHCR/GitHub/PyPI; NAS production by digest)
+**Phases:** 4 (127–130) | **Plans:** 13
+
+### What Was Built
+- The README links all six guides, says which protections stay off until configured, and conditions its cleanup promises (DOC-01..04).
+- Sonarr/Radarr keys follow one rule on save, Test Connection and queue checks; a padded saved key works, a bad key holds, and save responses stop echoing secrets (ARR-01..03).
+- Each web-service shutdown step runs on its own with a bounded thread wait (WEB-01/02).
+- 1.8.1 was released with soupsieve 4.1.3, smoke-tested 9/9 by digest and deployed to production (REL-07/08).
+
+### What Worked
+- Scope came from a code review of current code, so the three fix phases were small and needed no gap-closure rounds (1, 4 and 2 plans).
+- Research before Phase 127 changed the plan: Sonarr/Radarr cannot send the body HMAC, so the README states the limit instead of recommending a secret that would break webhooks.
+- Phase 129 left the live restart check to the release smoke test, which ran it once on the exact release digest instead of twice.
+- Dependabot triage before the version bump, with the owner deciding each declined item.
+
+### What Was Inefficient
+- The 1.8.1 release notes missed the secret-echo removal and had to be corrected after publish (130 WR-01).
+- Proving the UI bundle unchanged from 1.8.0 needed a one-off exception for the CSP hash of the renamed main script (130-03).
+- `milestone.complete` again produced an unusable MILESTONES.md entry (5 phases, 2 tasks, no accomplishments) and wrong STATE progress (80%). Both were rewritten by hand.
+
+### Patterns Established
+- Shared validation rules live in `common/` and every path that accepts the value (save, test, use) calls the same function, with parity tests across paths.
+- A bad stored credential makes the safety check hold, never decide.
+- Release notes are drafted from the merged requirement list, not from memory of the larger fixes.
+
+### Key Lessons
+- Check release notes against every requirement and owner fold-in before publishing; correcting a published release is extra work.
+- Small, code-confirmed scope finishes without gap rounds; the release phase is now the longest part of a patch milestone.
+
+### Cost Observations
+- Model mix: Opus orchestration and execution; Fable planner, checker, verifier and roadmapper; Codex plan review alongside the checker.
+- Sessions: 12 days (2026-11-18 → 2026-11-29), 160 commits.
+- Notable: Phase 130 (release) took 6 of 13 plans and most of the calendar time.
+
+---
+
 ## Cross-Milestone Trends
 
 ### Process Evolution
 
 | Milestone | Phases | Plans | Key Change |
 |-----------|--------|-------|------------|
+| v1.8.1 | 4 | 13 | Code-review-scoped patch; no gap rounds; Fable planning/verification with Codex plan review |
 | v1.8.0 | 6 | 52 | Live sandbox acceptance with in-phase gap rounds; digest-pinned PR staging images; full Dependabot roll-in |
 | v1.7.7 | 1 | 6 | Compatibility check on a sandbox; live fixtures in CI; closed with no release |
 | v1.7.5 | 2 | 18 | Incident-driven safety release; deploy held on smoke finding, inserted 119.1 for a secrets fix |
@@ -300,6 +339,7 @@
 
 | Milestone | Python Tests | Angular Tests | E2E Specs | Python Coverage |
 |-----------|-------------|---------------|-----------|-----------------|
+| v1.8.1 | 2,066 (host run at release, macOS exclusions) | 657 | 45+ | fail_under 88 (CI) |
 | v1.8.0 | 1,945 (host run at release) | 657 | 45+ | fail_under 88 (CI) |
 | v1.7.5 | 1,895 (CI dockerized) | 643 | 45+ | fail_under 88 (CI) |
 | v1.7.4 | 1,481 host part-1 (+ container-only suites) | — | 45+ | fail_under 88 (CI); host 86.36% informational |
@@ -317,3 +357,4 @@
 4. REQUIREMENTS.md checkboxes should be updated at plan completion, not deferred to milestone close (repeated in v1.7.4)
 5. A guard added to one destructive path must be checked on every destructive path (v1.7.4 → backlog 999.3)
 6. Live checks on the real container find timing and race defects that unit tests miss; plan a gap round for them (v1.7.7, v1.8.0)
+7. Release notes need a requirement-by-requirement check before publish (v1.8.1)

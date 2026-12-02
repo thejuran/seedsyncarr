@@ -83,7 +83,7 @@ services:
 
 SeedSyncarr runs on your local server and connects to your remote seedbox over SSH. The LFTP sync engine transfers new files from the seedbox to your local machine as they appear, and can automatically extract archives once a transfer completes.
 
-Sonarr and Radarr then import the synced files and call SeedSyncarr's inbound webhook endpoint; that call is the import confirmation. Cleanup after import is handled by Post-Import Pruning, which is optional and off by default. When enabled, it applies only to releases SeedSyncarr itself downloaded: after a confirmed import and a safety delay (default 60 seconds), SeedSyncarr attempts to delete the local copy, subject to completion and import safeguards. Deletion is deferred, and can eventually be given up, while a release is still extracting or a pack is only partly downloaded or imported (details in [Configuration](docs/CONFIGURATION.md)). A dry-run option logs what would be deleted without deleting anything. Pruning deletes the local copy only; the remote copy on the seedbox is not deleted by it.
+Sonarr and Radarr then import the synced files and call SeedSyncarr's inbound webhook endpoint; that call is the import confirmation. Cleanup after import is handled by Post-Import Pruning, which is optional and off by default. When enabled, it applies only to releases SeedSyncarr itself transferred: SeedSyncarr writes its own ownership record before it starts a transfer into an empty destination, and after a confirmed import and a safety delay (default 60 seconds) it attempts to delete the local copy only if it holds that record and every file in the release folder is one it transferred or extracted, unchanged since. (The "unchanged" test compares file metadata; SECURITY.md says what it does not catch.) A file placed in the downloads folder by hand or by another tool is not pruned because its name and size match a seedbox item or because an import arrives for it, and a folder that contains any such file (a subtitle added by another tool, a `.DS_Store`) is left in place whole; the log says which file. Completion and import safeguards still apply. The few cases SeedSyncarr cannot tell apart are listed under residual risks in SECURITY.md. Deletion is deferred while a release is still extracting or a pack is only partly downloaded or imported; a delete waiting for an extraction is taken up again when it ends, and one deferred for any other reason can eventually be given up (details in [Configuration](docs/CONFIGURATION.md)). A dry-run option logs what would be deleted without deleting anything. Pruning deletes the local copy only; the remote copy on the seedbox is not deleted by it.
 
 Webhook calls are not verified by default; see [Security](#security) for what that means.
 
@@ -181,7 +181,7 @@ the confirmation Post-Import Pruning waits for. Webhook calls are not verified b
 
 Enable Post-Import Pruning in Settings. Once Sonarr or Radarr confirms an import, SeedSyncarr
 waits for the configured safety delay (default: 60 seconds) and then attempts to delete the
-local copy from the downloads directory, subject to its completion and import safeguards. Enable dry-run mode first to verify which files would be removed
+local copy from the downloads directory, subject to its ownership, completion and import safeguards: only releases SeedSyncarr itself transferred, with every file in the folder accounted for, are deleted (see [How It Works](#how-it-works)). Enable dry-run mode first to verify which files would be removed
 before committing to automatic deletion.
 
 ## Screenshots
@@ -221,9 +221,13 @@ not sign their webhooks; they send only fixed custom headers or basic auth. With
 unsigned Sonarr/Radarr webhook, a configured `webhook_secret` rejects each call (401), and
 `webhook_require_secret = true` with no secret set rejects every call (503). In both cases
 imports are no longer confirmed and pruning stops, so nothing is deleted. For direct
-Sonarr/Radarr webhooks the practical protection is restricting who can reach port 8800. A
-forged import can only lead to a deletion when pruning is enabled and the name matches a
-release SeedSyncarr downloaded, and even then only the local copy is affected.
+Sonarr/Radarr webhooks the practical protection is restricting who can reach port 8800.
+An import webhook alone never deletes anything: pruning also needs SeedSyncarr's own
+ownership record for that release, with every file in its folder accounted for and
+unchanged. A forged import can therefore at most bring forward the pruning of the local
+copy of a release SeedSyncarr itself transferred. An import does not make a file placed by
+hand or by another tool prunable; the narrow cases in which SeedSyncarr cannot tell such a
+file from its own are described under residual risks in SECURITY.md.
 
 See [SECURITY.md](SECURITY.md) for reporting vulnerabilities and the full security posture.
 

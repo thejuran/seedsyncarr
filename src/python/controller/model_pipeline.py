@@ -1,10 +1,13 @@
+import collections
 import copy
 import time
-from typing import Callable, List, Optional, Tuple
+from datetime import datetime
+from typing import Callable, Dict, List, Optional, Tuple
 
 from common import Context, sanitize_log_value
 from model import ModelError, ModelFile, Model, ModelDiff, ModelDiffUtil
 from lftp import LftpJobStatus
+from .auto_delete_manager import _AUTO_DELETE_BFS_NODE_LIMIT
 from .extract import ExtractStatusResult, ExtractCompletedResult
 from .scan import ScannerResult
 
@@ -41,7 +44,8 @@ class ModelPipeline:
                  file_op_manager,
                  logger,
                  completion_gate=None,
-                 on_lifecycle_reset: Optional[Callable[[str, str], None]] = None):
+                 on_lifecycle_reset: Optional[Callable[[str, str], None]] = None,
+                 ownership=None):
         """
         Receive already-constructed manager instances from Controller.__init__ (D-05).
         Do NOT construct any manager class here; that would break mock.patch binding.
@@ -52,6 +56,12 @@ class ModelPipeline:
         called with (root_name, cause) when a root starts a new download
         lifecycle or leaves the model; it runs with the model lock held and
         must not acquire it.
+
+        ownership is the TransferOwnership collaborator (the same instance
+        the Controller holds). This class only reports observations to it:
+        verified completion with the transferred files, which owned roots are
+        in the model, scan health and in-flight names. It never creates a
+        record (D-06).
         """
         self._context = context
         self._persist = persist
@@ -64,7 +74,49 @@ class ModelPipeline:
         self._file_op_manager = file_op_manager
         self._completion_gate = completion_gate
         self._on_lifecycle_reset = on_lifecycle_reset
+        self._ownership = ownership
+        # Roots already warned about for exceeding the node limit; bounded by
+        # the owned roots (names without a record are dropped every cycle).
+        self._ownership_limit_warned = set()
+        # Latest known scan health of each side; None until a result of that
+        # kind was seen in this process run.
+        self._remote_scan_ok: Optional[bool] = None
+        self._local_scan_ok: Optional[bool] = None
+        self._local_listing_nonempty = False
+        # Evidence for verifying a completion, in memory only: a new process
+        # run starts with none, so every incomplete record is sealed only from
+        # scans of this run. _clock_high is the highest wall-clock value seen
+        # in this run (own readings and scan start times); the *_started
+        # values are the start times of the latest good scan of each side;
+        # _active_scan_started maps a root to the start time of an
+        # active-scan result that has overwritten its local listing since the
+        # last local result; _release_marks maps a root to the value of
+        # _clock_high when it was first seen with status available and no job.
+        self._clock_high: Optional[datetime] = None
+        self._remote_scan_started: Optional[datetime] = None
+        self._local_scan_started: Optional[datetime] = None
+        self._active_scan_started: Dict[str, Optional[datetime]] = {}
+        self._release_marks: Dict[str, datetime] = {}
         self.logger = logger.getChild("ModelPipeline")
+
+    @staticmethod
+    def _wall_clock_now() -> datetime:
+        """The current wall-clock time.
+
+        The same call the scanner processes use for a scan's start time
+        (scanner_process.py), on the same host, so the two can be compared.
+        Kept in one place so tests can replace it.
+        """
+        return datetime.now()
+
+    def note_transfer_submitted(self, name: str) -> None:
+        """A transfer of the root was handed to lftp.
+
+        A short job can start and end between two status polls without ever
+        being listed, so the evidence for its completion must start after the
+        next release: the root's release mark is dropped.
+        """
+        self._release_marks.pop(name, None)
 
     def _notify_lifecycle_reset(self, name: str, cause: str) -> None:
         """Tell the owner that per-root caches for `name` belong to a finished
@@ -109,7 +161,7 @@ class ModelPipeline:
             latest_extract_statuses,
             latest_extracted_results,
         )
-        self.build_and_apply_model(latest_remote_scan)
+        self.build_and_apply_model(latest_remote_scan, latest_local_scan, lftp_statuses, latest_active_scan)
 
         return latest_remote_scan, latest_local_scan, lftp_statuses, latest_extract_statuses
 
@@ -194,8 +246,40 @@ class ModelPipeline:
         if extract_statuses is not None:
             self._model_builder.set_extract_statuses(extract_statuses.statuses)
         if extracted_results:
+            recorded = 0
             for result in extracted_results:
                 self._persist.extracted_file_names.add(result.name)
+                if self._ownership is not None:
+                    # add_extracted applies every rule itself (matching record
+                    # id, a complete report of owned and unchanged input
+                    # files, everything else in the folder owned, paths
+                    # strictly inside the item's folder, malformed input
+                    # ignored) and keeps a result that arrives before
+                    # completion is verified until mark_complete applies it
+                    # later in this same cycle or a later one, so this stage
+                    # only forwards; it never creates a record (D-06).
+                    # Outputs applied at completion are saved by the
+                    # completion pass's own persist_now().
+                    count = self._ownership.add_extracted(
+                        result.name,
+                        getattr(result, "outputs", None),
+                        sources=getattr(result, "sources", None),
+                        record_id=getattr(result, "ownership_id", None),
+                        sources_complete=getattr(result, "sources_complete", False) is True,
+                    )
+                    if isinstance(count, int):
+                        recorded += count
+            if recorded > 0:
+                self._ownership.persist_now()
+            # The outputs have now been handed to the ownership record
+            # (recorded, kept for the completion pass, or refused); only from
+            # here on may the auto-delete Timer look at the folder again.
+            # Outputs kept for the completion pass are not on the record yet;
+            # TransferOwnership's content check answers "transfer not
+            # verified complete" (retriable) for as long as it holds kept
+            # outputs for the record, so closing the request here does not
+            # expose them.
+            self._file_op_manager.mark_extraction_results_applied(extracted_results)
             self._model_builder.set_extracted_files(self._persist.extracted_file_names)
 
     # =========================================================================
@@ -374,34 +458,288 @@ class ModelPipeline:
     # Build and apply stage
     # =========================================================================
 
-    def build_and_apply_model(self, latest_remote_scan: Optional[ScannerResult]) -> None:
-        """Build a new model and apply changes if the model builder has updates.
+    def build_and_apply_model(self,
+                              latest_remote_scan: Optional[ScannerResult],
+                              latest_local_scan: Optional[ScannerResult] = None,
+                              lftp_statuses: Optional[List[LftpJobStatus]] = None,
+                              latest_active_scan: Optional[ScannerResult] = None) -> None:
+        """Build a new model and apply changes if the model builder has updates,
+        then report ownership observations.
 
-        Steps: build model -> apply import_status from persist -> acquire model_lock
-        -> diff -> apply_model_diff -> prune_extracted_files -> _prune_downloaded_files.
+        latest_active_scan is the active scanner's result; the completion
+        check uses it to learn which roots' local listings it has overwritten.
+
+        Steps: note scan health -> if the builder has changes: build model ->
+        apply import_status from persist -> acquire model_lock -> diff ->
+        apply_model_diff -> prune_extracted_files -> _prune_downloaded_files ->
+        _commit_downloaded_membership -> collect ownership observations ->
+        release the lock. If the builder has no changes but a scan result
+        arrived, collect ownership observations under the lock only. Then,
+        with no lock held: mark verified completions, reconcile records, save.
 
         All model mutations are performed while holding self._model_lock — the
         SAME Lock object as Controller.__model_lock (D-03, single-underscore storage).
         """
-        if not self._model_builder.has_changes():
+        self._note_scan_health(latest_remote_scan, latest_local_scan, latest_active_scan)
+
+        if self._model_builder.has_changes():
+            new_model = self._model_builder.build_model()
+
+            # Apply import_status from persisted set BEFORE diffing.
+            # Model builder creates files with default import_status=NONE.
+            # Without this, every rebuild cycle produces spurious SSE events:
+            #   update(NONE) then update(IMPORTED), causing repeated frontend toasts.
+            for file_name in new_model.get_file_names():
+                if file_name in self._persist.imported_file_names:
+                    self._set_import_status(new_model, file_name)
+
+            # Lock the model for all modifications
+            with self._model_lock:
+                model_diff = ModelDiffUtil.diff_models(self._model, new_model)
+                self.apply_model_diff(model_diff)
+                self.prune_extracted_files()
+                self._prune_downloaded_files(latest_remote_scan)
+                # Runs after the lifecycle reset so a detected re-grab starts the
+                # new lifecycle untracked instead of being immediately re-committed.
+                self._commit_downloaded_membership()
+                candidates, present = self._collect_ownership_observations()
+        else:
+            # The builder reports no changes whenever a scan equals the
+            # previous one, yet a completion that could not be verified must
+            # be retried and absence must keep being counted on every cycle
+            # that brings a scan result. With no result at all nothing new was
+            # learned, so nothing is done.
+            if self._ownership is None or (latest_remote_scan is None and latest_local_scan is None):
+                return
+            with self._model_lock:
+                candidates, present = self._collect_ownership_observations()
+
+        self._apply_ownership_observations(candidates, present, lftp_statuses)
+
+    # =========================================================================
+    # Ownership observations
+    # =========================================================================
+
+    def _note_scan_health(self,
+                          latest_remote_scan: Optional[ScannerResult],
+                          latest_local_scan: Optional[ScannerResult],
+                          latest_active_scan: Optional[ScannerResult] = None) -> None:
+        """Remember the health of the latest scan of each side, and when it started.
+
+        The two scanners report on different cycles, so health is the latest
+        known state of each side, not "arrived in this cycle"; a side never
+        seen in this process run counts as not ok.
+
+        Besides health this records when each side's latest good scan
+        started, which is what a completion is checked against. Results are
+        taken in the order feed_model_builder applies them: remote, local
+        (which replaces the whole local listing), active (which overwrites
+        the local listing of the roots it lists). A start time that is not a
+        datetime counts as no evidence.
+        """
+        self._raise_clock_high(self._wall_clock_now())
+        if latest_remote_scan is not None and not latest_remote_scan.failed:
+            self._remote_scan_started = self._scan_start(latest_remote_scan)
+        if latest_local_scan is not None and not latest_local_scan.failed:
+            self._local_scan_started = self._scan_start(latest_local_scan)
+            self._active_scan_started.clear()
+        if latest_active_scan is not None and not latest_active_scan.failed:
+            started = self._scan_start(latest_active_scan)
+            for entry in latest_active_scan.files:
+                self._active_scan_started[entry.name] = started
+
+        if latest_remote_scan is not None:
+            self._remote_scan_ok = not latest_remote_scan.failed
+        if latest_local_scan is not None:
+            self._local_scan_ok = not latest_local_scan.failed
+            self._local_listing_nonempty = self._local_scan_ok and len(latest_local_scan.files) > 0
+
+    def _raise_clock_high(self, value: datetime) -> None:
+        if self._clock_high is None or value > self._clock_high:
+            self._clock_high = value
+
+    def _scan_start(self, result: ScannerResult) -> Optional[datetime]:
+        """The start time of a scan result, or None when it carries none."""
+        started = result.timestamp
+        if not isinstance(started, datetime):
+            return None
+        self._raise_clock_high(started)
+        return started
+
+    def _evidence_after_release(self, name: str) -> bool:
+        """Whether the remote and the local listing of a root come from scans
+        that started strictly after its release mark."""
+        mark = self._release_marks.get(name)
+        if mark is None:
+            return False
+        remote = self._remote_scan_started
+        if remote is None or not remote > mark:
+            return False
+        if name in self._active_scan_started:
+            local = self._active_scan_started[name]
+        else:
+            local = self._local_scan_started
+        return local is not None and local > mark
+
+    def _update_release_marks(self, in_flight: Optional[set]) -> None:
+        """Keep a release mark for every incomplete owned root lftp has let go of.
+
+        A mark is set when the root is first seen with status available and
+        no job, and dropped when the root is seen in flight again, when a
+        transfer of it is submitted, or when it is no longer an incomplete
+        owned root. With status unavailable the marks are left as they are:
+        a job can only start through a submission, which drops the mark.
+        """
+        incomplete = {name for name, complete in self._ownership.owned_roots().items() if not complete}
+        for name in [n for n in self._release_marks if n not in incomplete]:
+            del self._release_marks[name]
+        if in_flight is None:
             return
+        for name in in_flight:
+            self._release_marks.pop(name, None)
+        for name in incomplete:
+            if name not in in_flight and name not in self._release_marks and self._clock_high is not None:
+                self._release_marks[name] = self._clock_high
 
-        new_model = self._model_builder.build_model()
+    def _collect_ownership_observations(self) -> Tuple[List[Tuple[str, List[str]]], Dict[str, Optional[int]]]:
+        """Read what the model says about owned roots.
 
-        # Apply import_status from persisted set BEFORE diffing.
-        # Model builder creates files with default import_status=NONE.
-        # Without this, every rebuild cycle produces spurious SSE events:
-        #   update(NONE) then update(IMPORTED), causing repeated frontend toasts.
-        for file_name in new_model.get_file_names():
-            if file_name in self._persist.imported_file_names:
-                self._set_import_status(new_model, file_name)
+        Must be called while holding the model lock. Reads only: no disk
+        access and no ownership mutation.
 
-        # Lock the model for all modifications
-        with self._model_lock:
-            model_diff = ModelDiffUtil.diff_models(self._model, new_model)
-            self.apply_model_diff(model_diff)
-            self.prune_extracted_files()
-            self._prune_downloaded_files(latest_remote_scan)
-            # Runs after the lifecycle reset so a detected re-grab starts the
-            # new lifecycle untracked instead of being immediately re-committed.
-            self._commit_downloaded_membership()
+        :return: (candidates, present). candidates lists (name, rel_paths) for
+                 every incomplete owned root that is DOWNLOADED or EXTRACTED;
+                 present maps every owned root in the model to its local_size.
+        """
+        if self._ownership is None:
+            return [], {}
+        owned = self._ownership.owned_roots()
+        self._ownership_limit_warned.intersection_update(owned)
+        model_names = self._model.get_file_names()
+        candidates: List[Tuple[str, List[str]]] = []
+        present: Dict[str, Optional[int]] = {}
+        for name, complete in owned.items():
+            if name not in model_names:
+                continue
+            file = self._model.get_file(name)
+            present[name] = file.local_size
+            # A complete record is never a candidate again (D-22): it is not
+            # re-verified, and files a follow-up transfer adds stay unrecorded.
+            if complete or file.state not in (ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED):
+                continue
+            rel_paths = self._transferred_rel_paths(name, file)
+            if rel_paths is not None:
+                candidates.append((name, rel_paths))
+        return candidates, present
+
+    def _transferred_rel_paths(self, name: str, file: ModelFile) -> Optional[List[str]]:
+        """The transferred files of a root, or None when there are too many to verify.
+
+        Transferred files are those that exist on the seedbox and locally
+        (D-03); a local-only file, such as a subtitle another tool added
+        during the transfer, is not transferred content (D-04). Must be
+        called while holding the model lock.
+        """
+        if not file.is_dir:
+            return [name]
+        rel_paths: List[str] = []
+        frontier = collections.deque((c, c.name) for c in file.get_children())
+        nodes_visited = 0
+        while frontier:
+            nodes_visited += 1
+            if nodes_visited > _AUTO_DELETE_BFS_NODE_LIMIT:
+                if name not in self._ownership_limit_warned:
+                    self._ownership_limit_warned.add(name)
+                    self.logger.warning(
+                        "Transfer of '{}' has too many files to verify ({} node limit); "
+                        "it is not eligible for pruning".format(
+                            sanitize_log_value(name), _AUTO_DELETE_BFS_NODE_LIMIT))
+                return None
+            child, rel_path = frontier.popleft()
+            # child.is_dir is the leaf test: a directory whose children are
+            # not scanned yet is never taken for a transferred file.
+            if not child.is_dir:
+                if child.remote_size is not None and child.local_size is not None:
+                    rel_paths.append(rel_path)
+                continue
+            frontier.extend((g, rel_path + "/" + g.name) for g in child.get_children())
+        return rel_paths
+
+    def _apply_ownership_observations(self,
+                                      candidates: List[Tuple[str, List[str]]],
+                                      present: Dict[str, Optional[int]],
+                                      lftp_statuses: Optional[List[LftpJobStatus]]) -> None:
+        """Verify completions for roots lftp is no longer transferring, reconcile records and save.
+
+        No lock held.
+        """
+        if self._ownership is None:
+            return
+        # This runs with no model lock held: mark_complete stats files on
+        # disk, so it must not move under the model lock. The auto-delete
+        # Timer can therefore run between the moment a record is marked
+        # complete and the moment extraction outputs kept for it have been
+        # applied. No lock is added here for that window: TransferOwnership
+        # keeps the pending entry until its application has returned, and its
+        # prune check answers "transfer not verified complete" (retriable)
+        # while the entry is there.
+        if lftp_statuses is None:
+            # Status unavailable this cycle: no evidence either way.
+            in_flight = None
+        else:
+            in_flight = {status.name for status in lftp_statuses}
+            in_flight.update(self._lftp_manager.submitted_unobserved_file_names())
+        self._update_release_marks(in_flight)
+
+        completed = False
+        for name, rel_paths in candidates:
+            # Completion is only verified once lftp has let go of the root.
+            # Right after a re-queue the model can still show a stale
+            # DOWNLOADED state until lftp status catches up, and a record
+            # marked complete is never re-verified. With status unavailable
+            # there is no evidence either way, so nothing is completed in this
+            # cycle; the next cycle that brings a scan result tries again.
+            if in_flight is None or name in in_flight:
+                continue
+            # The model can also still be built from listings made before
+            # lftp let go. A record sealed from such a listing misses the
+            # files lftp wrote later, and those files then block pruning of
+            # the whole folder, because the list is never extended. A scanner
+            # starts its next scan without waiting for the controller, so a
+            # result collected after lftp let go can still describe the
+            # folder as it was before; what counts is when the scan started.
+            # The mark is the highest clock value seen in this run, so a
+            # clock set back cannot make an older scan look newer. This holds
+            # while the host clock does not step backward between a scan's
+            # start and the mark; a scan stamped just before such a step can
+            # still look newer (accepted: it can cost one release its
+            # pruning, never a file). After a daylight-saving fall-back
+            # sealing can wait up to an hour.
+            if not self._evidence_after_release(name):
+                self.logger.debug("Completion of '{}' waits for scans that started after the transfer ended".format(
+                    sanitize_log_value(name)))
+                continue
+            if self._ownership.mark_complete(name, rel_paths):
+                completed = True
+                self._release_marks.pop(name, None)
+
+        # reconcile owns the rules; this method only supplies evidence. A
+        # successful empty local listing counts as a successful scan for the
+        # both-sides absence rule and the abandoned-claim rule, but never
+        # revokes a completed record at once, because it is also what an
+        # unmounted downloads folder looks like (D-21); the identity check at
+        # prune time (D-19) is what protects a later same-named file then.
+        retired = self._ownership.reconcile(
+            present,
+            self._remote_scan_ok is True,
+            self._local_scan_ok is True,
+            self._local_listing_nonempty,
+            in_flight,
+            time.time(),
+            _LIFECYCLE_ABSENCE_THRESHOLD_SECONDS,
+        )
+        if completed or retired:
+            # A False result is already logged by persist_now. An unsaved
+            # completion is saved by the next successful write; until then a
+            # crash only loses eligibility.
+            self._ownership.persist_now()

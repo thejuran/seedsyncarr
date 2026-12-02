@@ -1,16 +1,26 @@
 import logging
+import os
 import shlex
+import shutil
+import tempfile
 import threading
+import time
 import unittest
+from datetime import datetime
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from controller import FileOperationManager
 from controller.command_processor import CommandProcessor
 from controller.completion_gate import Verdict
 from controller.controller import Controller
 from controller.root_reservation import RootReservations
+from controller.transfer_ownership import ClaimResult
 from controller.delete.delete_process import DeleteRemoteProcess
-from controller.extract import ExtractStatus
+from controller.extract import ExtractCompletedResult, ExtractDispatch, ExtractListener, ExtractStatus, \
+    ExtractStatusResult
+from model import ModelFile
 
 
 class TestFileOperationManager(unittest.TestCase):
@@ -136,7 +146,7 @@ class TestFileOperationManager(unittest.TestCase):
         )
         manager.extract(mock_file)
 
-        mock_extract.extract.assert_called_once_with(mock_file)
+        mock_extract.extract.assert_called_once_with(mock_file, ownership_id=None, seq=1)
 
     @patch('controller.file_operation_manager.ExtractProcess')
     def test_pop_extract_statuses_delegates_to_extract_process(self, mock_extract_class):
@@ -597,6 +607,7 @@ class TestFileOperationManager(unittest.TestCase):
             logger=logging.getLogger("test_launch_window"),
             root_reservations=reservations,
             completion_gate=MagicMock(**{"verdict.return_value": Verdict.proven()}),
+            ownership=MagicMock(**{"claim.return_value": ClaimResult.UNOWNED}),
         )
         mock_file = self._named_file()
         mock_file.remote_size = 1234
@@ -733,6 +744,398 @@ class TestDeleteRemoteProcessShellEscaping(unittest.TestCase):
         file_path = "/remote/path/normal_file.txt"
         expected_cmd = "rm -rf {}".format(shlex.quote(file_path))
         mock_ssh.shell.assert_called_once_with(expected_cmd)
+
+
+class TestExtractionPending(unittest.TestCase):
+    """Extraction request table: pruning stays away from every folder an open
+    extraction can write to, until that request's outcome has been applied.
+
+    DIR is a directory item "Pack", ARCH a single-file archive "bundle.rar".
+    The extraction scope comes from the configured folders: SAME (the
+    extraction folder is the downloads folder), DISJOINT (separate trees) or
+    OVERLAP (one inside the other, or the relation is unknown).
+    """
+
+    def setUp(self):
+        self.local = self._mkdtemp()
+        self.dir_item = ModelFile("Pack", True)
+        self.arch_item = ModelFile("bundle.rar", False)
+        self.real_realpath = os.path.realpath
+        self.real_samefile = os.path.samefile
+
+    # --- helpers -------------------------------------------------------------
+
+    def _mkdtemp(self):
+        path = tempfile.mkdtemp(prefix="extraction-pending-")
+        self.addCleanup(shutil.rmtree, path, True)
+        return path
+
+    def _context(self, flag=True, extract_path=None, local_path=None):
+        context = MagicMock()
+        context.logger = MagicMock()
+        context.config.lftp.local_path = self.local if local_path is None else local_path
+        context.config.lftp.use_ssh_key = True
+        context.config.controller.use_local_path_as_extract_path = flag
+        context.config.controller.extract_path = extract_path
+        return context
+
+    def _manager(self, context=None, **kwargs):
+        """Build a manager with ExtractProcess patched; returns (manager, extract process mock)."""
+        if context is None:
+            context = self._context(**kwargs)
+        with patch('controller.file_operation_manager.ExtractProcess') as mock_extract_class:
+            mock_extract = MagicMock()
+            mock_extract.pop_closed.return_value = []
+            mock_extract_class.return_value = mock_extract
+            manager = FileOperationManager(context, MagicMock(), MagicMock(), MagicMock())
+        return manager, mock_extract
+
+    @staticmethod
+    def _completion(name, seq, is_dir=True):
+        return ExtractCompletedResult(datetime.now(), name, is_dir, seq=seq)
+
+    def _samefile_for(self, a, b):
+        """A samefile stand-in that reports True only for the resolved pair (a, b), in either order."""
+        pair = {self.real_realpath(a), self.real_realpath(b)}
+
+        def _fake(x, y):
+            resolved = {self.real_realpath(x), self.real_realpath(y)}
+            return len(pair) == 2 and resolved == pair
+        return _fake
+
+    # --- request table -------------------------------------------------------
+
+    def test_extraction_pending_extract_registers_request(self):
+        manager, mock_extract = self._manager()
+        self.assertTrue(manager.extract(self.dir_item, ownership_id="rid"))
+        mock_extract.extract.assert_called_once_with(self.dir_item, ownership_id="rid", seq=1)
+        self.assertTrue(manager.is_extraction_pending("Pack"))
+        self.assertFalse(manager.is_extraction_pending("Other"))
+
+    def test_extraction_pending_second_request_numbered_two(self):
+        manager, mock_extract = self._manager()
+        manager.extract(self.dir_item)
+        other = ModelFile("Other", True)
+        manager.extract(other)
+        self.assertEqual(2, mock_extract.extract.call_count)
+        self.assertEqual(2, mock_extract.extract.call_args.kwargs["seq"])
+        self.assertIs(other, mock_extract.extract.call_args.args[0])
+
+    def test_extraction_pending_status_before_result_keeps_mark(self):
+        """The worker drops a task from its listing before it reports the completion,
+        and the two travel on separate queues (Codex round 2, HIGH 3)."""
+        manager, mock_extract = self._manager()
+        manager.extract(self.dir_item)
+        manager.update_active_extracting_files(ExtractStatusResult(datetime.now(), []))
+        self.assertTrue(manager.is_extraction_pending("Pack"))
+        self.assertEqual([], manager.get_active_extracting_file_names())
+
+    def test_extraction_pending_status_before_result_cleared_when_applied(self):
+        manager, mock_extract = self._manager()
+        manager.extract(self.dir_item)
+        manager.update_active_extracting_files(ExtractStatusResult(datetime.now(), []))
+        self.assertTrue(manager.is_extraction_pending("Pack"))
+        manager.mark_extraction_results_applied([self._completion("Pack", 1)])
+        self.assertFalse(manager.is_extraction_pending("Pack"))
+
+    def test_extraction_pending_completion_applied_before_any_status(self):
+        manager, mock_extract = self._manager()
+        manager.extract(self.dir_item)
+        manager.mark_extraction_results_applied([self._completion("Pack", 1)])
+        self.assertFalse(manager.is_extraction_pending("Pack"))
+
+    def test_extraction_pending_closed_number_clears(self):
+        manager, mock_extract = self._manager()
+        manager.extract(self.dir_item)
+        mock_extract.pop_closed.return_value = [1]
+        manager.update_active_extracting_files(None)
+        self.assertFalse(manager.is_extraction_pending("Pack"))
+
+    @pytest.mark.timeout(10)
+    def test_extraction_pending_cleared_after_unexpected_worker_error(self):
+        """An unexpected worker error (not an ExtractError) closes the request, so the
+        pause on every other item ends without a restart.
+
+        The single-file archive in the same-folder scope can publish into other
+        release folders, so its open request blocks every item. The process
+        boundary between the dispatch and the manager is replaced by a list here;
+        the real boundary is covered by test_extract_process.py in Linux PR CI.
+        """
+        manager, mock_extract = self._manager()
+        self.assertTrue(manager.extract(self.arch_item))
+        mock_extract.extract.assert_called_once_with(self.arch_item, ownership_id=None, seq=1)
+
+        # Before the failure: the open request blocks the item and every other item
+        self.assertTrue(manager.is_extraction_pending("bundle.rar"))
+        self.assertTrue(manager.is_extraction_pending("Other"))
+
+        out_dir = self._mkdtemp()
+        extract_patcher = patch('controller.extract.dispatch.Extract')
+        mock_extract_module = extract_patcher.start()
+        self.addCleanup(extract_patcher.stop)
+        mock_extract_module.is_archive.return_value = True
+        mock_extract_module.extract_archive.side_effect = PermissionError("denied")
+
+        closed = []
+
+        class _Listener(ExtractListener):
+            def extract_completed(self, name, is_dir, outputs=None, sources=None,
+                                  ownership_id=None, seq=0, sources_complete=False):
+                pass
+
+            def extract_failed(self, name, is_dir):
+                pass
+
+            def extract_request_closed(self, seq):
+                closed.append(seq)
+
+        dispatch = ExtractDispatch(out_dir_path=out_dir, local_path=self.local)
+        dispatch.add_listener(_Listener())
+        dispatch.start()
+        self.addCleanup(dispatch.stop)
+
+        archive = ModelFile("bundle.rar", False)
+        archive.local_size = 100
+        dispatch.extract(archive, seq=1)
+
+        deadline = time.monotonic() + 3.0
+        while 1 not in closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        mock_extract.pop_closed.return_value = list(closed)
+        manager.update_active_extracting_files(None)
+
+        # After: the closed number has been taken up, nothing is blocked
+        self.assertFalse(manager.is_extraction_pending("bundle.rar"))
+        self.assertFalse(manager.is_extraction_pending("Other"))
+
+    def test_extraction_pending_two_requests_same_item(self):
+        manager, mock_extract = self._manager()
+        manager.extract(self.dir_item)
+        manager.extract(self.dir_item)
+        mock_extract.pop_closed.return_value = [2]
+        manager.update_active_extracting_files(None)
+        self.assertTrue(manager.is_extraction_pending("Pack"))
+        mock_extract.pop_closed.return_value = []
+        manager.mark_extraction_results_applied([self._completion("Pack", 1)])
+        self.assertFalse(manager.is_extraction_pending("Pack"))
+
+    def test_extraction_pending_malformed_results_ignored(self):
+        manager, mock_extract = self._manager()
+        manager.extract(self.dir_item)
+        for results in ([MagicMock()], [self._completion("Pack", 0)], None, [self._completion("Pack", 99)],
+                        [None], MagicMock(), [self._completion("Pack", True)]):
+            with self.subTest(results=repr(results)):
+                manager.mark_extraction_results_applied(results)
+                self.assertTrue(manager.is_extraction_pending("Pack"))
+
+    def test_extraction_pending_malformed_closed_ignored(self):
+        manager, mock_extract = self._manager()
+        manager.extract(self.dir_item)
+        for closed in (MagicMock(), None):
+            with self.subTest(closed=repr(closed)):
+                mock_extract.pop_closed.return_value = closed
+                manager.update_active_extracting_files(None)
+                self.assertTrue(manager.is_extraction_pending("Pack"))
+
+    def test_extraction_pending_extract_raises_not_left_pending(self):
+        manager, mock_extract = self._manager()
+        mock_extract.extract.side_effect = RuntimeError("queue broken")
+        with self.assertRaises(RuntimeError):
+            manager.extract(self.dir_item)
+        self.assertFalse(manager.is_extraction_pending("Pack"))
+
+    def test_extraction_pending_limit_refuses_further_request(self):
+        manager, mock_extract = self._manager()
+        with patch('controller.file_operation_manager._MAX_OPEN_EXTRACTIONS', 2):
+            self.assertTrue(manager.extract(ModelFile("A", True)))
+            self.assertTrue(manager.extract(ModelFile("B", True)))
+            self.assertFalse(manager.extract(ModelFile("C", True)))
+        self.assertEqual(2, mock_extract.extract.call_count)
+        self.assertFalse(manager.is_extraction_pending("C"))
+
+    def test_extraction_pending_stop_clears_everything(self):
+        manager, mock_extract = self._manager()
+        manager.start()
+        manager.extract(self.dir_item)
+        manager.extract(self.arch_item, others_busy=lambda: True)
+        manager.stop()
+        self.assertFalse(manager.is_extraction_pending("Pack"))
+        self.assertFalse(manager.is_extraction_pending("Other"))
+        self.assertEqual(0, manager.submit_parked_extractions(lambda: False))
+        self.assertEqual(1, mock_extract.extract.call_count)
+
+    # --- scope ---------------------------------------------------------------
+
+    def test_extraction_pending_cross_root_single_file_archive(self):
+        """A single-file archive is published into the downloads folder root and can
+        merge into another release's folder (Codex round 2, HIGH 2)."""
+        manager, mock_extract = self._manager()
+        manager.extract(self.arch_item)
+        self.assertTrue(manager.is_extraction_pending("Pack"))
+        self.assertTrue(manager.is_extraction_pending("anything else"))
+        manager.mark_extraction_results_applied([self._completion("bundle.rar", 1, is_dir=False)])
+        self.assertFalse(manager.is_extraction_pending("Pack"))
+        self.assertFalse(manager.is_extraction_pending("anything else"))
+
+    def test_extraction_pending_disjoint_folders_directory(self):
+        extract_path = self._mkdtemp()
+        manager, mock_extract = self._manager(flag=False, extract_path=extract_path)
+        manager.extract(self.dir_item)
+        self.assertTrue(manager.is_extraction_pending("Pack"))
+        self.assertFalse(manager.is_extraction_pending("Other"))
+
+    def test_extraction_pending_disjoint_folders_single_file_sent_at_once(self):
+        """With a separate extraction tree nothing reaches a release folder, so an open
+        extraction must not pause other releases (Codex round 3, HIGH)."""
+        extract_path = self._mkdtemp()
+        manager, mock_extract = self._manager(flag=False, extract_path=extract_path)
+        probe = MagicMock(return_value=True)
+        self.assertTrue(manager.extract(self.arch_item, others_busy=probe))
+        self.assertTrue(manager.is_extraction_pending("bundle.rar"))
+        self.assertFalse(manager.is_extraction_pending("Pack"))
+        mock_extract.extract.assert_called_once_with(self.arch_item, ownership_id=None, seq=1)
+        probe.assert_not_called()
+
+    def test_extraction_pending_cross_root_extract_inside_local(self):
+        extract_path = os.path.join(self.local, "extracted")
+        os.makedirs(extract_path)
+        manager, mock_extract = self._manager(flag=False, extract_path=extract_path)
+        manager.extract(self.dir_item)
+        self.assertTrue(manager.is_extraction_pending("Other"))
+
+    def test_extraction_pending_cross_root_local_inside_extract(self):
+        extract_path = self._mkdtemp()
+        local = os.path.join(extract_path, "downloads")
+        os.makedirs(local)
+        manager, mock_extract = self._manager(flag=False, extract_path=extract_path, local_path=local)
+        manager.extract(self.dir_item)
+        self.assertTrue(manager.is_extraction_pending("Other"))
+
+    def test_extraction_pending_same_directory(self):
+        link_parent = self._mkdtemp()
+        link = os.path.join(link_parent, "alias")
+        os.symlink(self.local, link)
+        for label, extract_path in (("same path", self.local), ("through a symlink", link)):
+            with self.subTest(label):
+                manager, _ = self._manager(flag=False, extract_path=extract_path)
+                manager.extract(self.dir_item)
+                self.assertFalse(manager.is_extraction_pending("Other"))
+                manager, _ = self._manager(flag=False, extract_path=extract_path)
+                manager.extract(self.arch_item)
+                self.assertTrue(manager.is_extraction_pending("Other"))
+
+    def test_extraction_pending_samefile_alias(self):
+        """The same host directory bind-mounted at two paths is one folder (D-26)."""
+        extract_path = self._mkdtemp()
+        fake = self._samefile_for(extract_path, self.local)
+        with patch('controller.file_operation_manager.os.path.samefile', side_effect=fake):
+            manager, _ = self._manager(flag=False, extract_path=extract_path)
+        manager.extract(self.dir_item)
+        self.assertFalse(manager.is_extraction_pending("Other"))
+        with patch('controller.file_operation_manager.os.path.samefile', side_effect=fake):
+            manager, _ = self._manager(flag=False, extract_path=extract_path)
+        manager.extract(self.arch_item)
+        self.assertTrue(manager.is_extraction_pending("Other"))
+
+    def test_extraction_pending_cross_root_samefile_ancestor_of_local(self):
+        """The parent of the downloads folder is the extraction folder under another name."""
+        local = os.path.join(self._mkdtemp(), "downloads")
+        os.makedirs(local)
+        extract_path = os.path.join(self._mkdtemp(), "extracted")
+        os.makedirs(extract_path)
+        fake = self._samefile_for(os.path.dirname(local), extract_path)
+        with patch('controller.file_operation_manager.os.path.samefile', side_effect=fake):
+            manager, _ = self._manager(flag=False, extract_path=extract_path, local_path=local)
+        manager.extract(self.dir_item)
+        self.assertTrue(manager.is_extraction_pending("Other"))
+
+    def test_extraction_pending_cross_root_samefile_ancestor_of_extract(self):
+        """The parent of the extraction folder is the downloads folder under another name."""
+        local = os.path.join(self._mkdtemp(), "downloads")
+        os.makedirs(local)
+        extract_path = os.path.join(self._mkdtemp(), "extracted")
+        os.makedirs(extract_path)
+        fake = self._samefile_for(os.path.dirname(extract_path), local)
+        with patch('controller.file_operation_manager.os.path.samefile', side_effect=fake):
+            manager, _ = self._manager(flag=False, extract_path=extract_path, local_path=local)
+        manager.extract(self.dir_item)
+        self.assertTrue(manager.is_extraction_pending("Other"))
+
+    def test_extraction_pending_uncertain_blocks(self):
+        """A destination that cannot be established marks every item (fail closed)."""
+        separate = self._mkdtemp()
+        missing = os.path.join(self._mkdtemp(), "never-created")
+        regular = os.path.join(self._mkdtemp(), "a-file")
+        with open(regular, "w") as f:
+            f.write("x")
+
+        def _mock_config():
+            context = MagicMock()
+            context.logger = MagicMock()
+            return context
+
+        cases = [
+            ("a MagicMock config", lambda: _mock_config(), None),
+            ("extract_path None", lambda: self._context(flag=False, extract_path=None), None),
+            ("extract_path empty", lambda: self._context(flag=False, extract_path=""), None),
+            ("extract_path not a str", lambda: self._context(flag=False, extract_path=5), None),
+            ("local_path not a str", lambda: self._context(flag=False, extract_path=separate, local_path=5), None),
+            ("flag not a bool", lambda: self._context(flag="yes", extract_path=separate), None),
+            ("realpath raises", lambda: self._context(flag=False, extract_path=separate),
+             'controller.file_operation_manager.os.path.realpath'),
+            ("samefile raises", lambda: self._context(flag=False, extract_path=separate),
+             'controller.file_operation_manager.os.path.samefile'),
+            ("extract_path missing", lambda: self._context(flag=False, extract_path=missing), None),
+            ("extract_path a regular file", lambda: self._context(flag=False, extract_path=regular), None),
+        ]
+        for label, make_context, raising in cases:
+            with self.subTest(label):
+                context = make_context()
+                if raising is not None:
+                    with patch(raising, side_effect=OSError("stat failed")):
+                        manager, _ = self._manager(context=context)
+                else:
+                    manager, _ = self._manager(context=context)
+                manager.extract(self.dir_item)
+                self.assertTrue(manager.is_extraction_pending("Other"))
+
+    # --- held back -----------------------------------------------------------
+
+    def test_extraction_pending_parked_while_others_busy(self):
+        manager, mock_extract = self._manager()
+        self.assertTrue(manager.extract(self.arch_item, others_busy=lambda: True))
+        mock_extract.extract.assert_not_called()
+        self.assertTrue(manager.is_extraction_pending("bundle.rar"))
+        self.assertTrue(manager.is_extraction_pending("Pack"))
+
+    def test_extraction_pending_parked_submitted_when_free(self):
+        manager, mock_extract = self._manager()
+        manager.extract(self.arch_item, ownership_id="rid", others_busy=lambda: True)
+        self.assertEqual(0, manager.submit_parked_extractions(lambda: True))
+        mock_extract.extract.assert_not_called()
+        self.assertEqual(1, manager.submit_parked_extractions(lambda: False))
+        mock_extract.extract.assert_called_once_with(self.arch_item, ownership_id="rid", seq=1)
+        self.assertEqual(0, manager.submit_parked_extractions(lambda: False))
+        self.assertTrue(manager.is_extraction_pending("Pack"))
+
+    def test_extraction_pending_directory_item_not_held_back(self):
+        """An extraction confined to its own folder needs only its own reservation."""
+        manager, mock_extract = self._manager()
+        probe = MagicMock(return_value=True)
+        manager.extract(self.dir_item, others_busy=probe)
+        mock_extract.extract.assert_called_once_with(self.dir_item, ownership_id=None, seq=1)
+        probe.assert_not_called()
+
+    def test_extraction_pending_parked_send_raises_closes_request(self):
+        manager, mock_extract = self._manager()
+        manager.extract(self.arch_item, others_busy=lambda: True)
+        manager.logger = MagicMock()
+        mock_extract.extract.side_effect = RuntimeError("queue broken")
+        self.assertEqual(0, manager.submit_parked_extractions(lambda: False))
+        self.assertEqual(1, manager.logger.warning.call_count)
+        self.assertFalse(manager.is_extraction_pending("Pack"))
+        self.assertFalse(manager.is_extraction_pending("bundle.rar"))
 
 
 if __name__ == '__main__':

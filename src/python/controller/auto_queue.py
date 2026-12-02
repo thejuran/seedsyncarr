@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Set, Tuple
@@ -190,12 +191,31 @@ class AutoQueue:
     when the Sonarr/Radarr queue proves it completed (D-03), or when no arr
     integration is enabled and the gate does not apply (D-16). A held root is
     not cooldown-stamped, so it queues on the first cycle after it is proven.
+
+    Automatic extraction is sent once, when an item becomes DOWNLOADED. If
+    the controller refuses it because the item is busy (another operation
+    holds it, or its transfer is not yet observed) or because too many
+    extractions are pending, it is sent again, with a wait that grows from 5
+    seconds to 5 minutes, until it is accepted or the item is no longer a
+    candidate for automatic extraction. Other refusals are not retried.
+    Repeats are logged at DEBUG, and the controller logs their receipt and
+    refusal at DEBUG too.
     """
 
     # Minimum remote-scan-clock seconds between repeated sweep attempts for the
     # same file, so a file stuck in DEFAULT (e.g. lftp errors) is retried
     # instead of spammed every cycle.
     REQUEUE_COOLDOWN_SECONDS = 300
+
+    # Wait before re-sending a refused automatic extraction. The wait doubles
+    # after each further refusal up to the cap, so a busy item is retried
+    # soon and an item that stays refused costs one attempt per five minutes.
+    EXTRACT_RETRY_INTERVAL_SECONDS = 5
+    EXTRACT_RETRY_MAX_INTERVAL_SECONDS = 300
+    # Refusals that clear by themselves: 409, an operation on the item is in
+    # progress or its transfer is not yet observed; 503, too many extractions
+    # are pending.
+    _EXTRACT_RETRY_CODES = (409, 503)
 
     def __init__(self,
                  context: Context,
@@ -221,6 +241,17 @@ class AutoQueue:
         self.__local_idle_history = {}
         # name -> remote scan time of the last sweep queue attempt
         self.__last_queue_attempt = {}
+        # Refused automatic extractions. All three hold only names that are in
+        # the model and are emptied for a name on acceptance and when the
+        # name is dropped. Callbacks run on the controller thread, like
+        # process(), so no lock is needed.
+        # names whose automatic extraction was refused and has to be sent again
+        self.__extract_retry: Set[str] = set()
+        # name -> time.monotonic() of the last automatic extraction sent
+        self.__extract_last_attempt: Dict[str, float] = {}
+        # name -> consecutive refusals; presence also means the "will be
+        # retried" line was already written
+        self.__extract_refusals: Dict[str, int] = {}
 
         if self.__enabled:
             persist.add_listener(self.__persist_listener)
@@ -371,9 +402,16 @@ class AutoQueue:
         # Extract
         ###
         files_to_extract = []
+        extract_retries_now: Set[str] = set()
 
         if self.__auto_extract_enabled:
             extract_candidate_files = []
+
+            def extract_accept(f: ModelFile) -> bool:
+                return f.state == ModelFile.State.DOWNLOADED and \
+                    f.local_size is not None and \
+                    f.local_size > 0 and \
+                    f.is_extractable
 
             # Candidate all new files
             extract_candidate_files += self.__model_listener.new_files
@@ -386,14 +424,32 @@ class AutoQueue:
                         new_file.state == ModelFile.State.DOWNLOADED:
                     extract_candidate_files.append(new_file)
 
+            # Refused extractions whose wait has passed. An item that is no
+            # longer what automatic extraction would pick is forgotten.
+            if self.__extract_retry:
+                files_by_name = {f.name: f for f in model_files}
+                now = time.monotonic()
+                for name in list(self.__extract_retry):
+                    file = files_by_name.get(name)
+                    if file is None or not extract_accept(file):
+                        self.__forget_extract_retry(name)
+                        continue
+                    last_attempt = self.__extract_last_attempt.get(name)
+                    if last_attempt is not None and \
+                            now - last_attempt < self.__extract_retry_wait(name):
+                        continue
+                    extract_candidate_files.append(file)
+                    extract_retries_now.add(name)
+
             files_to_extract = self.__filter_candidates(
                 candidates=extract_candidate_files,
-                accept=lambda f:
-                    f.state == ModelFile.State.DOWNLOADED and
-                    f.local_size is not None and
-                    f.local_size > 0 and
-                    f.is_extractable
+                accept=extract_accept
             )
+
+            # A retry the patterns no longer pick (patterns-only mode) is dropped
+            extracting_names = {name for name, _ in files_to_extract}
+            for name in extract_retries_now - extracting_names:
+                self.__forget_extract_retry(name)
 
         ###
         # Send commands
@@ -413,11 +469,24 @@ class AutoQueue:
 
         # Send the extract commands
         for filename, pattern in files_to_extract:
-            self.logger.info(
-                "Auto extracting '{}'".format(filename) +
-                (" for pattern '{}'".format(pattern.pattern) if pattern else "")
-            )
-            command = Controller.Command(Controller.Command.Action.EXTRACT, filename)
+            retry = filename in extract_retries_now
+            if retry:
+                self.logger.debug(
+                    "Retrying automatic extraction of '{}'".format(sanitize_log_value(filename))
+                )
+            else:
+                self.logger.info(
+                    "Auto extracting '{}'".format(filename) +
+                    (" for pattern '{}'".format(pattern.pattern) if pattern else "")
+                )
+            command = Controller.Command(Controller.Command.Action.EXTRACT, filename, quiet=retry)
+            command.add_callback(_AutoExtractCallback(
+                filename, self.__on_extract_accepted, self.__on_extract_refused
+            ))
+            self.__extract_last_attempt[filename] = time.monotonic()
+            # A new refusal puts the name back; the refusal count stays until
+            # the extraction is accepted or the name is dropped
+            self.__extract_retry.discard(filename)
             self.__controller.queue_command(command)
 
         # Clear the processed files
@@ -425,6 +494,51 @@ class AutoQueue:
         self.__model_listener.modified_files.clear()
         # Clear the new patterns
         self.__persist_listener.new_patterns.clear()
+
+    def __on_extract_accepted(self, name: str) -> None:
+        """An automatic EXTRACT command was accepted (controller thread)."""
+        refusals = self.__extract_refusals.get(name)
+        if refusals is not None:
+            self.logger.info(
+                "Automatic extraction of '{}' accepted after {} refused attempt(s)".format(
+                    sanitize_log_value(name), refusals
+                )
+            )
+        self.__forget_extract_retry(name)
+
+    def __on_extract_refused(self, name: str, error_code: int) -> None:
+        """An automatic EXTRACT command was refused (controller thread)."""
+        if error_code not in AutoQueue._EXTRACT_RETRY_CODES:
+            self.__forget_extract_retry(name)
+            return
+        self.__extract_retry.add(name)
+        refusals = self.__extract_refusals.get(name, 0) + 1
+        self.__extract_refusals[name] = refusals
+        if refusals == 1:
+            self.logger.info(
+                "Automatic extraction of '{}' was refused (code {}); it will be retried".format(
+                    sanitize_log_value(name), error_code
+                )
+            )
+        else:
+            self.logger.debug(
+                "Automatic extraction of '{}' refused again (code {}, {} refusals)".format(
+                    sanitize_log_value(name), error_code, refusals
+                )
+            )
+
+    def __forget_extract_retry(self, name: str) -> None:
+        self.__extract_retry.discard(name)
+        self.__extract_last_attempt.pop(name, None)
+        self.__extract_refusals.pop(name, None)
+
+    def __extract_retry_wait(self, name: str) -> float:
+        """Seconds to wait after the last send before re-sending a refused extraction."""
+        refusals = max(1, self.__extract_refusals.get(name, 1))
+        # The exponent is bounded so the number cannot grow without limit
+        exponent = min(refusals - 1, 16)
+        return min(AutoQueue.EXTRACT_RETRY_INTERVAL_SECONDS * 2 ** exponent,
+                   AutoQueue.EXTRACT_RETRY_MAX_INTERVAL_SECONDS)
 
     @staticmethod
     def __scan_clock(scan_time) -> Optional[float]:
@@ -530,3 +644,26 @@ class AutoQueue:
         # 2. wildcard match
         return pattern in filename or \
             fnmatch.fnmatch(filename, pattern)
+
+
+class _AutoExtractCallback(Controller.Command.ICallback):
+    """Reports the outcome of an automatic EXTRACT command back to AutoQueue.
+
+    Runs on the controller thread, the same thread as AutoQueue.process().
+    """
+
+    def __init__(self,
+                 name: str,
+                 on_accepted: Callable[[str], None],
+                 on_refused: Callable[[str, int], None]):
+        self.__name = name
+        self.__on_accepted = on_accepted
+        self.__on_refused = on_refused
+
+    @overrides(Controller.Command.ICallback)
+    def on_success(self):
+        self.__on_accepted(self.__name)
+
+    @overrides(Controller.Command.ICallback)
+    def on_failure(self, error: str, error_code: int = 400):
+        self.__on_refused(self.__name, error_code)

@@ -7,6 +7,7 @@ from controller import Controller
 from controller.controller_persist import ControllerPersist
 from model import ModelFile, ModelError
 from tests.unittests.test_controller.base import BaseControllerTestCase
+from tests.unittests.test_controller.ownership_support import install_disk_mirror, seed_owned
 
 
 class BaseAutoDeleteTestCase(BaseControllerTestCase):
@@ -26,11 +27,37 @@ class BaseAutoDeleteTestCase(BaseControllerTestCase):
         # Auto-delete refuses to act on entries SeedSyncarr never downloaded
         # (evidence gate). Seed the canonical names used by these tests so
         # they exercise the guards/locks/coverage logic behind the gate.
+        # When the deletion evidence is the ownership record, the records
+        # seeded here (with a disk mirror reporting exactly what each record
+        # lists) are that evidence; the downloaded seeding keeps the
+        # import-recording path working.
+        install_disk_mirror(self)
         for name in ("test_file.mkv", "Pack.S01", "single_file.mkv",
                      "toggle_file.mkv", "control_test.mkv", "shutdown_test.mkv",
                      "midcallback_test.mkv", "exit_test.mkv",
                      "model_lock_test.mkv", "lock_release_test.mkv"):
             self.persist.downloaded_file_names.add(name)
+            seed_owned(self.persist, name, is_dir=(name == "Pack.S01"))
+
+    def _logged(self, level):
+        """Every message the controller logged at level, as str."""
+        method = getattr(self.controller.logger, level)
+        return [str(c.args[0]) for c in method.call_args_list if c.args]
+
+    def _assert_deferred(self, name, reason_fragment):
+        """The Timer deferred name with a reason containing reason_fragment."""
+        hits = [m for m in self._logged("info")
+                if m.startswith("Auto-delete deferred for '{}'".format(name)) and reason_fragment in m]
+        self.assertTrue(hits, "Expected an 'Auto-delete deferred' INFO for '{}' naming '{}'".format(
+            name, reason_fragment))
+
+    def _assert_no_gate_stopped(self, name):
+        """No evidence, ownership, deferral or give-up line was logged for name."""
+        prefixes = tuple(p.format(name) for p in (
+            "Auto-delete refused for '{}'", "Auto-delete skipped for '{}'",
+            "Auto-delete deferred for '{}'", "Auto-delete given up for '{}'"))
+        stopped = [m for level in ("info", "warning") for m in self._logged(level) if m.startswith(prefixes)]
+        self.assertEqual([], stopped)
 
     def tearDown(self):
         # Cancel pending timers before stopping patches
@@ -111,11 +138,16 @@ class TestAutoDeleteExecution(BaseAutoDeleteTestCase):
     def test_execute_dry_run_does_not_delete(self):
         """Verify dry-run mode logs but does not delete."""
         self.mock_context.config.autodelete.dry_run = True
+        # Dry-run is judged after the record gate and the content check, so
+        # the item must be in the model like for a real deletion.
+        mock_file = self._make_safe_mock_file()
+        self.controller._Controller__model.get_file = MagicMock(return_value=mock_file)
 
         self.controller._Controller__execute_auto_delete("test_file.mkv")
 
         self.mock_file_op_manager.delete_local.assert_not_called()
         self.mock_file_op_manager.delete_remote.assert_not_called()
+        self.assertIn("DRY-RUN: Would delete local file 'test_file.mkv'", self._logged("info"))
 
     def test_execute_disabled_skips_deletion(self):
         """Verify disabled config skips deletion even if timer fires."""
@@ -194,6 +226,7 @@ class TestAutoDeleteExecution(BaseAutoDeleteTestCase):
         self.controller._Controller__model.get_file = MagicMock(return_value=mock_file)
         self.controller._Controller__execute_auto_delete("test_file.mkv")
         self.mock_file_op_manager.delete_local.assert_not_called()
+        self._assert_deferred("test_file.mkv", "file is in state {}".format(str(state)))
 
     def test_execute_skips_when_root_is_downloading(self):
         self._run_skip_on_root_state_test(ModelFile.State.DOWNLOADING)
@@ -238,6 +271,7 @@ class TestAutoDeleteExecution(BaseAutoDeleteTestCase):
         self.controller._Controller__model.get_file = MagicMock(return_value=mock_file)
         self.controller._Controller__execute_auto_delete("Pack.S01")
         self.mock_file_op_manager.delete_local.assert_not_called()
+        self._assert_deferred("Pack.S01", "")
 
     def test_execute_skips_dir_when_direct_child_is_extracting(self):
         child = self._make_child("ep02.mkv", state=ModelFile.State.EXTRACTING)
@@ -245,6 +279,7 @@ class TestAutoDeleteExecution(BaseAutoDeleteTestCase):
         self.controller._Controller__model.get_file = MagicMock(return_value=mock_file)
         self.controller._Controller__execute_auto_delete("Pack.S01")
         self.mock_file_op_manager.delete_local.assert_not_called()
+        self._assert_deferred("Pack.S01", "")
 
     def test_execute_skips_dir_when_nested_child_is_queued(self):
         grandchild = self._make_child("sample.mkv", state=ModelFile.State.QUEUED)
@@ -253,6 +288,7 @@ class TestAutoDeleteExecution(BaseAutoDeleteTestCase):
         self.controller._Controller__model.get_file = MagicMock(return_value=mock_file)
         self.controller._Controller__execute_auto_delete("Pack.S01")
         self.mock_file_op_manager.delete_local.assert_not_called()
+        self._assert_deferred("Pack.S01", "")
 
     def test_execute_proceeds_dir_when_all_children_safe(self):
         child_a = self._make_child("ep01.mkv", state=ModelFile.State.DOWNLOADED)
@@ -405,6 +441,7 @@ class TestAutoDeletePersistRehydration(TestAutoDeleteExecution):
 
         # ep02 was not in the persisted imported_children -> partial coverage -> skip
         self.mock_file_op_manager.delete_local.assert_not_called()
+        self.assertTrue([m for m in self._logged("info") if "partial import" in m and "ep02.mkv" in m])
 
 
 class TestAutoDeleteDuplicateBasenameGuard(TestAutoDeleteExecution):
@@ -423,6 +460,12 @@ class TestAutoDeleteDuplicateBasenameGuard(TestAutoDeleteExecution):
         mock_file = self._make_safe_mock_file(is_dir=True, children=[disc1, disc2])
         self.controller._Controller__model.get_file = MagicMock(return_value=mock_file)
         return mock_file
+
+    def _assert_duplicate_skip_logged(self):
+        """The duplicate-basename guard, not an earlier gate, stopped the delete."""
+        self.assertTrue([m for m in self._logged("warning")
+                         if m.startswith("Auto-delete skipped for 'Pack.S01'")
+                         and "appear at more than one path" in m])
 
     def test_duplicate_video_basenames_block_delete_despite_legacy_full_coverage(self):
         """D-07: a pre-1.7.4 persist whose imported_children[root] already
@@ -449,6 +492,7 @@ class TestAutoDeleteDuplicateBasenameGuard(TestAutoDeleteExecution):
         self.controller._Controller__execute_auto_delete("Pack.S01")
 
         self.mock_file_op_manager.delete_local.assert_not_called()
+        self._assert_duplicate_skip_logged()
 
     def test_duplicate_video_basenames_block_delete_without_imported_children_entry(self):
         """D-14 grandfather: no per-root imported_children entry would normally
@@ -461,6 +505,7 @@ class TestAutoDeleteDuplicateBasenameGuard(TestAutoDeleteExecution):
         self.controller._Controller__execute_auto_delete("Pack.S01")
 
         self.mock_file_op_manager.delete_local.assert_not_called()
+        self._assert_duplicate_skip_logged()
 
     def test_duplicate_video_basenames_case_insensitive(self):
         """D-05: basenames are compared case-insensitively, so Disc1/Movie.MKV
@@ -471,6 +516,7 @@ class TestAutoDeleteDuplicateBasenameGuard(TestAutoDeleteExecution):
         self.controller._Controller__execute_auto_delete("Pack.S01")
 
         self.mock_file_op_manager.delete_local.assert_not_called()
+        self._assert_duplicate_skip_logged()
 
     def test_duplicate_non_video_basenames_do_not_block_delete(self):
         """D-05a: repeated subtitle or metadata basenames (per-episode
@@ -817,6 +863,8 @@ class TestAutoDeleteShutdownGuard(BaseAutoDeleteTestCase):
         # Final-commit guard must prevent dispatch.
         self.mock_file_op_manager.delete_local.assert_not_called()
         self.mock_file_op_manager.delete_remote.assert_not_called()
+        # No gate ahead of the final commit stopped it: the shutdown re-check did.
+        self._assert_no_gate_stopped(file_name)
         # No persist mutation (criterion #2: no pop when suppressed).
         self.assertIn(
             file_name,
@@ -1058,11 +1106,15 @@ class TestAutoDeleteDownloadedGate(BaseAutoDeleteTestCase):
         self.controller._Controller__execute_auto_delete("iplayer")
 
         self.mock_file_op_manager.delete_local.assert_not_called()
+        self.assertIn(
+            "Auto-delete skipped for 'iplayer': no SeedSyncarr ownership record; local copy left in place",
+            self._logged("info"))
 
     def test_execute_proceeds_when_downloaded(self):
         mock_file = self._make_safe_mock_file()
         self.controller._Controller__model.get_file = MagicMock(return_value=mock_file)
         self.persist.downloaded_file_names.add("test_file.mkv")
+        seed_owned(self.persist, "test_file.mkv")
 
         self.controller._Controller__execute_auto_delete("test_file.mkv")
 
@@ -1117,6 +1169,7 @@ class TestWebhookImportEvidenceGate(BaseAutoDeleteTestCase):
         f.remote_size = 1000
         self.controller._Controller__model.add_file(f)
         self.persist.downloaded_file_names.add("release.mkv")
+        seed_owned(self.persist, "release.mkv")
 
         self._process_with_import("release.mkv")
 
@@ -1131,6 +1184,9 @@ class TestWebhookImportEvidenceGate(BaseAutoDeleteTestCase):
         f.remote_size = 1000
         f.local_size = 1000
         self.controller._Controller__model.add_file(f)
+        # The copy is SeedSyncarr's own transfer; the import commit itself
+        # never creates an ownership record.
+        seed_owned(self.persist, "release.mkv")
 
         self._process_with_import("release.mkv")
 
