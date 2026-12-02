@@ -2,6 +2,7 @@ import logging
 import os
 import shutil
 import tempfile
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -249,6 +250,18 @@ class TestStagedScanner(unittest.TestCase):
         return patch("controller.scan.staged_scanner.SystemScanner.scan",
                      autospec=True, side_effect=scan)
 
+    @staticmethod
+    def _scan_hooked(hook):
+        """Every record folder scan calls hook(this, real_scan) and returns what it returns;
+        the hook decides whether the real scan runs."""
+        from system import SystemScanner as RealScanner
+        real_scan = RealScanner.scan
+
+        def scan(this):
+            return hook(this, real_scan)
+        return patch("controller.scan.staged_scanner.SystemScanner.scan",
+                     autospec=True, side_effect=scan)
+
     def _lstat_raising_for_root(self, exc):
         real_lstat = os.lstat
         root = self.root
@@ -366,6 +379,202 @@ class TestStagedScanner(unittest.TestCase):
 
         with self._scandir_for_root(vanish):
             self._assert_recoverable_failure(self._scanner())
+
+    # The staging root is lost after the root listing (review WR-01, second review)
+
+    def _stage_two(self):
+        self._touch(ID1, "A.mkv")
+        self._touch(ID2, "B.mkv")
+
+    def _assert_both_listed_again(self):
+        files, _, _ = self._scanner().scan()
+        self.assertEqual(([ID1, ID2], []), self._split(files))
+
+    def test_root_renamed_away_during_a_record_scan_is_a_recoverable_failed_scan(self):
+        self._stage_two()
+        scanner, records = self._recording_scanner()
+        moved = self.root + "-moved"
+
+        def rename_away(path):
+            os.rename(self.root, moved)
+            return SystemScannerError("gone")
+
+        with self._scan_raising_for(ID1, rename_away):
+            self._assert_recoverable_failure(scanner)
+
+        self.assertEqual(1, len(self._messages(records, logging.DEBUG, "staging folder")))
+        self.assertEqual([], [r for r in records if r.levelno >= logging.WARNING])
+        for r in records:
+            self.assertNotIn(self.root, r.getMessage())
+            self.assertNotIn(self.temp_dir, r.getMessage())
+
+        os.rename(moved, self.root)
+        files, _, _ = scanner.scan()
+        self.assertEqual(([ID1, ID2], []), self._split(files))
+
+    def test_root_replaced_by_a_file_during_a_record_scan_is_a_recoverable_failed_scan(self):
+        self._stage_two()
+
+        def replace_by_file(path):
+            shutil.rmtree(self.root)
+            with open(self.root, "wb") as f:
+                f.write(b"x")
+            return NotADirectoryError(20, "Not a directory", path)
+
+        with self._scan_raising_for(ID1, replace_by_file):
+            self._assert_recoverable_failure(self._scanner())
+
+    def test_root_away_only_while_one_record_folder_is_scanned_is_a_recoverable_failed_scan(self):
+        # The root is the same directory again when the scan ends, so only the
+        # check made before ID1 is classified as absent can see the loss.
+        self._stage_two()
+        moved = self.root + "-moved"
+
+        def hook(this, real_scan):
+            if this.path_to_scan.endswith(ID1):
+                os.rename(self.root, moved)
+            elif this.path_to_scan.endswith(ID2) and os.path.lexists(moved):
+                os.rename(moved, self.root)
+            return real_scan(this)
+
+        with self._scan_hooked(hook):
+            self._assert_recoverable_failure(self._scanner())
+        if os.path.lexists(moved):
+            os.rename(moved, self.root)
+        self._assert_both_listed_again()
+
+    def test_root_swapped_for_another_folder_during_a_record_scan_is_a_recoverable_failed_scan(self):
+        # The path is a directory again, but not the one the scan started on;
+        # the old one still exists under its new name, so the new one cannot
+        # have its inode.
+        self._stage_two()
+
+        def swap(path):
+            os.rename(self.root, self.root + "-moved")
+            os.mkdir(self.root)
+            return SystemScannerError("gone")
+
+        with self._scan_raising_for(ID1, swap):
+            self._assert_recoverable_failure(self._scanner())
+
+    def test_root_lost_while_a_record_scan_still_returns_a_listing_is_a_recoverable_failed_scan(self):
+        # SystemScanner skips entries that vanish while it reads a folder
+        # (system/scanner.py, __create_children), so a folder scan can come
+        # back empty, without an error, when the root goes away under it. No
+        # folder is classified as absent here; only the check before the
+        # return sees the loss.
+        self._stage_two()
+
+        def hook(this, real_scan):
+            if this.path_to_scan.endswith(ID2):
+                os.rename(self.root, self.root + "-moved")
+                return []
+            return real_scan(this)
+
+        with self._scan_hooked(hook):
+            self._assert_recoverable_failure(self._scanner())
+
+    def test_root_with_the_same_inode_on_another_device_is_a_recoverable_failed_scan(self):
+        # Same inode number, other device: two file systems can use the same
+        # inode number, so the inode alone does not name a directory. Nothing
+        # is renamed and no folder is classified, so only the check before the
+        # return sees it.
+        self._stage_two()
+        real_lstat = os.lstat
+        root = self.root
+        switched = []
+
+        def lstat(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if switched and os.fspath(path) == root:
+                return types.SimpleNamespace(st_mode=result.st_mode, st_ino=result.st_ino,
+                                             st_dev=result.st_dev + 1)
+            return result
+
+        def hook(this, real_scan):
+            if this.path_to_scan.endswith(ID2):
+                switched.append(True)
+            return real_scan(this)
+
+        with patch("controller.scan.staged_scanner.os.lstat", side_effect=lstat):
+            with self._scan_hooked(hook):
+                self._assert_recoverable_failure(self._scanner())
+        self.assertTrue(switched)
+
+    def test_root_lost_at_a_failed_entry_type_check_is_a_recoverable_failed_scan(self):
+        # This reaches the classification through the failed entry type check,
+        # the first of its two call sites. The root is the same directory again
+        # before any record folder is scanned and before the scan ends, so only
+        # the check made at this call site can see the loss.
+        self._stage_two()
+        root = self.root
+        moved = self.root + "-moved"
+
+        class _Entry:
+            def __init__(self, entry):
+                self.name = entry.name
+                self.path = entry.path
+
+            def is_dir(self, follow_symlinks=True):
+                if self.name == ID1:
+                    os.rename(root, moved)
+                    raise PermissionError(13, "Permission denied")
+                if os.path.lexists(moved):
+                    os.rename(moved, root)
+                return True
+
+        class _Listing:
+            def __init__(self, real_scandir):
+                self._real = real_scandir
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def __iter__(self):
+                with self._real(root) as entries:
+                    collected = sorted(entries, key=lambda e: e.name)
+                for entry in collected:
+                    yield _Entry(entry)
+
+        try:
+            with self._scandir_for_root(_Listing):
+                self._assert_recoverable_failure(self._scanner())
+        finally:
+            if os.path.lexists(moved):
+                os.rename(moved, root)
+        self._assert_both_listed_again()
+
+    def test_root_away_and_back_within_one_record_scan_is_not_detected(self):
+        """Known limit, not closed (plan 131.1-33, T-131.1-33-03; accepted for 1.8.2
+        under D-57, full closure is backlog 999.11): a staging root that goes away
+        and is back as the same directory while one record folder is scanned is
+        not seen, because every check finds the root in place. The folder scan
+        can return a shortened or empty listing and the staged scan is still a
+        good one. If this test fails because the scan now fails or reports the
+        folder as unread, the limit was closed: change this test and the records
+        that name it."""
+        self._stage_two()
+        moved = self.root + "-moved"
+        reachable = []
+
+        def hook(this, real_scan):
+            if this.path_to_scan.endswith(ID2):
+                os.rename(self.root, moved)
+                reachable.append(os.path.lexists(this.path_to_scan))
+                os.rename(moved, self.root)
+                return []
+            return real_scan(this)
+
+        with self._scan_hooked(hook):
+            files, _, _ = self._scanner().scan()
+
+        self.assertEqual([False], reachable)
+        self.assertEqual(([ID1, ID2], []), self._split(files))
+        by_name = {f.name: f for f in files}
+        self.assertEqual([], by_name[ID2].children)
 
     def test_error_while_iterating_root_is_recoverable(self):
         self._touch(ID1, "A.mkv")

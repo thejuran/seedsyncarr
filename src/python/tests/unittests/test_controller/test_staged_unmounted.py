@@ -21,7 +21,13 @@ Contract encoded here (CR-01, STAGE-03, D-36, D-48, D-49):
   automatic queue waits for a successful staged scan that started after the
   last failed one and after lftp let go of the name, also after a restart,
   after an outage, when a job ended after the last staged scan, and when a
-  resumed job ended before lftp ever listed it.
+  resumed job ended before lftp ever listed it. A staging root that is gone
+  or replaced when the scanner checks it during a staged scan is a failed
+  scan as well, so the listing is kept and nothing is queued again. Open
+  limit, accepted for 1.8.2 (D-57, backlog 999.11): a root that goes away
+  and is back as the same directory while one record folder is listed is
+  not seen; test_root_away_and_back_within_one_record_scan_is_not_detected
+  in test_staged_scanner.py records it.
   Delete staged copy ends the pause for a transferring record once no other
   such record is left; it is refused for a record that is being published.
 
@@ -30,6 +36,7 @@ state file (staged_scenario.StagedScenarioBase); the D-55 tests add a real
 AutoQueue on that controller.
 """
 
+import contextlib
 import os
 import shutil
 from unittest.mock import MagicMock, patch
@@ -685,6 +692,88 @@ class TestStagingUnavailablePause(_UnmountedFolderHelpers, StagedScenarioBase):
             self.auto_queue.process()
             self._cycle(remote_scan=False)
             self.mock_lftp_manager.queue.assert_not_called()
+        self._assert_published_without_a_queue(FIN, record_id)
+
+    # The folder goes away during a staged scan (review WR-01, second review)
+
+    @contextlib.contextmanager
+    def _folder_lost_during_the_staged_scan(self, name, read_as_empty=False):
+        """The first scan of name's record folder sets the downloads folder aside and then
+        runs for real (it fails, the path is gone) or, with read_as_empty, returns an empty
+        listing. Every other scan is real. The trigger looks at the path on purpose: the
+        downloads-folder scan uses the same method and runs first in a cycle. Yields the
+        list of record folder paths at which the folder was lost."""
+        from system import SystemScanner as RealScanner
+        real_scan = RealScanner.scan
+        lost = []
+
+        def scan(this):
+            record_id = self.persist.ownership_id(name)
+            if not lost and record_id is not None and os.path.basename(this.path_to_scan) == record_id:
+                lost.append(this.path_to_scan)
+                self._unmount()
+                if read_as_empty:
+                    return []
+            return real_scan(this)
+
+        with patch("controller.scan.staged_scanner.SystemScanner.scan", autospec=True, side_effect=scan):
+            yield lost
+
+    def _lose_the_folder_during_a_staged_scan(self, name, files, read_as_empty=False):
+        """name finished and waiting to be moved; then one cycle whose staged scan loses the
+        downloads folder at name's record folder. Returns (record id, records saved before)."""
+        record_id = self._finished_waiting(name, files)
+        self._jobs()
+        # lftp is seen without the job; without a newer seedbox listing the publisher waits
+        self._cycle(remote_scan=False)
+        total = files if isinstance(files, int) else sum(files.values())
+        self.assertEqual(DOWNLOADING, self._state(name))
+        self.assertEqual(total, self._row(name).staged_size)
+        self.assertEqual("transferring", self._record(name)["phase"])
+        records = self._snapshot_records(name)
+        with self._folder_lost_during_the_staged_scan(name, read_as_empty) as lost:
+            self._cycle(remote_scan=False)
+        # Lost during the staged scan, not before it
+        self.assertEqual(1, len(lost))
+        return record_id, records
+
+    def test_finished_release_stays_syncing_when_the_folder_goes_away_during_a_staged_scan(self):
+        record_id, records = self._lose_the_folder_during_a_staged_scan(FIN, 10)
+
+        def check():
+            self.assertEqual(DOWNLOADING, self._state(FIN))
+            self.assertEqual(10, self._row(FIN).staged_size)
+            self.assertIs(False, self.controller.is_staged_listing_fresh(FIN))
+            self._assert_records(records)
+            self._assert_stand_in_empty()
+            self.mock_lftp_manager.queue.assert_not_called()
+
+        check()
+        for _ in range(2):
+            self._round()
+            check()
+        self._remount()
+        self._assert_published_without_a_queue(FIN, record_id)
+
+    def test_finished_release_is_not_queued_again_when_the_folder_goes_away_during_a_staged_scan(self):
+        record_id, _ = self._lose_the_folder_during_a_staged_scan(FIN, 10)
+        self._remount()
+        self._pass_before_the_next_staged_scan()
+        self.mock_lftp_manager.queue.assert_not_called()
+        self._assert_published_without_a_queue(FIN, record_id)
+
+    def test_finished_folder_release_is_not_queued_again_when_the_folder_goes_away_during_a_staged_scan(self):
+        record_id, _ = self._lose_the_folder_during_a_staged_scan(PACK, {"e1.mkv": 5, "e2.mkv": 5})
+        self._remount()
+        self._pass_before_the_next_staged_scan()
+        self.mock_lftp_manager.queue.assert_not_called()
+        self._assert_published_without_a_queue(PACK, record_id)
+
+    def test_finished_release_is_not_queued_again_when_a_staged_scan_reads_its_folder_as_empty_while_the_folder_goes_away(self):
+        record_id, _ = self._lose_the_folder_during_a_staged_scan(FIN, 10, read_as_empty=True)
+        self._remount()
+        self._pass_before_the_next_staged_scan()
+        self.mock_lftp_manager.queue.assert_not_called()
         self._assert_published_without_a_queue(FIN, record_id)
 
     def test_interrupted_support_check_then_restart_keeps_every_record(self):
