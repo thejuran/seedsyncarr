@@ -2,10 +2,10 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Phase 131.1 draft PR #160 open for Linux CI; NAS checks and owner rulings pending"
-stopped_at: "Phase 131.1 shipped as draft PR #160 (34/34 plans executed, re-verified human_needed 33/33); waiting on Linux PR CI, NAS walkthrough checks (Phase 134 gate) and owner rulings SA-01/02/04 and inode-stability SA-01"
-last_updated: "2026-12-02T03:23:33.272Z"
-last_activity: 2026-12-01
+status: "Phase 131.1 PR #160 CI green at 84efb584; owner ruled SA-01/SA-02 fix (D-58/D-59), SA-04 and inode limit accepted (D-60/D-61); gap planning next"
+stopped_at: "Owner rulings recorded (D-58..D-62); next /bm:plan-phase 131.1 --gaps for SA-01 (preserve post-transfer verification) and SA-02 (no symlink following) plus inode deployment note; then gap-fix CI and NAS walkthrough checks before the 1.8.2 tag"
+last_updated: "2026-12-03T00:37:34.000Z"
+last_activity: 2026-12-02
 progress:
   total_phases: 6
   completed_phases: 1
@@ -27,13 +27,14 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 Phase: 131.1 (staging-based-transfer-ownership) — VERIFYING (human_needed)
 Plan: 34 of 34
-Status: Phase 131.1 draft PR #160 open for Linux CI; NAS checks and owner rulings pending
+Status: CI green at 84efb584; owner rulings D-58..D-62 recorded; gap planning for SA-01/SA-02/inode note next
 Last activity: 2026-12-01
 
 ## Accumulated Context
 
 ### Roadmap Evolution
 
+- 2026-12-02: PR #160 CI failure (test_command_redownload_after_deleting_extracted_file timeout) traced to the publisher arming the 10s re-check spacing while only waiting for the first fresh seedbox scan, delaying every publication up to 10s; owner chose to fix production (be1a919c, deviation note 4 in 131.1-12-SUMMARY.md); CI run 47001500035 green at 84efb584 (UAT item 1 passed). Owner rulings: SA-01 fix before tag (D-58, keep a successful post-transfer verification; source disappearance alone never proves completion), SA-02 fix before tag (D-59, staged scans never follow symlinks), SA-04 accepted (D-60), inode-stability limit accepted and documented (D-61); one bounded gap plan with review and regression tests before the NAS walkthrough (D-62).
 - 2026-12-02: Phase 131.1 gap plans 131.1-33 (staged scanner keeps the root identity; a root lost after the listing is a failed scan) and 131.1-34 (mutations M39-M47, suites, VALIDATION and HUMAN-UAT records) executed. Code review of the change: 0 critical, 0 warning, IN-01 (misleading per-folder WARNING on an EIO root drop), SA-01 (check assumes stable inode numbers; CIFS noserverino/some FUSE mounts could make staged scans fail repeatedly) for owner ruling. Re-verification human_needed, 33/33 must-haves, no gaps; T-131.1-33-03 deferred under D-57 to backlog 999.11. Local full suite: clean post-merge run; test_app_process.py flaky under load on macOS (also on main), Linux PR CI decides.
 
 - 2026-12-01: Phase 131.1 remaining WR-01 path (staging root lost mid-scan, after the root listing): owner started gap planning (`/bm:plan-phase 131.1 --gaps`), choosing to fix before the 1.8.2 tag rather than backlog it, consistent with the earlier ruling to close WR-01 fully. Gap plans 131.1-33 (tdd, wave 19: staged scanner keeps the root's device and inode and fails the scan if the root changed before a folder is classified absent or a good result is returned) and 131.1-34 (mutations M39-M47, full suite, VALIDATION and HUMAN-UAT records, wave 20) planned after three plan-checker and three Codex rounds (WR-01 tail rounds 1-3). Owner decision D-57 (131.1-CONTEXT.md): ship this narrowed fix in 1.8.2 and accept limit T-131.1-33-03 (a root away and back as the same directory while one record folder is listed is not detected; a finished release can be fetched again); full closure (handle-based staged traversal) is backlog 999.11. Nothing implemented.
