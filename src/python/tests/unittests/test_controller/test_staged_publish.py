@@ -1212,6 +1212,19 @@ class TestStagedPublisher(_PublisherCase):
             self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.PACK, self._pack_ev()))
             self.assertEqual(2, len(captures))
 
+    def test_remote_not_ok_does_not_arm_retry_spacing(self):
+        # Waiting for a seedbox scan newer than the release walks nothing on
+        # disk, so it must not delay the check that follows the fresh scan.
+        rid = self._seed_file()
+        clock = _Clock()
+        with patch.object(staged_publish, "_RECHECK_SECONDS", 10.0), \
+                patch.object(staged_publish, "_monotonic", clock):
+            self._assert_waiting(self.FILE, rid,
+                                 self._publish_twice(self.FILE, self._file_ev(remote_ok=False)))
+            clock.now += 0.5
+            self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._file_ev()))
+        self.assertIn(self.FILE, self.renamed)
+
     # Held
 
     def test_extra_staged_file_held_invalid(self):

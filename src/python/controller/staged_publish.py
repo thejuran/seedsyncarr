@@ -795,7 +795,10 @@ class StagedPublisher:
         if evidence.too_many:
             return self._hold(name, record, _HELD_STAGED_INVALID, False)
         if not evidence.remote_ok:
-            return self._unsuccessful(record_id, WAITING, False)
+            # No time is noted: nothing was walked on disk, and the seedbox
+            # scan this waits for is the first one after lftp lets go, so
+            # spacing here would only publish every release late.
+            return WAITING
         remote = evidence.remote_files
         if remote is None:
             count, last_scan = self._gone_counts.get(record_id, (0, None))
