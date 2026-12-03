@@ -25,7 +25,7 @@ function isSegment(value: string | null): value is Segment {
 
 // Single source of truth for which ViewFile.Status values belong to each parent segment.
 // Both the runtime filter predicate and the URL-param validator derive from this map.
-const SEGMENT_STATUSES: Record<NonAllSegment, readonly ViewFile.Status[]> = {
+export const SEGMENT_STATUSES: Record<NonAllSegment, readonly ViewFile.Status[]> = {
     active: [
         ViewFile.Status.DEFAULT,
         ViewFile.Status.DOWNLOADING,
@@ -39,6 +39,7 @@ const SEGMENT_STATUSES: Record<NonAllSegment, readonly ViewFile.Status[]> = {
     errors: [
         ViewFile.Status.STOPPED,
         ViewFile.Status.DELETED,
+        ViewFile.Status.HELD,
     ],
 };
 
@@ -353,6 +354,17 @@ export class TransferTableComponent implements OnInit {
             fileNames,
             this.fileSelectionService.getSelectedFiles().size
         );
+    }
+
+    onBulkDeleteStaged(fileNames: string[]): Promise<void> {
+        return this.bulkActionDispatcher.confirmAndDispatchDeleteStaged(
+            fileNames,
+            this.fileSelectionService.getSelectedFiles().size
+        );
+    }
+
+    onBulkDismissNotice(fileNames: string[]): void {
+        this.bulkActionDispatcher.dispatchDismissNotice(fileNames);
     }
 
     onBulkDeleteRemote(fileNames: string[]): Promise<void> {

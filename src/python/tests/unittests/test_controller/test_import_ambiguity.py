@@ -17,6 +17,7 @@ fail with an AssertionError against code that resolves names last-writer-wins.
 from controller import Controller
 from controller.webhook_manager import WebhookManager
 from model import ModelFile
+from tests.unittests.test_controller.ownership_support import seed_owned
 from tests.unittests.test_controller.test_auto_delete import BaseAutoDeleteTestCase
 
 
@@ -55,6 +56,8 @@ class TestAmbiguousWebhookImport(BaseAutoDeleteTestCase):
             context=self.mock_context,
             persist=self.persist,
             webhook_manager=self.wm,
+            persist_callback=self.persist_callback,
+            strict_persist_callback=self.strict_persist_callback,
         )
         self._make_controller_started()
 
@@ -62,9 +65,12 @@ class TestAmbiguousWebhookImport(BaseAutoDeleteTestCase):
 
     def _add_root(self, root):
         """Add a root to the model and mark it downloaded so the evidence gate
-        passes; a rejection must then come from ambiguity, not missing evidence."""
+        passes; a rejection must then come from ambiguity, not missing evidence.
+        The ownership record is the deletion evidence that lets an accepted
+        import arm auto-delete (disk mirror from BaseAutoDeleteTestCase)."""
         self.controller._Controller__model.add_file(root)
         self.persist.downloaded_file_names.add(root.name)
+        seed_owned(self.persist, root.name, is_dir=root.is_dir)
 
     def _warnings(self):
         # The logger mock is shared by Controller, WebhookManager and

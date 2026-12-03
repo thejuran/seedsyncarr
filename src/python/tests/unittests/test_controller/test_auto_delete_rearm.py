@@ -1,3 +1,4 @@
+import os
 import threading
 from unittest.mock import ANY, MagicMock, patch
 
@@ -6,6 +7,7 @@ import pytest
 from controller import Controller
 from controller.controller import _AUTO_DELETE_MAX_REARMS
 from model import ModelFile, ModelError
+from tests.unittests.test_controller.ownership_support import seed_owned
 from tests.unittests.test_controller.test_auto_delete import BaseAutoDeleteTestCase
 
 
@@ -22,7 +24,9 @@ class BaseAutoDeleteRearmTestCase(BaseAutoDeleteTestCase):
 
     def setUp(self):
         super().setUp()
+        # The disk mirror comes from BaseAutoDeleteTestCase.setUp.
         self.persist.downloaded_file_names.add(INCIDENT_ROOT)
+        seed_owned(self.persist, INCIDENT_ROOT, is_dir=True)
 
     def _make_file(self, state=ModelFile.State.DOWNLOADED, is_dir=False, children=None):
         mock_file = MagicMock(spec=ModelFile)
@@ -258,6 +262,7 @@ class TestAutoDeleteTerminalSkipsDoNotRearm(BaseAutoDeleteRearmTestCase):
         self._set_model_file(self._make_file(state=ModelFile.State.EXTRACTING))
         self._fire("test_file.mkv")
         self._assert_terminal("test_file.mkv")
+        self.assertIn("DRY-RUN: Would delete local file 'test_file.mkv'", self._info_messages())
 
     def test_file_gone_from_model(self):
         self._rearms()["test_file.mkv"] = 3
@@ -268,8 +273,11 @@ class TestAutoDeleteTerminalSkipsDoNotRearm(BaseAutoDeleteRearmTestCase):
     def test_no_download_evidence(self):
         self._rearms()["foreign.mkv"] = 3
         self._set_model_file(self._make_file(state=ModelFile.State.EXTRACTING))
-        self._fire("foreign.mkv")  # never added to downloaded_file_names
+        self._fire("foreign.mkv")  # never added to downloaded_file_names, no ownership record
         self._assert_terminal("foreign.mkv")
+        self.assertIn(
+            "Auto-delete skipped for 'foreign.mkv': no SeedSyncarr ownership record; local copy left in place",
+            self._info_messages())
 
     def test_duplicate_basename_is_terminal_and_does_not_rearm(self):
         """Duplicate video basenames (Disc1/movie.mkv + Disc2/movie.mkv) are a
@@ -331,6 +339,8 @@ class TestAutoDeleteDeferralShutdown(BaseAutoDeleteRearmTestCase):
         self.assertEqual({}, self._pending())
         self.assertEqual({}, self._rearms())
         self.mock_file_op_manager.delete_local.assert_not_called()
+        # Got past the evidence gate: the deferral step is what stayed silent.
+        self._assert_no_gate_stopped("test_file.mkv")
 
     def test_fire_after_exit_is_noop(self):
         self._set_model_file(self._make_file(state=ModelFile.State.EXTRACTING))
@@ -379,6 +389,7 @@ class TestAutoDeleteSubmittedUnobserved(BaseAutoDeleteRearmTestCase):
         self.mock_file = self._make_file(state=ModelFile.State.DOWNLOADED, is_dir=False)
         self.mock_file.name = INCIDENT_ROOT
         self._set_model_file(self.mock_file)
+        seed_owned(self.persist, INCIDENT_ROOT, is_dir=False)
 
     def test_timer_defers_when_root_submitted_unobserved_and_status_unavailable(self):
         self._fire(INCIDENT_ROOT)
@@ -448,6 +459,7 @@ class TestAutoDeleteRootReservation(BaseAutoDeleteRearmTestCase):
         self.mock_file.remote_size = 1234
         self.mock_file.local_size = 1234
         self._set_model_file(self.mock_file)
+        seed_owned(self.persist, INCIDENT_ROOT, is_dir=False)
         self._captured = []
 
     def tearDown(self):
@@ -513,7 +525,11 @@ class TestAutoDeleteRootReservation(BaseAutoDeleteRearmTestCase):
 
         captured[0].release()
         self._queue_and_process_command(Controller.Command.Action.QUEUE, INCIDENT_ROOT)
-        self.mock_lftp_manager.queue.assert_called_once_with(INCIDENT_ROOT, False)
+        self.mock_lftp_manager.queue.assert_called_once_with(INCIDENT_ROOT, False, ANY)
+        # the accepted queue writes into the release's own staging folder
+        target = self.mock_lftp_manager.queue.call_args.args[2]
+        self.assertTrue(target.endswith(
+            os.path.join(".seedsyncarr-transferring", self.persist.ownership_id(INCIDENT_ROOT))), target)
 
     def test_queue_stays_refused_after_delete_local_returns_until_subprocess_exits(self):
         se, captured = self._capturing_delete_local()
@@ -533,7 +549,7 @@ class TestAutoDeleteRootReservation(BaseAutoDeleteRearmTestCase):
 
         captured[0].release()
         self._queue_and_process_command(Controller.Command.Action.QUEUE, INCIDENT_ROOT)
-        self.mock_lftp_manager.queue.assert_called_once_with(INCIDENT_ROOT, False)
+        self.mock_lftp_manager.queue.assert_called_once_with(INCIDENT_ROOT, False, ANY)
 
     def test_manual_delete_local_keeps_root_reserved_until_subprocess_exits(self):
         se, captured = self._capturing_delete_local()
@@ -553,13 +569,13 @@ class TestAutoDeleteRootReservation(BaseAutoDeleteRearmTestCase):
 
         captured[0].release()
         self._queue_and_process_command(Controller.Command.Action.QUEUE, INCIDENT_ROOT)
-        self.mock_lftp_manager.queue.assert_called_once_with(INCIDENT_ROOT, False)
+        self.mock_lftp_manager.queue.assert_called_once_with(INCIDENT_ROOT, False, ANY)
 
     def test_auto_delete_defers_while_queue_submission_holds_root(self):
         submitting = threading.Event()
         proceed = threading.Event()
 
-        def _queue(_name, _is_dir):
+        def _queue(_name, _is_dir, _local_dir):
             submitting.set()
             proceed.wait(timeout=self.WAIT)
         self.mock_lftp_manager.queue.side_effect = _queue
@@ -611,9 +627,11 @@ class TestAutoDeleteRootReservation(BaseAutoDeleteRearmTestCase):
 
         # Evidence-gate terminal path
         self.persist.downloaded_file_names.discard(INCIDENT_ROOT)
+        self.persist.ownership_remove(INCIDENT_ROOT)
         self._fire(INCIDENT_ROOT)
         self.assertIsNone(reservations.holder_of(INCIDENT_ROOT))
         self.persist.downloaded_file_names.add(INCIDENT_ROOT)
+        seed_owned(self.persist, INCIDENT_ROOT, is_dir=False)
 
         # Shutdown begins mid-callback: the final-commit early return
         shutdown_event = self.controller._Controller__shutdown_event
@@ -648,7 +666,9 @@ class TestAutoDeleteCancelledOnLifecycleReset(BaseAutoDeleteRearmTestCase):
     def _arm_deferred(self):
         """Arm a Timer through a retriable deferral (non-zero re-arm counter)."""
         self._make_controller_started()
-        self._set_model_file(self._make_file(state=ModelFile.State.DOWNLOADING, is_dir=True))
+        mock_file = self._make_file(state=ModelFile.State.DOWNLOADING, is_dir=True)
+        mock_file.name = INCIDENT_ROOT
+        self._set_model_file(mock_file)
         self._fire(INCIDENT_ROOT)
         self.assertIn(INCIDENT_ROOT, self._pending())
         self.assertEqual(1, self._rearms()[INCIDENT_ROOT])

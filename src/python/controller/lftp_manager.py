@@ -135,7 +135,7 @@ class LftpManager:
             self.__lftp.rate_limit = current if current is not None else 0
             self.__applied_rate_limit = current
 
-    def queue(self, file_name: str, is_dir: bool) -> None:
+    def queue(self, file_name: str, is_dir: bool, local_dir: str) -> None:
         """
         Queue a file or directory for download.
 
@@ -146,6 +146,9 @@ class LftpManager:
         Args:
             file_name: Name of the file/directory to queue
             is_dir: True if the target is a directory
+            local_dir: Local folder this job writes into: the transfer's
+                private staging folder. Required; no transfer is ever
+                started into the downloads folder itself.
 
         Raises:
             LftpError: If LFTP fails to queue the file
@@ -157,7 +160,7 @@ class LftpManager:
         with self.__submitted_lock:
             self.__submitted_unobserved.add(file_name)
         try:
-            self.__lftp.queue(file_name, is_dir)
+            self.__lftp.queue(file_name, is_dir, local_dir)
         except LftpError:
             with self.__submitted_lock:
                 self.__submitted_unobserved.discard(file_name)

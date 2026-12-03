@@ -26,6 +26,7 @@ class ModelFile:
         DELETED = 4
         EXTRACTING = 5
         EXTRACTED = 6
+        HELD = 7
 
     class ImportStatus(Enum):
         NONE = 0                    # Not tracked by *arr / no import detected
@@ -53,6 +54,10 @@ class ModelFile:
         self.__frozen = False  # immutability flag
         self.__import_status = ModelFile.ImportStatus.NONE
         self.__hold_reason: Optional[str] = None
+        self.__staged_reason: Optional[str] = None  # why a staged transfer is held
+        self.__staged_size: Optional[int] = None  # bytes of staged data, None if unknown
+        self.__staged_stopped: Optional[bool] = None  # None when there is no staging record
+        self.__has_staged_copy = False  # True when a staged copy is retained
 
     @property
     def is_frozen(self) -> bool:
@@ -260,6 +265,67 @@ class ModelFile:
         if hold_reason is not None and not isinstance(hold_reason, str):
             raise TypeError
         self.__hold_reason = hold_reason
+
+    @property
+    def staged_reason(self) -> Optional[str]:
+        """
+        Reason code explaining why this item is Held with its transfer in
+        staging (e.g. "collision"), or None. Separate from hold_reason.
+        """
+        return self.__staged_reason
+
+    @staged_reason.setter
+    def staged_reason(self, staged_reason: Optional[str]):
+        self._check_frozen()
+        if staged_reason is not None and not isinstance(staged_reason, str):
+            raise TypeError
+        self.__staged_reason = staged_reason
+
+    @property
+    def staged_size(self) -> Optional[int]:
+        """Size in bytes of this item's staged data, or None if unknown or absent"""
+        return self.__staged_size
+
+    @staged_size.setter
+    def staged_size(self, staged_size: Optional[int]):
+        self._check_frozen()
+        if staged_size is not None:
+            if isinstance(staged_size, bool) or not isinstance(staged_size, int):
+                raise TypeError
+            if staged_size < 0:
+                raise ValueError("staged_size must not be negative")
+        self.__staged_size = staged_size
+
+    @property
+    def staged_stopped(self) -> Optional[bool]:
+        """
+        True if the user stopped this item's staged transfer, False if it has a
+        staging record but was not stopped by the user, None if there is no
+        staging record.
+        """
+        return self.__staged_stopped
+
+    @staged_stopped.setter
+    def staged_stopped(self, staged_stopped: Optional[bool]):
+        self._check_frozen()
+        if staged_stopped is not None and not isinstance(staged_stopped, bool):
+            raise TypeError
+        self.__staged_stopped = staged_stopped
+
+    @property
+    def has_staged_copy(self) -> bool:
+        """
+        True when this item has a retained copy in staging, whether or not its
+        size is known (see staged_size).
+        """
+        return self.__has_staged_copy
+
+    @has_staged_copy.setter
+    def has_staged_copy(self, has_staged_copy: bool):
+        self._check_frozen()
+        if not isinstance(has_staged_copy, bool):
+            raise TypeError
+        self.__has_staged_copy = has_staged_copy
 
     @property
     def local_created_timestamp(self) -> datetime: return self.__local_created_timestamp

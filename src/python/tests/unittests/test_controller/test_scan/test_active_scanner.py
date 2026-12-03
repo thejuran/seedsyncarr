@@ -157,3 +157,99 @@ class TestActiveScannerTempFileAndBackoff(unittest.TestCase):
         scanner.scan()  # miss again -> warns again
 
         self.assertEqual(2, self.logger.warning.call_count)
+
+
+class TestActiveScannerStagedPairs(unittest.TestCase):
+    """A running transfer lives at <downloads>/.seedsyncarr-transferring/<id>/.
+    A (name, record_id) entry is scanned there and reported under the root
+    name; a same-named item in the downloads folder is never mistaken for the
+    progress of the staged transfer."""
+
+    RID = "0123456789abcdef0123456789abcdef"
+
+    def setUp(self):
+        import tempfile
+        import logging
+        from unittest.mock import MagicMock
+        self.tmpdir_obj = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir_obj.cleanup)
+        self.tmpdir = self.tmpdir_obj.name
+        self.logger = MagicMock(spec=logging.Logger)
+
+    def _write(self, rel_parts, size):
+        import os
+        path = os.path.join(self.tmpdir, *rel_parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"x" * size)
+
+    def _staged(self, *parts):
+        from common import Constants
+        return (Constants.TRANSFER_STAGING_DIR_NAME, self.RID) + parts
+
+    def _scanner(self, entries, use_temp_file=True):
+        scanner = ActiveScanner(self.tmpdir, use_temp_file=use_temp_file)
+        scanner.logger = self.logger
+        # Direct assignment; queue plumbing is covered by TestActiveScanner.
+        scanner._ActiveScanner__active_files = list(entries)
+        return scanner
+
+    def test_pair_scanned_in_staging(self):
+        self._write(self._staged("Movie.mkv.lftp"), 4)
+        files, _, _ = self._scanner([("Movie.mkv", self.RID)]).scan()
+        self.assertEqual(1, len(files))
+        self.assertEqual("Movie.mkv", files[0].name)
+        self.assertEqual(4, files[0].size)
+
+    def test_pair_ignores_downloads_copy(self):
+        self._write(self._staged("Movie.mkv.lftp"), 4)
+        self._write(("Movie.mkv",), 99)
+        files, _, _ = self._scanner([("Movie.mkv", self.RID)]).scan()
+        self.assertEqual(1, len(files))
+        self.assertEqual(4, files[0].size)
+
+    def test_pair_missing_in_staging_does_not_fall_back_to_downloads(self):
+        self._write(("Movie.mkv",), 99)
+        files, _, _ = self._scanner([("Movie.mkv", self.RID)]).scan()
+        self.assertEqual([], files)
+
+    def test_pair_dir_children_kept(self):
+        self._write(self._staged("Pack", "e1.mkv"), 3)
+        self._write(self._staged("Pack", "e2.mkv.lftp"), 5)
+        files, _, _ = self._scanner([("Pack", self.RID)]).scan()
+        self.assertEqual(1, len(files))
+        self.assertEqual("Pack", files[0].name)
+        self.assertTrue(files[0].is_dir)
+        self.assertEqual(["e1.mkv", "e2.mkv"], [c.name for c in files[0].children])
+        self.assertEqual(8, files[0].size)
+
+    def test_pair_bad_id_is_a_miss(self):
+        self._write(("x", "Movie.mkv"), 4)
+        scanner = self._scanner([("Movie.mkv", "../x")])
+        files, _, _ = scanner.scan()
+        self.assertEqual([], files)
+        scanner.scan()
+        self.assertEqual(1, self.logger.warning.call_count)
+
+    def test_pair_miss_warns_once_then_debug(self):
+        scanner = self._scanner([("Movie.mkv", self.RID)])
+        scanner.scan()
+        scanner.scan()
+        scanner.scan()
+        self.assertEqual(1, self.logger.warning.call_count)
+        self.assertGreaterEqual(self.logger.debug.call_count, 2)
+
+    def test_plain_name_scanned_in_downloads(self):
+        self._write(("Extracting.rar",), 6)
+        files, _, _ = self._scanner(["Extracting.rar"]).scan()
+        self.assertEqual(1, len(files))
+        self.assertEqual("Extracting.rar", files[0].name)
+        self.assertEqual(6, files[0].size)
+
+    def test_mixed_entries(self):
+        self._write(("Extracting.rar",), 6)
+        self._write(self._staged("Movie.mkv.lftp"), 4)
+        self._write(("Movie.mkv",), 99)
+        files, _, _ = self._scanner(["Extracting.rar", ("Movie.mkv", self.RID)]).scan()
+        sizes = {f.name: f.size for f in files}
+        self.assertEqual({"Extracting.rar": 6, "Movie.mkv": 4}, sizes)

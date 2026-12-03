@@ -31,6 +31,7 @@ from controller import Controller
 from controller.controller_persist import ControllerPersist
 from controller.webhook_manager import WebhookManager
 from model import ModelFile
+from tests.unittests.test_controller.ownership_support import seed_owned
 from tests.unittests.test_controller.test_auto_delete import BaseAutoDeleteTestCase
 
 
@@ -167,6 +168,8 @@ class BaseImportCreditTestCase(BaseAutoDeleteTestCase):
             context=self.mock_context,
             persist=self.persist,
             webhook_manager=self.wm,
+            persist_callback=self.persist_callback,
+            strict_persist_callback=self.strict_persist_callback,
         )
         self._make_controller_started()
 
@@ -187,6 +190,7 @@ class BaseImportCreditTestCase(BaseAutoDeleteTestCase):
         """The root finished transferring and the commit pass recorded it."""
         self._put(_committed_pack(done))
         self.persist.downloaded_file_names.add(ROOT)
+        seed_owned(self.persist, ROOT, is_dir=True)
 
     def _webhook(self, *indexes):
         for i in indexes:
@@ -242,6 +246,7 @@ class TestEarlyChildCredit(BaseImportCreditTestCase):
             persist=self.persist,
             webhook_manager=self.wm,
             persist_callback=callback,
+            strict_persist_callback=self.strict_persist_callback,
         )
         self._make_controller_started()
         self._put(_transferring_pack(done=(1, 2, 3)))
@@ -310,12 +315,15 @@ class TestEarlyChildCredit(BaseImportCreditTestCase):
         for i in (1, 2, 3, 4):
             seeded.add_imported_child(ROOT, PARTS[i].lower())
         seeded.downloaded_file_names.add(ROOT)
+        seed_owned(seeded, ROOT, is_dir=True)
         self.persist = ControllerPersist.from_str(seeded.to_str())
 
         self.controller = Controller(
             context=self.mock_context,
             persist=self.persist,
             webhook_manager=self.wm,
+            persist_callback=self.persist_callback,
+            strict_persist_callback=self.strict_persist_callback,
         )
         self._make_controller_started()
         self._put(_committed_pack())
@@ -327,8 +335,9 @@ class TestEarlyChildCredit(BaseImportCreditTestCase):
 
     def test_credit_alone_never_deletes(self):
         """All four children credited while the root still transfers: the
-        root is not committed, so the Timer path refuses outright. An
-        in-flight subtitle keeps the root short of its remote size."""
+        root is not committed and has no ownership record, so the Timer path
+        refuses outright. An in-flight subtitle keeps the root short of its
+        remote size."""
         subtitle = _child("Days.of.Hope.en.srt", False, size=4096)
         self._put(_transferring_pack(done=(1, 2, 3, 4), extra_children=[subtitle]))
         self._webhook(1, 2, 3, 4)
@@ -340,8 +349,10 @@ class TestEarlyChildCredit(BaseImportCreditTestCase):
 
         self._fire()
         self.mock_file_op_manager.delete_local.assert_not_called()
-        self.assertTrue([w for w in self._messages("warning")
-                         if "not downloaded by SeedSyncarr" in w])
+        self.assertIn(
+            "Auto-delete skipped for '{}': no SeedSyncarr ownership record; "
+            "local copy left in place".format(ROOT),
+            self._messages("info"))
 
 
 class TestEarlyCreditGuards(BaseImportCreditTestCase):
@@ -464,6 +475,9 @@ class TestPendingNoticeLifecycle(BaseImportCreditTestCase):
         self.assertEqual(_lower(1, 3, 4), self._credited())
         self._fire()
         self.mock_file_op_manager.delete_local.assert_not_called()
+        # The coverage guard is what refused: part 2 of the new copy is missing.
+        self.assertTrue([m for m in self._messages("info")
+                         if "partial import" in m and "3 of 4" in m])
 
     def test_pending_notice_revalidated_against_current_model_rejects_new_ambiguity(self):
         self._put(_transferring_pack(done=(1,)))

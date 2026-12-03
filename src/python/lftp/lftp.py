@@ -433,14 +433,22 @@ class Lftp:
                 raise
         return statuses
 
-    def queue(self, name: str, is_dir: bool):
+    def queue(self, name: str, is_dir: bool, local_dir: str):
         """
-        Queues a job for download
+        Queues a job for download into the given local folder
         This method may cause an exception to be generated in a later method call:
           * Wrong type (is_dir) is specified
           * File/folder does not exist
+          * The target folder of a file job (pget) does not exist; pget needs
+            it to exist, mirror creates it
+        The item lands at <local_dir>/<name>, and the job name lftp reports
+        stays the remote name. The continue flag (-c) lets the same target
+        folder resume a stopped transfer.
         :param name: name of file or folder to download
         :param is_dir: true if folder, false if file
+        :param local_dir: local folder this job writes into; non-empty
+        :raises LftpError: if local_dir is not a non-empty string, or if the
+                name or a folder contains a newline, carriage return or NUL
         """
         # Escape single and double quotes in any string used in queue command
         # Also reject newline/CR/null which could inject arbitrary LFTP commands via sendline()
@@ -448,6 +456,9 @@ class Lftp:
             if '\n' in s or '\r' in s or '\x00' in s:
                 raise LftpError("Invalid characters in filename: {}".format(repr(s)))
             return s.replace("'", "\\'").replace("\"", "\\\"")
+
+        if not isinstance(local_dir, str) or not local_dir:
+            raise LftpError("Invalid local target folder: {}".format(repr(local_dir)))
 
         command = " ".join([
             "queue",
@@ -457,7 +468,7 @@ class Lftp:
             "\"{remote_dir}/{filename}\"".format(remote_dir=escape(self.__base_remote_dir_path),
                                                  filename=escape(name)),
             "-o" if not is_dir else "",
-            "\"{local_dir}/\"".format(local_dir=escape(self.__base_local_dir_path)),
+            "\"{target_dir}/\"".format(target_dir=escape(local_dir)),
             "'"
         ])
         self.__run_command(command)

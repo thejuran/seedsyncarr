@@ -344,3 +344,44 @@ class TestSerializeModel(unittest.TestCase):
         self.assertIsNone(data[0]["children"][0]["hold_reason"])
         self.assertIn("hold_reason", data[1])
         self.assertIsNone(data[1]["hold_reason"])
+
+    def test_held_state(self):
+        serialize = SerializeModel()
+        a = ModelFile("a", True)
+        a.state = ModelFile.State.HELD
+        out = parse_stream(serialize.model([a]))
+        data = json.loads(out["data"])
+        self.assertEqual("held", data[0]["state"])
+
+    def test_staged_fields(self):
+        serialize = SerializeModel()
+        a = ModelFile("a", True)
+        a.staged_reason = "collision"
+        a.staged_size = 1400
+        a.staged_stopped = False
+        a.has_staged_copy = True
+        a.add_child(ModelFile("aa", False))
+        b = ModelFile("b", False)
+        c = ModelFile("c", False)
+        c.has_staged_copy = True
+        c.staged_stopped = True
+        out = parse_stream(serialize.model([a, b, c]))
+        data = json.loads(out["data"])
+        self.assertEqual("collision", data[0]["staged_reason"])
+        self.assertEqual(1400, data[0]["staged_size"])
+        self.assertIs(False, data[0]["staged_stopped"])
+        self.assertIs(True, data[0]["has_staged_copy"])
+        child = data[0]["children"][0]
+        for key in ("staged_reason", "staged_size", "staged_stopped"):
+            self.assertIn(key, child)
+            self.assertIsNone(child[key])
+            self.assertIn(key, data[1])
+            self.assertIsNone(data[1][key])
+        self.assertIs(False, child["has_staged_copy"])
+        self.assertIs(False, data[1]["has_staged_copy"])
+        # A staged copy whose size is unknown
+        self.assertIs(True, data[2]["has_staged_copy"])
+        self.assertIsNone(data[2]["staged_size"])
+        self.assertIs(True, data[2]["staged_stopped"])
+        # The completion gate's hold reason stays separate
+        self.assertIsNone(data[0]["hold_reason"])

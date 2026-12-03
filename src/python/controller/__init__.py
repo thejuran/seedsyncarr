@@ -1,5 +1,5 @@
 from .controller import Controller as Controller
-from .command_processor import CommandProcessor as CommandProcessor
+from .command_processor import CommandProcessor as CommandProcessor, REFUSAL_KINDS as REFUSAL_KINDS
 from .auto_delete_manager import AutoDeleteManager as AutoDeleteManager
 from .model_pipeline import ModelPipeline as ModelPipeline
 from .controller_job import ControllerJob as ControllerJob

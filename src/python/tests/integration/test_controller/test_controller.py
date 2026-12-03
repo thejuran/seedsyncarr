@@ -391,6 +391,23 @@ class TestController(unittest.TestCase):
         while len(self.controller.get_model_files()) < 5:
             self.controller.process()
 
+    @staticmethod
+    def __persist_path() -> str:
+        return os.path.join(TestController.work_dir, "controller.persist")
+
+    def __new_controller(self, persist: ControllerPersist = None) -> Controller:
+        """
+        A controller whose transfers can be published: a queued item is
+        transferred into staging and moved into the local folder only when
+        the ownership record can be saved, durably for the two saves that
+        gate the move.
+        """
+        persist = self.controller_persist if persist is None else persist
+        persist_path = TestController.__persist_path()
+        return Controller(self.context, persist, self.webhook_manager,
+                          persist_callback=lambda: persist.to_file(persist_path),
+                          strict_persist_callback=lambda: persist.to_file(persist_path, strict_dir_fsync=True))
+
     @pytest.mark.timeout(20)
     def test_bad_config_doesnot_raise_ctor_exception(self):
         self.context.config.lftp.remote_address = "<bad>"
@@ -700,7 +717,8 @@ class TestController(unittest.TestCase):
 
     @pytest.mark.timeout(20)
     def test_command_queue_directory(self):
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        persist_path = self.__persist_path()
+        self.controller = self.__new_controller()
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -722,14 +740,15 @@ class TestController(unittest.TestCase):
         command = Controller.Command(Controller.Command.Action.QUEUE, "ra")
         command.add_callback(callback)
         self.controller.queue_command(command)
-        # Process until done
+        # Process until the item is Downloaded: the transfer runs in staging and is
+        # moved into the local folder by a controller cycle
         while True:
             self.controller.process()
             call = listener.file_updated.call_args
             if call:
                 new_file = call[0][1]
                 self.assertEqual("ra", new_file.name)
-                if new_file.local_size == 8*1024:
+                if new_file.state == ModelFile.State.DOWNLOADED and new_file.local_size == 8*1024:
                     break
 
         # Verify
@@ -743,9 +762,31 @@ class TestController(unittest.TestCase):
         self.assertFalse(dcmp.right_only)
         self.assertFalse(dcmp.diff_files)
 
+        # Real lftp, real scanners, real model builder, real state file (PRUNE-01, PRUNE-07); runs in PR CI, not on macOS.
+        while True:
+            record = self.controller_persist.ownership_get("ra")
+            if record is not None and record["complete"]:
+                break
+            self.controller.process()
+        self.assertEqual({"raa", "rab/raba", "rab/rabb"}, set(record["files"].keys()))
+        ownership = self.controller._Controller__ownership
+        for rel, identity in record["files"].items():
+            st = os.lstat(os.path.join(TestController.temp_dir, "local", "ra", *rel.split("/")))
+            self.assertEqual(st.st_size, identity["size"])
+            self.assertEqual(st.st_mtime_ns, identity["mtime_ns"])
+            self.assertEqual(st.st_ino, identity["ino"])
+            self.assertEqual(st.st_dev, identity["dev"])
+            self.assertEqual(ownership._run_id, identity["run"])
+        self.assertIsNone(ownership.content_reason("ra"))
+        self.assertTrue(os.path.isfile(persist_path))
+        with open(persist_path) as f:
+            reloaded = ControllerPersist.from_str(f.read())
+        self.assertEqual(record, reloaded.ownership_get("ra"))
+
     @pytest.mark.timeout(20)
     def test_command_queue_file(self):
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        persist_path = self.__persist_path()
+        self.controller = self.__new_controller()
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -767,14 +808,15 @@ class TestController(unittest.TestCase):
         command = Controller.Command(Controller.Command.Action.QUEUE, "rc")
         command.add_callback(callback)
         self.controller.queue_command(command)
-        # Process until done
+        # Process until the item is Downloaded: the transfer runs in staging and is
+        # moved into the local folder by a controller cycle
         while True:
             self.controller.process()
             call = listener.file_updated.call_args
             if call:
                 new_file = call[0][1]
                 self.assertEqual("rc", new_file.name)
-                if new_file.local_size == 10*1024:
+                if new_file.state == ModelFile.State.DOWNLOADED and new_file.local_size == 10*1024:
                     break
 
         # Verify
@@ -786,9 +828,30 @@ class TestController(unittest.TestCase):
                    os.path.join(TestController.temp_dir, "local", "rc"))
         self.assertTrue(fcmp)
 
+        # Real lftp, real scanners, real model builder, real state file (PRUNE-01, PRUNE-07); runs in PR CI, not on macOS.
+        while True:
+            record = self.controller_persist.ownership_get("rc")
+            if record is not None and record["complete"]:
+                break
+            self.controller.process()
+        self.assertEqual({"rc"}, set(record["files"].keys()))
+        ownership = self.controller._Controller__ownership
+        for rel, identity in record["files"].items():
+            st = os.lstat(os.path.join(TestController.temp_dir, "local", rel))
+            self.assertEqual(st.st_size, identity["size"])
+            self.assertEqual(st.st_mtime_ns, identity["mtime_ns"])
+            self.assertEqual(st.st_ino, identity["ino"])
+            self.assertEqual(st.st_dev, identity["dev"])
+            self.assertEqual(ownership._run_id, identity["run"])
+        self.assertIsNone(ownership.content_reason("rc"))
+        self.assertTrue(os.path.isfile(persist_path))
+        with open(persist_path) as f:
+            reloaded = ControllerPersist.from_str(f.read())
+        self.assertEqual(record, reloaded.ownership_get("rc"))
+
     @pytest.mark.timeout(20)
     def test_command_queue_invalid(self):
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -826,7 +889,7 @@ class TestController(unittest.TestCase):
 
     @pytest.mark.timeout(20)
     def test_command_queue_local_directory(self):
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -863,7 +926,7 @@ class TestController(unittest.TestCase):
 
     @pytest.mark.timeout(20)
     def test_command_queue_local_file(self):
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -901,7 +964,7 @@ class TestController(unittest.TestCase):
     @pytest.mark.timeout(20)
     def test_command_stop_directory(self):
         # White box hack: limit the rate of lftp so download doesn't finish
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         self.controller._Controller__lftp_manager.lftp.rate_limit = 100
 
@@ -963,7 +1026,7 @@ class TestController(unittest.TestCase):
     @pytest.mark.timeout(20)
     def test_command_stop_file(self):
         # White box hack: limit the rate of lftp so download doesn't finish
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         self.controller._Controller__lftp_manager.lftp.rate_limit = 100
 
@@ -1065,7 +1128,7 @@ class TestController(unittest.TestCase):
     @pytest.mark.timeout(20)
     def test_command_stop_queued(self):
         # White box hack: limit the rate of lftp so download doesn't finish
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         self.controller._Controller__lftp_manager.lftp.rate_limit = 100
 
@@ -1135,7 +1198,7 @@ class TestController(unittest.TestCase):
     @pytest.mark.timeout(20)
     def test_command_stop_wrong(self):
         # White box hack: limit the rate of lftp so download doesn't finish
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         self.controller._Controller__lftp_manager.lftp.rate_limit = 100
 
@@ -1193,7 +1256,7 @@ class TestController(unittest.TestCase):
     @pytest.mark.timeout(20)
     def test_command_stop_invalid(self):
         # White box hack: limit the rate of lftp so download doesn't finish
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         self.controller._Controller__lftp_manager.lftp.rate_limit = 100
 
@@ -1249,7 +1312,7 @@ class TestController(unittest.TestCase):
 
     @pytest.mark.timeout(20)
     def test_command_extract_after_downloading_remote_file(self):
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -1311,7 +1374,7 @@ class TestController(unittest.TestCase):
 
     @pytest.mark.timeout(20)
     def test_command_extract_after_downloading_remote_directory(self):
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -1370,7 +1433,7 @@ class TestController(unittest.TestCase):
 
     @pytest.mark.timeout(20)
     def test_command_extract_after_downloading_remote_directory_multilevel(self):
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -1477,7 +1540,7 @@ class TestController(unittest.TestCase):
 
     @pytest.mark.timeout(20)
     def test_command_reextract_after_extracting_remote_file(self):
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -1610,7 +1673,7 @@ class TestController(unittest.TestCase):
         os.mkdir(extract_path)
         self.context.config.controller.extract_path = extract_path
         self.context.config.controller.use_local_path_as_extract_path = False
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -1673,7 +1736,7 @@ class TestController(unittest.TestCase):
         File is downloaded, then extracted, then deleted, then redownloaded
         Verify that final state is Downloaded and NOT Extracted
         """
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -1771,7 +1834,7 @@ class TestController(unittest.TestCase):
     @pytest.mark.timeout(20)
     def test_config_num_max_parallel_downloads(self):
         self.context.config.lftp.num_max_parallel_downloads = 2
-        self.controller = Controller(self.context, ControllerPersist(), self.webhook_manager)
+        self.controller = self.__new_controller(ControllerPersist())
         self.controller.start()
 
         # White box hack: limit the rate of lftp so download doesn't finish
@@ -1827,7 +1890,7 @@ class TestController(unittest.TestCase):
         # updates are still propagated
         self.context.config.controller.interval_ms_downloading_scan = 200
         self.context.config.controller.interval_ms_local_scan = 10000
-        self.controller = Controller(self.context, ControllerPersist(), self.webhook_manager)
+        self.controller = self.__new_controller(ControllerPersist())
         self.controller.start()
 
         # White box hack: limit the rate of lftp so download doesn't finish
@@ -1871,7 +1934,7 @@ class TestController(unittest.TestCase):
 
     @pytest.mark.timeout(20)
     def test_persist_downloaded(self):
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -1915,7 +1978,7 @@ class TestController(unittest.TestCase):
         # Test that a previously downloaded then deleted file can be redownloaded
         # We set the downloaded state in controller persist
         self.controller_persist.downloaded_file_names.add("ra")
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
 
         # White box hack: limit the rate of lftp so download doesn't finish
@@ -2300,7 +2363,7 @@ class TestController(unittest.TestCase):
         self.context.config.lftp.num_max_connections_per_dir_file = 20
         self.context.config.lftp.num_max_parallel_files_per_download = 8
 
-        self.controller = Controller(self.context, self.controller_persist, self.webhook_manager)
+        self.controller = self.__new_controller()
         self.controller.start()
         self.controller._Controller__lftp_manager.lftp.rate_limit = 5*1024
         self.controller._Controller__lftp_manager.lftp.min_chunk_size = "10"

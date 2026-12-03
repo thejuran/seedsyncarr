@@ -12,6 +12,8 @@ export interface BulkActionCounts {
     extractable: number;
     locallyDeletable: number;
     remotelyDeletable: number;
+    stagedDeletable: number;
+    noticeDismissible: number;
 }
 
 /**
@@ -20,7 +22,8 @@ export interface BulkActionCounts {
  * Shows action buttons with counts indicating how many selected files
  * are eligible for each action. Buttons are disabled when count is 0.
  *
- * Button order: Queue, Stop, Extract, Delete Local, Delete Remote
+ * Button order: Queue, Stop, Extract, Dismiss notice | Delete Local,
+ * Delete staged copy, Delete Remote
  *
  * Performance optimization: Action counts and file lists are cached
  * and only recomputed when inputs change, avoiding repeated iteration
@@ -63,13 +66,17 @@ export class BulkActionsBarComponent implements OnChanges {
         stoppable: 0,
         extractable: 0,
         locallyDeletable: 0,
-        remotelyDeletable: 0
+        remotelyDeletable: 0,
+        stagedDeletable: 0,
+        noticeDismissible: 0
     };
     private _cachedQueueableFiles: string[] = [];
     private _cachedStoppableFiles: string[] = [];
     private _cachedExtractableFiles: string[] = [];
     private _cachedLocallyDeletableFiles: string[] = [];
     private _cachedRemotelyDeletableFiles: string[] = [];
+    private _cachedStagedDeletableFiles: string[] = [];
+    private _cachedNoticeDismissibleFiles: string[] = [];
 
     ngOnChanges(changes: SimpleChanges): void {
         // Only recompute if visibleFiles or selectedFiles changed
@@ -95,6 +102,8 @@ export class BulkActionsBarComponent implements OnChanges {
         const extractable: string[] = [];
         const locallyDeletable: string[] = [];
         const remotelyDeletable: string[] = [];
+        const stagedDeletable: string[] = [];
+        const noticeDismissible: string[] = [];
 
         for (const file of this._cachedSelectedViewFiles) {
             if (!file.name) { continue; }
@@ -114,6 +123,12 @@ export class BulkActionsBarComponent implements OnChanges {
             if (file.isRemotelyDeletable) {
                 remotelyDeletable.push(file.name);
             }
+            if (file.isStagedDeletable) {
+                stagedDeletable.push(file.name);
+            }
+            if (file.isNoticeDismissible) {
+                noticeDismissible.push(file.name);
+            }
         }
 
         this._cachedQueueableFiles = queueable;
@@ -121,13 +136,17 @@ export class BulkActionsBarComponent implements OnChanges {
         this._cachedExtractableFiles = extractable;
         this._cachedLocallyDeletableFiles = locallyDeletable;
         this._cachedRemotelyDeletableFiles = remotelyDeletable;
+        this._cachedStagedDeletableFiles = stagedDeletable;
+        this._cachedNoticeDismissibleFiles = noticeDismissible;
 
         this._cachedActionCounts = {
             queueable: queueable.length,
             stoppable: stoppable.length,
             extractable: extractable.length,
             locallyDeletable: locallyDeletable.length,
-            remotelyDeletable: remotelyDeletable.length
+            remotelyDeletable: remotelyDeletable.length,
+            stagedDeletable: stagedDeletable.length,
+            noticeDismissible: noticeDismissible.length
         };
     }
 
@@ -160,6 +179,18 @@ export class BulkActionsBarComponent implements OnChanges {
      * Passes array of file names that are remotely deletable.
      */
     @Output() deleteRemoteAction = new EventEmitter<string[]>();
+
+    /**
+     * Emitted when user clicks Delete staged copy button.
+     * Passes array of file names whose staged copy can be deleted.
+     */
+    @Output() deleteStagedAction = new EventEmitter<string[]>();
+
+    /**
+     * Emitted when user clicks Dismiss notice button.
+     * Passes array of file names whose unverified notice can be dismissed.
+     */
+    @Output() dismissNoticeAction = new EventEmitter<string[]>();
 
     /**
      * Check if any files are selected (determines bar visibility).
@@ -225,6 +256,20 @@ export class BulkActionsBarComponent implements OnChanges {
     }
 
     /**
+     * Get files whose staged copy can be deleted (cached).
+     */
+    get stagedDeletableFiles(): string[] {
+        return this._cachedStagedDeletableFiles;
+    }
+
+    /**
+     * Get files whose unverified notice can be dismissed (cached).
+     */
+    get noticeDismissibleFiles(): string[] {
+        return this._cachedNoticeDismissibleFiles;
+    }
+
+    /**
      * Handle Clear button click.
      */
     onClearClick(): void {
@@ -278,6 +323,26 @@ export class BulkActionsBarComponent implements OnChanges {
         const files = this.remotelyDeletableFiles;
         if (files.length > 0) {
             this.deleteRemoteAction.emit(files);
+        }
+    }
+
+    /**
+     * Handle Delete staged copy button click.
+     */
+    onDeleteStagedClick(): void {
+        const files = this.stagedDeletableFiles;
+        if (files.length > 0) {
+            this.deleteStagedAction.emit(files);
+        }
+    }
+
+    /**
+     * Handle Dismiss notice button click.
+     */
+    onDismissNoticeClick(): void {
+        const files = this.noticeDismissibleFiles;
+        if (files.length > 0) {
+            this.dismissNoticeAction.emit(files);
         }
     }
 }

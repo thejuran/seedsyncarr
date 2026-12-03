@@ -58,7 +58,7 @@ class Persist(Serializable):
         with open(file_path, "r") as f:
             return cls.from_str(f.read())
 
-    def to_file(self, file_path: str):
+    def to_file(self, file_path: str, strict_dir_fsync: bool = False):
         """
         Atomically write the serialized state to file_path.
 
@@ -66,9 +66,12 @@ class Persist(Serializable):
         written to a 0600 temp file in the same directory as the target, so
         the final os.replace is a same-filesystem rename; os.replace is the
         commit point. Any failure before it leaves the original file intact,
-        removes the temp file and re-raises the original exception. The
-        directory fsync after the commit is best-effort: a failure there is
-        logged and not raised.
+        removes the temp file and re-raises the original exception. A failure
+        of the directory fsync after the commit is always logged; by default
+        it is not raised (best-effort), and when strict_dir_fsync is True it
+        raises PersistError so a caller that needs the save to survive a
+        power loss learns that durability is not confirmed (the file has
+        already been replaced at that point).
         """
         content = self.to_str()
         target = os.path.realpath(file_path)
@@ -100,6 +103,8 @@ class Persist(Serializable):
             _fsync_directory(dir_path)
         except OSError as e:
             _logger.warning("Directory fsync failed for %s (file committed): %s", dir_path, e)
+            if strict_dir_fsync:
+                raise PersistError("The state folder could not be synced") from e
 
     @classmethod
     @abstractmethod

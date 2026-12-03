@@ -4,10 +4,90 @@ All notable changes to SeedSyncarr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+Draft notes for 1.8.2. This release makes Post-Import Pruning delete only what
+SeedSyncarr itself transferred. Read the upgrade notice before upgrading if you
+use pruning.
+
+### Upgrade notice
+
+> Pruning safety upgrade: existing files without a SeedSyncarr ownership record will no longer be automatically deleted, including partial downloads started before this upgrade. Review and clean up these files manually when appropriate. New transfers recorded by SeedSyncarr remain eligible for pruning after import.
+
+Before this release, a file in the downloads folder could be pruned when its
+name and size matched a seedbox item and an import webhook arrived, even if
+SeedSyncarr never transferred it. Pruning now needs SeedSyncarr's own record of
+the transfer. No such record exists for anything downloaded before the upgrade,
+so those files stay until you remove them. The same message is written once to
+the app log at the first start after the upgrade. (PRUNE-04, PRUNE-05)
+
+**Finish active transfers before upgrading.** From this release, downloads are
+written to a hidden staging folder and moved into the downloads folder when
+complete. A transfer that is half-finished in the downloads folder when you
+upgrade is not resumed, adopted or deleted: SeedSyncarr shows it as already in
+the downloads folder and will not download over it. Inspect it, then move it
+aside or delete it and queue the download again. The same advice is written
+once to the app log at the first start after the upgrade. (STAGE-06)
+
+- Downgrading to 1.8.1 or earlier discards the new ownership records. The
+  older version then prunes by its old rule again, and after upgrading once
+  more every release already on disk counts as pre-upgrade. After a downgrade,
+  the folder `.seedsyncarr-transferring` in the downloads folder is shown as an
+  ordinary item by the older version; staged copies in it can be removed by
+  hand.
+
+### Security
+
+- Post-Import Pruning now deletes a local release only when SeedSyncarr holds
+  its own ownership record for it. The record is written before the transfer
+  starts; the transfer is written to a private staging folder and moved into
+  the downloads folder by SeedSyncarr in one move that never replaces an
+  existing item, with the identity of each of its own staged files saved before
+  that move. An import webhook, a name and size match, or the old "downloaded"
+  list never authorizes a deletion on its own. (PRUNE-01, PRUNE-02, PRUNE-03,
+  PRUNE-04)
+- A file placed in the downloads folder by hand or by another tool, at any time, is never recorded as transferred, so it is not pruned, within the limits described in SECURITY.md (residual risk 1, the trust-boundary note for accounts that can write to the downloads folder, and residual risk 2). An existing item with the same name as a release is never overwritten or merged into. (PRUNE-02, STAGE-01, STAGE-04)
+- A release folder is pruned only when every file in it is one SeedSyncarr
+  transferred or extracted and is unchanged since. A folder holding any other
+  file, such as subtitles added by another tool or metadata files
+  (`.DS_Store`, `@eaDir`, `Thumbs.db`), is left in place whole. (PRUNE-02)
+
+### Changed
+
+- When an imported release is not pruned for one of these reasons, the app
+  log says so once, with the reason and the file that blocked it. (PRUNE-06)
+- Releases SeedSyncarr transfers after the upgrade, including interrupted
+  transfers it resumes and releases it extracts, are pruned as before after
+  import and the safety delay. (PRUNE-07)
+- A transfer is not started when its ownership record cannot be written to the
+  state file (for example a full or read-only config volume); the command
+  fails and the log says why. Nothing is transferred or changed, and the item
+  can be retried once the storage problem is fixed. (PRUNE-01)
+- A release appears in the downloads folder only when it is complete. A
+  multi-episode pack is imported by Sonarr only once the whole pack has
+  arrived. (STAGE-01)
+- Queuing a release while an earlier copy with the same name is still in the
+  downloads folder no longer resumes into that copy or adds files to it. The
+  release is held until the existing copy is moved or deleted, then finishes
+  by itself. (STAGE-04)
+- New Held state, listed under Errors with its reason and the staged size, and
+  a "Delete staged copy" action that removes only the staged data of that
+  item. (STAGE-05)
+- Staged data is kept until you delete it; it is never removed automatically.
+- If the downloads folder cannot do a safe move, new transfers are paused and a
+  notice is shown. (STAGE-01)
+- New transfers also pause while the staging folder is missing from the
+  downloads folder and transfers are recorded in it (for example when the share
+  is not mounted). They resume by themselves when it is back, within the normal
+  retry wait of automatic queueing. If the folder was removed on purpose, see
+  the configuration reference (docs/CONFIGURATION.md, transfer staging) for how
+  to end the pause. (STAGE-03)
+- Stop and resume continue from the staged data. (STAGE-02)
+
 ## [1.8.1] - 2026-11-22
 
-A patch release with two fixes. Upgrading from 1.8.0 needs
-no configuration changes.
+A patch release with two fixes and a small security improvement. Upgrading
+from 1.8.0 needs no configuration changes.
 
 ### Fixed
 
@@ -19,11 +99,17 @@ no configuration changes.
   half-stopped, and one part of the web service failing to stop no longer
   prevents the rest from stopping. (WEB-01, WEB-02)
 
+### Security
+
+- Saving a password, API key, token or webhook secret no longer repeats the
+  value back in the server's reply; the reply now says the setting was
+  updated. Save also refuses a Sonarr or Radarr API key that contains invalid
+  characters, with a message saying so. (ARR-01)
+
 ### Changed
 
-- Development-only dependency updates for test and lint tooling; nothing
-  inside the Docker image, the web UI or the PyPI package changed because of
-  them.
+- A development-only dependency update for test tooling; nothing inside the
+  Docker image, the web UI or the PyPI package changed because of it.
 
 ## [1.8.0] - 2026-10-28
 

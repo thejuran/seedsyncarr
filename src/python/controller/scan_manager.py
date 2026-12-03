@@ -1,10 +1,10 @@
 import signal
 import threading
 import time
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple, Union
 
 from common import Context, MultiprocessingLogger, AppError
-from .scan import ScannerProcess, ScannerResult, ActiveScanner, LocalScanner, RemoteScanner
+from .scan import ScannerProcess, ScannerResult, ActiveScanner, LocalScanner, RemoteScanner, StagedScanner
 
 
 class ScannerProcessDiedError(AppError):
@@ -13,7 +13,11 @@ class ScannerProcessDiedError(AppError):
 
 class ScanManager:
     """
-    Manages all scanning processes (remote, local, active).
+    Manages all scanning processes (remote, local, active, staged).
+
+    The staged scan lists the transfer staging folder and is kept apart from
+    the three-value results of pop_latest_results(): staged data is read only
+    through pop_latest_staged_result(), so it never looks like a local file.
 
     Responsible for:
     - Creating and owning scanner instances and their processes
@@ -72,6 +76,7 @@ class ScanManager:
             local_path_to_scan_script=context.args.local_path_to_scanfs,
             remote_path_to_scan_script=context.config.lftp.remote_path_to_scan_script
         )
+        self.__staged_scanner = StagedScanner(local_path=context.config.lftp.local_path)
 
         # Create the scanner processes
         self.__active_scan_process = ScannerProcess(
@@ -87,11 +92,16 @@ class ScanManager:
             scanner=self.__remote_scanner,
             interval_in_ms=context.config.controller.interval_ms_remote_scan,
         )
+        self.__staged_scan_process = ScannerProcess(
+            scanner=self.__staged_scanner,
+            interval_in_ms=context.config.controller.interval_ms_local_scan,
+        )
 
         # Setup multiprocess logging
         self.__active_scan_process.set_multiprocessing_logger(mp_logger)
         self.__local_scan_process.set_multiprocessing_logger(mp_logger)
         self.__remote_scan_process.set_multiprocessing_logger(mp_logger)
+        self.__staged_scan_process.set_multiprocessing_logger(mp_logger)
 
         self.__started = False
         self.__clock = clock
@@ -133,7 +143,8 @@ class ScanManager:
         started = []
         for name, process in (("ActiveScanner", self.__active_scan_process),
                                ("LocalScanner", self.__local_scan_process),
-                               ("RemoteScanner", self.__remote_scan_process)):
+                               ("RemoteScanner", self.__remote_scan_process),
+                               ("StagedScanner", self.__staged_scan_process)):
             try:
                 process.start()
             except Exception:
@@ -164,6 +175,7 @@ class ScanManager:
             ("ActiveScanner", self.__active_scan_process),
             ("LocalScanner", self.__local_scan_process),
             ("RemoteScanner", self.__remote_scan_process),
+            ("StagedScanner", self.__staged_scan_process),
         ])
         self.logger.debug("Scanner processes stopped")
 
@@ -207,7 +219,20 @@ class ScanManager:
         active_result = self.__active_scan_process.pop_latest_result()
         return remote_result, local_result, active_result
 
-    def update_active_files(self, file_names: List[str]) -> None:
+    def pop_latest_staged_result(self) -> Optional[ScannerResult]:
+        """
+        Get the latest result of the staged scan process (non-blocking).
+
+        Each file in the result is a root named by a transfer record id whose
+        children are what that record's staging folder holds.
+
+        Returns:
+            The most recent staged ScannerResult, or None if there is no new
+            result since the last call.
+        """
+        return self.__staged_scan_process.pop_latest_result()
+
+    def update_active_files(self, file_names: List[Union[str, Tuple[str, str]]]) -> None:
         """
         Update the list of actively downloading/extracting files.
 
@@ -216,7 +241,9 @@ class ScanManager:
         of actively changing files without scanning the entire filesystem.
 
         Args:
-            file_names: List of file names currently active (downloading or extracting).
+            file_names: Entries currently active. A name is scanned in the
+                downloads folder (e.g. an extraction); a (name, record_id)
+                pair is a running transfer scanned in its staging folder.
         """
         self.__active_scanner.set_active_files(file_names)
 
@@ -240,6 +267,7 @@ class ScanManager:
         self.__active_scan_process.propagate_exception()
         self.__local_scan_process.propagate_exception()
         self.__remote_scan_process.propagate_exception()
+        self.__staged_scan_process.propagate_exception()
 
         # Health check: detect processes that died without putting an exception
         # on the queue (e.g., SIGKILL, OOM killer, segfault).
@@ -291,7 +319,8 @@ class ScanManager:
         for name, process in (
                 ("RemoteScanner", self.__remote_scan_process),
                 ("LocalScanner", self.__local_scan_process),
-                ("ActiveScanner", self.__active_scan_process)):
+                ("ActiveScanner", self.__active_scan_process),
+                ("StagedScanner", self.__staged_scan_process)):
             if not process.is_alive():
                 dead.append((name, process))
 
@@ -339,9 +368,11 @@ class ScanManager:
         Force an immediate local scan.
 
         Use after local file operations (e.g., deletion) to quickly
-        update the model with the new filesystem state.
+        update the model with the new filesystem state. Also forces a staged
+        scan, so a staged delete or a publication shows at once.
         """
         self.__local_scan_process.force_scan()
+        self.__staged_scan_process.force_scan()
 
     def force_remote_scan(self) -> None:
         """

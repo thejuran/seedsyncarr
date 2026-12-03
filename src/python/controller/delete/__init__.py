@@ -1,1 +1,3 @@
 from .delete_process import DeleteLocalProcess as DeleteLocalProcess, DeleteRemoteProcess as DeleteRemoteProcess
+from .delete_process import DeleteStagedProcess as DeleteStagedProcess
+from .delete_process import is_valid_staged_record_id as is_valid_staged_record_id

@@ -3,7 +3,7 @@ import {takeUntilDestroyed} from "@angular/core/rxjs-interop";
 
 import {Localization} from "../../common/localization";
 import {
-    BulkAction, BulkActionOptions, BulkActionResult, BulkCommandService
+    BulkAction, BulkActionOptions, BulkActionResult, BulkCommandService, BulkFileResult, BulkSummary
 } from "../server/bulk-command.service";
 import {ConfirmModalService} from "../utils/confirm-modal.service";
 import {Notification} from "../utils/notification";
@@ -21,6 +21,17 @@ const NOTIFICATION_DISMISS_MS = 5000;
 // Per-file error code the backend returns when a queue request needs the
 // user's explicit confirmation because download completion is unverified.
 const ERROR_CODE_NEEDS_CONFIRMATION = 428;
+// Per-file error code for a queue refused because of a conflict. On its own it
+// does not say why: only together with an error_kind does it select a text.
+const ERROR_CODE_CONFLICT = 409;
+// Per-file error code for a queue refused because new transfers are paused:
+// without an error_kind while safe moves into the downloads folder are
+// unavailable, with ERROR_KIND_STAGING_UNAVAILABLE while the staging folder is.
+const ERROR_CODE_TRANSFERS_PAUSED = 503;
+// Per-file refusal reasons (error_kind) the server sends for a queue.
+const ERROR_KIND_COLLISION = "collision";
+const ERROR_KIND_BUSY = "busy";
+const ERROR_KIND_STAGING_UNAVAILABLE = "staging_unavailable";
 
 interface DispatchOptions {
     // Called after the result is handled and the concurrency gate is released.
@@ -80,6 +91,13 @@ export class BulkActionDispatcher {
         });
     }
 
+    dispatchDismissNotice(fileNames: string[]): void {
+        this._dispatch("dismiss_notice", fileNames, {
+            successMsg: Localization.Bulk.SUCCESS_DISMISSED_NOTICE,
+            partialMsg: Localization.Bulk.PARTIAL_DISMISSED_NOTICE
+        });
+    }
+
     async confirmAndDispatchDeleteLocal(fileNames: string[], selectedCount: number): Promise<void> {
         const skipCount = selectedCount - fileNames.length;
         const body = Localization.Modal.BULK_DELETE_LOCAL_MESSAGE(fileNames.length)
@@ -95,6 +113,27 @@ export class BulkActionDispatcher {
             this._dispatch("delete_local", fileNames, {
                 successMsg: Localization.Bulk.SUCCESS_DELETED_LOCAL,
                 partialMsg: Localization.Bulk.PARTIAL_DELETED_LOCAL
+            });
+        }
+    }
+
+    async confirmAndDispatchDeleteStaged(fileNames: string[], selectedCount: number): Promise<void> {
+        const skipCount = selectedCount - fileNames.length;
+        const count = fileNames.length;
+        const body = count === 1
+            ? Localization.Modal.DELETE_STAGED_MESSAGE_ONE(fileNames[0])
+            : Localization.Modal.DELETE_STAGED_MESSAGE_MANY(count) + this._buildPreviewSuffix(fileNames);
+        const confirmed = await this._confirmModalService.confirm({
+            title: Localization.Modal.DELETE_STAGED_TITLE(count),
+            body,
+            okBtn: Localization.Modal.DELETE_STAGED_OK(count),
+            okBtnClass: "btn btn-outline-danger",
+            skipCount: skipCount > 0 ? skipCount : undefined
+        });
+        if (confirmed) {
+            this._dispatch("delete_staged", fileNames, {
+                successMsg: Localization.Bulk.SUCCESS_DELETED_STAGED,
+                partialMsg: Localization.Bulk.PARTIAL_DELETED_STAGED
             });
         }
     }
@@ -175,7 +214,7 @@ export class BulkActionDispatcher {
             next: (result: BulkActionResult) => {
                 this._inProgress.set(false);
                 this._fileSelectionService.endOperation();
-                this._handleBulkResult(result, messages, options.quietOnConfirmationOnly ?? false);
+                this._handleBulkResult(action, result, messages, options.quietOnConfirmationOnly ?? false);
 
                 // Preserve selection on transient failures so the user can retry without
                 // re-selecting. BulkCommandService emits all failures through `next`
@@ -193,6 +232,7 @@ export class BulkActionDispatcher {
     }
 
     private _handleBulkResult(
+        action: BulkAction,
         result: BulkActionResult,
         messages: BulkActionMessages,
         quietOnConfirmationOnly: boolean
@@ -217,11 +257,60 @@ export class BulkActionDispatcher {
             if (quietOnConfirmationOnly && onlyNeedsConfirmation) {
                 return;
             }
+            const refusalText = action === "queue"
+                ? BulkActionDispatcher._queueRefusalText(result.response.summary, failures)
+                : null;
+            if (refusalText !== null) {
+                this._showNotification(Notification.Level.WARNING, refusalText);
+                return;
+            }
             this._showNotification(
                 Notification.Level.WARNING,
                 messages.partialMsg(result.response.summary.succeeded, result.response.summary.failed)
             );
         }
+    }
+
+    /**
+     * Fixed text for a queue whose failures all share one refusal reason; null
+     * when the generic partial text applies. Code and reason must agree on
+     * every failure:
+     *   - 409 with error_kind "collision": the collision texts;
+     *   - 409 with error_kind "busy": the busy texts;
+     *   - 503 with error_kind "staging_unavailable": the staging-folder text;
+     *   - 503 with no error_kind: the transfers-paused text.
+     * A bare 409, a reason with another code, an unknown reason and any mix of
+     * reasons select no special text. The server's error text is never shown.
+     */
+    private static _queueRefusalText(summary: BulkSummary, failures: BulkFileResult[]): string | null {
+        if (failures.length === 0) {
+            return null;
+        }
+        const all = (code: number, kind: string | undefined): boolean =>
+            failures.every(r => r.error_code === code && r.error_kind === kind);
+        if (all(ERROR_CODE_CONFLICT, ERROR_KIND_COLLISION)) {
+            if (summary.succeeded === 0) {
+                return summary.total === 1
+                    ? Localization.Bulk.COLLISION_NOT_QUEUED_ONE(failures[0].file)
+                    : Localization.Bulk.COLLISION_NOT_QUEUED_MANY(summary.failed);
+            }
+            return Localization.Bulk.COLLISION_PARTIAL_QUEUED(summary.succeeded, summary.failed);
+        }
+        if (all(ERROR_CODE_CONFLICT, ERROR_KIND_BUSY)) {
+            if (summary.succeeded === 0) {
+                return summary.total === 1
+                    ? Localization.Bulk.BUSY_NOT_QUEUED_ONE(failures[0].file)
+                    : Localization.Bulk.BUSY_NOT_QUEUED_MANY(summary.failed);
+            }
+            return Localization.Bulk.BUSY_PARTIAL_QUEUED(summary.succeeded, summary.failed);
+        }
+        if (all(ERROR_CODE_TRANSFERS_PAUSED, ERROR_KIND_STAGING_UNAVAILABLE)) {
+            return Localization.Bulk.STAGING_UNAVAILABLE_NOT_QUEUED;
+        }
+        if (all(ERROR_CODE_TRANSFERS_PAUSED, undefined)) {
+            return Localization.Bulk.TRANSFERS_PAUSED_NOT_QUEUED;
+        }
+        return null;
     }
 
     private _showNotification(level: Notification.Level, text: string): void {

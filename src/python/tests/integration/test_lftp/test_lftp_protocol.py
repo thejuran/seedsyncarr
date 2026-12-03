@@ -227,7 +227,7 @@ class TestLftpProtocol(unittest.TestCase):
     @pytest.mark.timeout(5)
     def test_queue_file(self):
         self.lftp.rate_limit = 10  # so jobs don't finish right away
-        self.lftp.queue("c", False)
+        self.lftp.queue("c", False, self.local_dir)
         while True:
             statuses = self.lftp.status()
             if len(statuses) > 0:
@@ -241,7 +241,7 @@ class TestLftpProtocol(unittest.TestCase):
     @pytest.mark.timeout(5)
     def test_queue_dir(self):
         self.lftp.rate_limit = 10  # so jobs don't finish right away
-        self.lftp.queue("a", True)
+        self.lftp.queue("a", True, self.local_dir)
         while True:
             statuses = self.lftp.status()
             if len(statuses) > 0:
@@ -252,10 +252,80 @@ class TestLftpProtocol(unittest.TestCase):
         self.assertEqual(LftpJobStatus.Type.MIRROR, statuses[0].type)
         self.assertEqual(LftpJobStatus.State.RUNNING, statuses[0].state)
 
+    def _wait_until_no_jobs(self):
+        while True:
+            statuses = self.lftp.status()
+            if statuses is not None and len(statuses) == 0:
+                return
+            time.sleep(0.01)
+
+    def _files_named(self, name: str):
+        found = []
+        for root, dirs, files in os.walk(self.local_dir):
+            if name in files or name in dirs:
+                found.append(os.path.join(root, name))
+        return found
+
+    @pytest.mark.timeout(15)
+    def test_queue_file_into_staging_dir(self):
+        staging_dir = os.path.join(self.local_dir, ".seedsyncarr-transferring", "abc")
+        os.makedirs(staging_dir)
+        self.lftp.rate_limit = 500  # listed on first status, done in a few seconds
+        self.lftp.queue("c", False, staging_dir)
+        while True:
+            statuses = self.lftp.status()
+            if len(statuses) > 0:
+                break
+            time.sleep(0.01)
+        self.assertEqual(1, len(statuses))
+        self.assertEqual("c", statuses[0].name)
+        self.assertEqual(LftpJobStatus.Type.PGET, statuses[0].type)
+
+        self._wait_until_no_jobs()
+        self.lftp.raise_pending_error()
+        self.assertTrue(os.path.isfile(os.path.join(staging_dir, "c")))
+        self.assertEqual(1234, os.path.getsize(os.path.join(staging_dir, "c")))
+        self.assertFalse(os.path.exists(os.path.join(self.local_dir, "c")))
+
+    @pytest.mark.timeout(15)
+    def test_queue_dir_into_staging_dir(self):
+        staging_dir = os.path.join(self.local_dir, ".seedsyncarr-transferring", "abc")
+        os.makedirs(staging_dir)
+        self.lftp.rate_limit = 100000  # listed on first status, done in a few seconds
+        self.lftp.queue("b", True, staging_dir)
+        while True:
+            statuses = self.lftp.status()
+            if len(statuses) > 0:
+                break
+            time.sleep(0.01)
+        self.assertEqual(1, len(statuses))
+        self.assertEqual("b", statuses[0].name)
+        self.assertEqual(LftpJobStatus.Type.MIRROR, statuses[0].type)
+
+        self._wait_until_no_jobs()
+        self.lftp.raise_pending_error()
+        self.assertTrue(os.path.isfile(os.path.join(staging_dir, "b", "bb")))
+        self.assertTrue(os.path.isfile(os.path.join(staging_dir, "b", "ba", "baa")))
+        self.assertTrue(os.path.isfile(os.path.join(staging_dir, "b", "ba", "bab")))
+        self.assertFalse(os.path.exists(os.path.join(self.local_dir, "b")))
+
+    @pytest.mark.timeout(10)
+    def test_queue_file_into_missing_dir_fails(self):
+        """pget needs its target folder to exist; a missing one fails the job
+        and nothing named like the item lands anywhere under the local folder"""
+        missing_dir = os.path.join(self.local_dir, ".seedsyncarr-transferring", "missing")
+        self.lftp.queue("c", False, missing_dir)
+        self._wait_until_no_jobs()
+        try:
+            self.lftp.raise_pending_error()
+        except LftpError:
+            pass  # the job's own failure; the file system check below is the contract
+        self.assertEqual([], self._files_named("c"))
+
     @pytest.mark.timeout(5)
     def test_queue_file_with_spaces(self):
         self.lftp.rate_limit = 10  # so jobs don't finish right away
-        self.lftp.queue("d d", False)
+        self.lftp.queue("d d", False, self.local_dir)
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
@@ -270,7 +340,7 @@ class TestLftpProtocol(unittest.TestCase):
     @pytest.mark.timeout(5)
     def test_queue_dir_with_spaces(self):
         self.lftp.rate_limit = 10  # so jobs don't finish right away
-        self.lftp.queue("e e", True)
+        self.lftp.queue("e e", True, self.local_dir)
         while True:
             statuses = self.lftp.status()
             if len(statuses) > 0:
@@ -284,7 +354,7 @@ class TestLftpProtocol(unittest.TestCase):
     @pytest.mark.timeout(5)
     def test_queue_file_with_unicode(self):
         self.lftp.rate_limit = 10  # so jobs don't finish right away
-        self.lftp.queue("üæÒ", False)
+        self.lftp.queue("üæÒ", False, self.local_dir)
         while True:
             statuses = self.lftp.status()
             if len(statuses) > 0:
@@ -298,7 +368,7 @@ class TestLftpProtocol(unittest.TestCase):
     @pytest.mark.timeout(5)
     def test_queue_dir_with_latin(self):
         self.lftp.rate_limit = 100  # so jobs don't finish right away
-        self.lftp.queue("latin", True)
+        self.lftp.queue("latin", True, self.local_dir)
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
@@ -321,7 +391,7 @@ class TestLftpProtocol(unittest.TestCase):
     @pytest.mark.timeout(5)
     def test_queue_dir_with_unicode(self):
         self.lftp.rate_limit = 10  # so jobs don't finish right away
-        self.lftp.queue("áßç", True)
+        self.lftp.queue("áßç", True, self.local_dir)
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
@@ -337,9 +407,9 @@ class TestLftpProtocol(unittest.TestCase):
     def test_queue_num_parallel_jobs(self):
         self.lftp.num_parallel_jobs = 2
         self.lftp.rate_limit = 10  # so jobs don't finish right away
-        self.lftp.queue("a", True)
-        self.lftp.queue("c", False)
-        self.lftp.queue("b", True)
+        self.lftp.queue("a", True, self.local_dir)
+        self.lftp.queue("c", False, self.local_dir)
+        self.lftp.queue("b", True, self.local_dir)
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
@@ -363,9 +433,9 @@ class TestLftpProtocol(unittest.TestCase):
     def test_kill_all(self):
         self.lftp.num_parallel_jobs = 2
         self.lftp.rate_limit = 10  # so jobs don't finish right away
-        self.lftp.queue("a", True)
-        self.lftp.queue("c", False)
-        self.lftp.queue("b", True)
+        self.lftp.queue("a", True, self.local_dir)
+        self.lftp.queue("c", False, self.local_dir)
+        self.lftp.queue("b", True, self.local_dir)
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
@@ -388,9 +458,9 @@ class TestLftpProtocol(unittest.TestCase):
     def test_kill_all_and_queue_again(self):
         self.lftp.num_parallel_jobs = 2
         self.lftp.rate_limit = 10  # so jobs don't finish right away
-        self.lftp.queue("a", True)
-        self.lftp.queue("c", False)
-        self.lftp.queue("b", True)
+        self.lftp.queue("a", True, self.local_dir)
+        self.lftp.queue("c", False, self.local_dir)
+        self.lftp.queue("b", True, self.local_dir)
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
@@ -406,7 +476,7 @@ class TestLftpProtocol(unittest.TestCase):
                 break
             time.sleep(0.01)
         self.assertEqual(0, len(statuses))
-        self.lftp.queue("b", True)
+        self.lftp.queue("b", True, self.local_dir)
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
@@ -422,8 +492,8 @@ class TestLftpProtocol(unittest.TestCase):
     def test_kill_queued_job(self):
         self.lftp.rate_limit = 10  # so jobs don't finish right away
         self.lftp.num_parallel_jobs = 1
-        self.lftp.queue("a", True)  # this job will run
-        self.lftp.queue("b", True)  # this job will queue
+        self.lftp.queue("a", True, self.local_dir)  # this job will run
+        self.lftp.queue("b", True, self.local_dir)  # this job will queue
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
@@ -449,7 +519,7 @@ class TestLftpProtocol(unittest.TestCase):
     @pytest.mark.timeout(5)
     def test_kill_running_job(self):
         self.lftp.rate_limit = 10  # so jobs don't finish right away
-        self.lftp.queue("a", True)
+        self.lftp.queue("a", True, self.local_dir)
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
@@ -471,7 +541,7 @@ class TestLftpProtocol(unittest.TestCase):
     @pytest.mark.timeout(5)
     def test_kill_missing_job(self):
         self.lftp.rate_limit = 10  # so jobs don't finish right away
-        self.lftp.queue("a", True)
+        self.lftp.queue("a", True, self.local_dir)
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
@@ -497,11 +567,11 @@ class TestLftpProtocol(unittest.TestCase):
         self.lftp.rate_limit = 10  # so jobs don't finish right away
         self.lftp.num_parallel_jobs = 2
         # 2 jobs running, 3 jobs queued
-        self.lftp.queue("a", True)  # running
-        self.lftp.queue("d d", False)  # running
-        self.lftp.queue("b", True)  # queued
-        self.lftp.queue("c", False)  # queued
-        self.lftp.queue("e e", True)  # queued
+        self.lftp.queue("a", True, self.local_dir)  # running
+        self.lftp.queue("d d", False, self.local_dir)  # running
+        self.lftp.queue("b", True, self.local_dir)  # queued
+        self.lftp.queue("c", False, self.local_dir)  # queued
+        self.lftp.queue("e e", True, self.local_dir)  # queued
 
         Q = LftpJobStatus.State.QUEUED
         R = LftpJobStatus.State.RUNNING
@@ -577,9 +647,9 @@ class TestLftpProtocol(unittest.TestCase):
         R = LftpJobStatus.State.RUNNING
 
         # add 3 jobs - a, dd, b
-        self.lftp.queue("a", True)
-        self.lftp.queue("d d", False)
-        self.lftp.queue("b", True)
+        self.lftp.queue("a", True, self.local_dir)
+        self.lftp.queue("d d", False, self.local_dir)
+        self.lftp.queue("b", True, self.local_dir)
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
@@ -615,9 +685,9 @@ class TestLftpProtocol(unittest.TestCase):
         self.assertEqual([R], [s.state for s in statuses])
 
         # add 3 jobs - c, ee, a
-        self.lftp.queue("c", False)
-        self.lftp.queue("e e", True)
-        self.lftp.queue("a", True)
+        self.lftp.queue("c", False, self.local_dir)
+        self.lftp.queue("e e", True, self.local_dir)
+        self.lftp.queue("a", True, self.local_dir)
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
@@ -665,7 +735,7 @@ class TestLftpProtocol(unittest.TestCase):
         """check that queueing a dir with PGET fails gracefully"""
         # passing dir as a file
         print("Queuing dir as a file")
-        self.lftp.queue("a", False)
+        self.lftp.queue("a", False, self.local_dir)
         # wait for command to fail
         while True:
             statuses = self.lftp.status()
@@ -685,7 +755,7 @@ class TestLftpProtocol(unittest.TestCase):
         """check that queueing a file with MIRROR fails gracefully"""
         # passing file as a dir
         print("Queuing file as a dir")
-        self.lftp.queue("c", True)
+        self.lftp.queue("c", True, self.local_dir)
         # wait for command to fail
         while True:
             statuses = self.lftp.status()
@@ -703,7 +773,7 @@ class TestLftpProtocol(unittest.TestCase):
     @pytest.mark.timeout(5)
     def test_queue_missing_file(self):
         """check that queueing non-existing file fails gracefully"""
-        self.lftp.queue("non-existing-file", False)
+        self.lftp.queue("non-existing-file", False, self.local_dir)
         # wait for command to fail
         while True:
             statuses = self.lftp.status()
@@ -722,7 +792,7 @@ class TestLftpProtocol(unittest.TestCase):
     def test_queue_missing_dir(self):
         """check that queueing non-existing directory fails gracefully"""
 
-        self.lftp.queue("non-existing-folder", True)
+        self.lftp.queue("non-existing-folder", True, self.local_dir)
         # wait for command to fail
         while True:
             statuses = self.lftp.status()

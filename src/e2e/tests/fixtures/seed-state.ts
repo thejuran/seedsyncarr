@@ -34,12 +34,16 @@ const ENDPOINT = {
 // DELETED seeds use local-delete only, so the file still exists remotely with
 // no local content — that state renders the "Skipped (remote)" badge, not the
 // plain "Deleted" badge (which requires the remote copy to be gone too).
+// HELD has no seed: the harness seeds only through lftp and commands and cannot place
+// a file in the container's downloads folder. Held rendering is covered by the Angular
+// unit tests (transfer-row.component.spec.ts, view-file.service.spec.ts).
 const LABEL = {
     DOWNLOADED:  'Synced',
     STOPPED:     'Failed',
     DELETED:     'Skipped (remote)',
     DOWNLOADING: 'Syncing',
     QUEUED:      'Queued',
+    HELD: 'Held',
 } as const;
 
 // Rate limit applied before the STOPPED seed loop to ensure lftp downloads

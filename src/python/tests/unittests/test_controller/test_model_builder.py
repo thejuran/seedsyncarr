@@ -1662,3 +1662,427 @@ class TestModelBuilder(unittest.TestCase):
         model = self.model_builder.build_model()
         self.assertEqual(["A"], sorted(model.get_file_names()))
         self.assertIsNone(model.get_file("A").hold_reason)
+
+
+class TestModelBuilderStaged(unittest.TestCase):
+    """
+    Staged data is a separate model input: it describes a transfer that lives in
+    the staging folder, and it must never make a row Downloaded, Deleted or
+    Extracted.
+    """
+
+    def setUp(self):
+        from controller import model_builder
+        self.mb = model_builder
+        self.model_builder = ModelBuilder()
+        self.model_builder.set_base_logger(logging.getLogger(TestModelBuilderStaged.__name__))
+
+    # -- helpers ---------------------------------------------------------------
+
+    @staticmethod
+    def _movie(size: int = 100) -> SystemFile:
+        return SystemFile("Movie.mkv", size, False)
+
+    @staticmethod
+    def _pack(e1: int = 60, e2: int = 40) -> SystemFile:
+        pack = SystemFile("Pack", e1 + e2, True)
+        pack.add_child(SystemFile("e1.mkv", e1, False))
+        pack.add_child(SystemFile("e2.mkv", e2, False))
+        return pack
+
+    def _entry(self, kind=None, is_dir=False, file=None, reason=None, stopped=False):
+        return self.mb.StagedInfo(
+            kind=self.mb.STAGED_KIND_RECORD if kind is None else kind,
+            is_dir=is_dir,
+            file=file,
+            reason=reason,
+            stopped=stopped,
+        )
+
+    @staticmethod
+    def _running_status(name: str = "Movie.mkv", is_dir: bool = False) -> LftpJobStatus:
+        job_type = LftpJobStatus.Type.MIRROR if is_dir else LftpJobStatus.Type.PGET
+        status = LftpJobStatus(0, job_type, LftpJobStatus.State.RUNNING, name, "")
+        status.total_transfer_state = LftpJobStatus.TransferState(30, 100, 30, 25, 3)
+        return status
+
+    @staticmethod
+    def _queued_status(name: str = "Movie.mkv") -> LftpJobStatus:
+        return LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.QUEUED, name, "")
+
+    def _build(self):
+        return self.model_builder.build_model()
+
+    # -- regression guard ------------------------------------------------------
+
+    def test_no_staged_entries_model_unchanged(self):
+        scenarios = [
+            # downloading
+            dict(remote=[self._movie()], local=[self._movie(30)],
+                 statuses=[self._running_status()], downloaded=None),
+            # downloaded
+            dict(remote=[self._movie(), self._pack()], local=[self._movie(), self._pack()],
+                 statuses=[], downloaded=None),
+            # deleted
+            dict(remote=[self._movie()], local=[], statuses=[],
+                 downloaded=["Movie.mkv"]),
+        ]
+        for scenario in scenarios:
+            models = []
+            for with_staged in (False, True):
+                builder = ModelBuilder()
+                builder.set_remote_files(scenario["remote"])
+                builder.set_local_files(scenario["local"])
+                builder.set_lftp_statuses(scenario["statuses"])
+                if scenario["downloaded"] is not None:
+                    builder.set_downloaded_files(BoundedOrderedSet(iterable=scenario["downloaded"]))
+                if with_staged:
+                    builder.set_staged({})
+                models.append(builder.build_model())
+            plain, staged = models
+            self.assertEqual(plain.get_file_names(), staged.get_file_names())
+            for name in plain.get_file_names():
+                self.assertEqual(plain.get_file(name), staged.get_file(name))
+
+    # -- running transfers -----------------------------------------------------
+
+    def test_running_transfer_sizes_from_staged(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_lftp_statuses([self._running_status()])
+        baseline = self._build().get_file("Movie.mkv")
+
+        self.model_builder.set_staged({"Movie.mkv": self._entry(file=self._movie(30))})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.DOWNLOADING, m.state)
+        self.assertEqual(30, m.local_size)
+        self.assertEqual(30, m.transferred_size)
+        self.assertEqual(30, m.staged_size)
+        self.assertIsNone(m.staged_reason)
+        self.assertEqual(baseline.downloading_speed, m.downloading_speed)
+        self.assertEqual(baseline.eta, m.eta)
+
+    def test_running_folder_children_from_staged(self):
+        self.model_builder.set_remote_files([self._pack()])
+        self.model_builder.set_lftp_statuses([self._running_status("Pack", is_dir=True)])
+        self.model_builder.set_staged({"Pack": self._entry(is_dir=True, file=self._pack(60, 10))})
+        m = self._build().get_file("Pack")
+        self.assertEqual(ModelFile.State.DOWNLOADING, m.state)
+        sizes = {child.name: child.local_size for child in m.get_children()}
+        self.assertEqual({"e1.mkv": 60, "e2.mkv": 10}, sizes)
+
+    def test_staged_ignores_downloads_copy(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_local_files([self._movie(100)])
+        self.model_builder.set_staged({"Movie.mkv": self._entry(file=self._movie(30))})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(30, m.local_size)
+        self.assertNotEqual(ModelFile.State.DOWNLOADED, m.state)
+
+    # -- complete or partial staged data without a job --------------------------
+
+    def test_staged_complete_is_not_downloaded(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_staged({"Movie.mkv": self._entry(file=self._movie(100))})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.DOWNLOADING, m.state)
+        self.assertIsNone(m.downloading_speed)
+
+    def test_staged_complete_folder_is_not_downloaded(self):
+        self.model_builder.set_remote_files([self._pack()])
+        self.model_builder.set_staged({"Pack": self._entry(is_dir=True, file=self._pack())})
+        m = self._build().get_file("Pack")
+        self.assertEqual(ModelFile.State.DOWNLOADING, m.state)
+
+    def test_staged_complete_stopped_is_default(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_staged({"Movie.mkv": self._entry(file=self._movie(100), stopped=True)})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.DEFAULT, m.state)
+        self.assertEqual(100, m.staged_size)
+
+    def test_staged_partial_is_default(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_staged({"Movie.mkv": self._entry(file=self._movie(30))})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.DEFAULT, m.state)
+        self.assertEqual(30, m.local_size)
+        self.assertEqual(30, m.staged_size)
+        self.assertIsNone(m.staged_reason)
+
+    def test_staged_never_deleted(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_downloaded_files(BoundedOrderedSet(iterable=["Movie.mkv"]))
+        self.model_builder.set_staged({"Movie.mkv": self._entry(file=self._movie(30))})
+        m = self._build().get_file("Movie.mkv")
+        self.assertNotEqual(ModelFile.State.DELETED, m.state)
+
+    def test_staged_never_extracted(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_extracted_files({"Movie.mkv"})
+        self.model_builder.set_staged({"Movie.mkv": self._entry(file=self._movie(100))})
+        m = self._build().get_file("Movie.mkv")
+        self.assertNotEqual(ModelFile.State.EXTRACTED, m.state)
+        self.assertNotEqual(ModelFile.State.DOWNLOADED, m.state)
+
+    # -- Held ------------------------------------------------------------------
+
+    def test_held_with_reason(self):
+        for reason in ("collision", "source_gone", "publish_failed",
+                       "staged_invalid", "safe_publish_unavailable"):
+            with self.subTest(reason=reason):
+                self.model_builder.clear()
+                self.model_builder.set_remote_files([self._movie()])
+                self.model_builder.set_staged(
+                    {"Movie.mkv": self._entry(file=self._movie(100), reason=reason)})
+                m = self._build().get_file("Movie.mkv")
+                self.assertEqual(ModelFile.State.HELD, m.state)
+                self.assertEqual(reason, m.staged_reason)
+                self.assertEqual(100, m.staged_size)
+
+    def test_held_not_applied_while_job_listed(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_lftp_statuses([self._queued_status()])
+        self.model_builder.set_staged(
+            {"Movie.mkv": self._entry(file=self._movie(30), reason="collision")})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.QUEUED, m.state)
+        self.assertIsNone(m.staged_reason)
+
+    def test_source_gone_root_stays_in_model(self):
+        staged = self._pack(60, 40)
+        self.model_builder.set_staged(
+            {"Pack": self._entry(is_dir=True, file=staged, reason="source_gone")})
+        model = self._build()
+        self.assertIn("Pack", model.get_file_names())
+        m = model.get_file("Pack")
+        self.assertEqual(ModelFile.State.HELD, m.state)
+        self.assertIsNone(m.remote_size)
+        self.assertEqual(staged.size, m.local_size)
+        self.assertEqual({"e1.mkv", "e2.mkv"}, {c.name for c in m.get_children()})
+
+    # -- pre-start collision marker -------------------------------------------
+
+    def test_prestart_collision_marker_on_default_row(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_local_files([self._movie(30)])
+        self.model_builder.set_staged({"Movie.mkv": self._entry(
+            kind=self.mb.STAGED_KIND_MARKER, reason="collision")})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.HELD, m.state)
+        self.assertEqual("collision", m.staged_reason)
+        self.assertIsNone(m.staged_size)
+        self.assertEqual(30, m.local_size)
+
+    def test_prestart_collision_marker_keeps_downloaded_row(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_local_files([self._movie(100)])
+        self.model_builder.set_staged({"Movie.mkv": self._entry(
+            kind=self.mb.STAGED_KIND_MARKER, reason="collision")})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.DOWNLOADED, m.state)
+        self.assertIsNone(m.staged_reason)
+
+    # -- unverified notice -----------------------------------------------------
+
+    def _notice(self, is_dir=False):
+        return self._entry(kind=self.mb.STAGED_KIND_NOTICE, is_dir=is_dir, reason="unverified")
+
+    def test_unverified_notice_row(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_local_files([self._movie(40)])
+        self.model_builder.set_staged({"Movie.mkv": self._notice()})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.HELD, m.state)
+        self.assertEqual("unverified", m.staged_reason)
+        self.assertIsNone(m.staged_size)
+        self.assertEqual(40, m.local_size)
+
+    def test_unverified_full_size_copy_is_held(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_local_files([self._movie(100)])
+        self.model_builder.set_staged({"Movie.mkv": self._notice()})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.HELD, m.state)
+        self.assertEqual("unverified", m.staged_reason)
+
+    def test_unverified_larger_copy_is_held(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_local_files([self._movie(150)])
+        self.model_builder.set_staged({"Movie.mkv": self._notice()})
+        self.assertEqual(ModelFile.State.HELD, self._build().get_file("Movie.mkv").state)
+
+    def test_unverified_full_size_folder_is_held(self):
+        self.model_builder.set_remote_files([self._pack()])
+        self.model_builder.set_local_files([self._pack()])
+        self.model_builder.set_staged({"Pack": self._notice(is_dir=True)})
+        self.assertEqual(ModelFile.State.HELD, self._build().get_file("Pack").state)
+
+    def test_unverified_in_downloaded_set_is_held(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_local_files([self._movie(100)])
+        self.model_builder.set_downloaded_files(BoundedOrderedSet(iterable=["Movie.mkv"]))
+        self.model_builder.set_staged({"Movie.mkv": self._notice()})
+        self.assertEqual(ModelFile.State.HELD, self._build().get_file("Movie.mkv").state)
+
+    def test_unverified_in_extracted_set_is_held(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_local_files([self._movie(100)])
+        self.model_builder.set_extracted_files({"Movie.mkv"})
+        self.model_builder.set_staged({"Movie.mkv": self._notice()})
+        self.assertEqual(ModelFile.State.HELD, self._build().get_file("Movie.mkv").state)
+
+    def test_unverified_copy_gone_stays_held(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_downloaded_files(BoundedOrderedSet(iterable=["Movie.mkv"]))
+        self.model_builder.set_staged({"Movie.mkv": self._notice()})
+        self.assertEqual(ModelFile.State.HELD, self._build().get_file("Movie.mkv").state)
+
+    def test_unverified_not_applied_while_job_listed(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_lftp_statuses([self._queued_status()])
+        self.model_builder.set_staged({"Movie.mkv": self._notice()})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.QUEUED, m.state)
+        self.assertIsNone(m.staged_reason)
+
+    def test_notice_only_root_without_any_source(self):
+        self.model_builder.set_staged({"Gone": self._notice(is_dir=True)})
+        model = self._build()
+        self.assertIn("Gone", model.get_file_names())
+        m = model.get_file("Gone")
+        self.assertTrue(m.is_dir)
+        self.assertEqual(ModelFile.State.HELD, m.state)
+
+    # -- record without a staged snapshot --------------------------------------
+
+    def test_record_without_snapshot_ignores_downloads_copy(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_local_files([self._movie(100)])
+        self.model_builder.set_downloaded_files(BoundedOrderedSet(iterable=["Movie.mkv"]))
+        self.model_builder.set_staged({"Movie.mkv": self._entry()})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.DEFAULT, m.state)
+        self.assertIsNone(m.local_size)
+        self.assertIsNone(m.staged_size)
+
+    def test_record_without_snapshot_with_reason_is_held(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_local_files([self._movie(100)])
+        self.model_builder.set_downloaded_files(BoundedOrderedSet(iterable=["Movie.mkv"]))
+        self.model_builder.set_staged({"Movie.mkv": self._entry(reason="collision")})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.HELD, m.state)
+        self.assertIsNone(m.local_size)
+
+    def test_record_without_snapshot_never_deleted_or_extracted(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_downloaded_files(BoundedOrderedSet(iterable=["Movie.mkv"]))
+        self.model_builder.set_extracted_files({"Movie.mkv"})
+        self.model_builder.set_staged({"Movie.mkv": self._entry()})
+        m = self._build().get_file("Movie.mkv")
+        self.assertNotIn(m.state, (ModelFile.State.DELETED, ModelFile.State.EXTRACTED,
+                                   ModelFile.State.DOWNLOADED))
+
+    # -- bridge ----------------------------------------------------------------
+
+    def test_bridge_is_syncing_with_partial_snapshot(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_local_files([self._movie(100)])
+        self.model_builder.set_staged({"Movie.mkv": self._entry(
+            kind=self.mb.STAGED_KIND_BRIDGE, file=self._movie(30))})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.DOWNLOADING, m.state)
+        self.assertEqual(30, m.local_size)
+
+    def test_bridge_is_syncing_without_snapshot(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_local_files([self._movie(100)])
+        self.model_builder.set_staged({"Movie.mkv": self._entry(kind=self.mb.STAGED_KIND_BRIDGE)})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.DOWNLOADING, m.state)
+        self.assertIsNone(m.local_size)
+
+    # -- flags -----------------------------------------------------------------
+
+    def _flags_for(self, entry):
+        self.model_builder.clear()
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_staged({} if entry is None else {"Movie.mkv": entry})
+        return self._build().get_file("Movie.mkv")
+
+    def test_staged_stopped_flag(self):
+        self.assertIs(True, self._flags_for(self._entry(file=self._movie(30), stopped=True)).staged_stopped)
+        self.assertIs(False, self._flags_for(self._entry(file=self._movie(30), stopped=False)).staged_stopped)
+        for kind in (self.mb.STAGED_KIND_MARKER, self.mb.STAGED_KIND_NOTICE, self.mb.STAGED_KIND_BRIDGE):
+            with self.subTest(kind=kind):
+                m = self._flags_for(self._entry(kind=kind, reason="collision", stopped=True))
+                self.assertIsNone(m.staged_stopped)
+        self.assertIsNone(self._flags_for(None).staged_stopped)
+
+    def test_has_staged_copy_flag(self):
+        self.assertTrue(self._flags_for(self._entry(file=self._movie(30))).has_staged_copy)
+        m = self._flags_for(self._entry())
+        self.assertTrue(m.has_staged_copy)
+        self.assertIsNone(m.staged_size)
+        m = self._flags_for(self._entry(reason="source_gone"))
+        self.assertEqual(ModelFile.State.HELD, m.state)
+        self.assertTrue(m.has_staged_copy)
+        for kind in (self.mb.STAGED_KIND_MARKER, self.mb.STAGED_KIND_NOTICE, self.mb.STAGED_KIND_BRIDGE):
+            with self.subTest(kind=kind):
+                m = self._flags_for(self._entry(kind=kind, reason="collision"))
+                self.assertFalse(m.has_staged_copy)
+        self.assertFalse(self._flags_for(None).has_staged_copy)
+
+    # -- setter contract -------------------------------------------------------
+
+    def test_unknown_kind_refused(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.set_staged({"Movie.mkv": self._entry(file=self._movie(30))})
+        with self.assertRaises(ValueError):
+            self.model_builder.set_staged({"Movie.mkv": self._entry(kind="x")})
+        m = self._build().get_file("Movie.mkv")
+        self.assertEqual(30, m.staged_size)
+        self.assertTrue(m.has_staged_copy)
+
+    def test_completion_gate_hold_reason_only_on_default(self):
+        self.model_builder.set_remote_files([self._movie(), self._pack()])
+        self.model_builder.set_hold_reasons({"Movie.mkv": "still_downloading", "Pack": "still_downloading"})
+        self.model_builder.set_staged({
+            "Movie.mkv": self._entry(file=self._movie(100), reason="collision"),
+            "Pack": self._entry(is_dir=True, file=self._pack(30, 0)),
+        })
+        model = self._build()
+        held = model.get_file("Movie.mkv")
+        self.assertEqual(ModelFile.State.HELD, held.state)
+        self.assertIsNone(held.hold_reason)
+        partial = model.get_file("Pack")
+        self.assertEqual(ModelFile.State.DEFAULT, partial.state)
+        self.assertEqual("still_downloading", partial.hold_reason)
+
+    def test_set_staged_invalidates_cache(self):
+        self.model_builder.set_remote_files([self._movie()])
+        self.model_builder.build_model()
+        self.assertFalse(self.model_builder.has_changes())
+
+        self.model_builder.set_staged({"Movie.mkv": self._entry(file=self._movie(30))})
+        self.assertTrue(self.model_builder.has_changes())
+        self.model_builder.build_model()
+
+        self.model_builder.set_staged({"Movie.mkv": self._entry(file=self._movie(30))})
+        self.assertFalse(self.model_builder.has_changes())
+
+        self.model_builder.set_staged({"Movie.mkv": self._entry(file=self._movie(40))})
+        self.assertTrue(self.model_builder.has_changes())
+        self.model_builder.build_model()
+
+        self.model_builder.set_staged({})
+        self.assertTrue(self.model_builder.has_changes())
+
+    def test_clear_resets_staged(self):
+        self.model_builder.set_staged({"Movie.mkv": self._entry(file=self._movie(30))})
+        self.model_builder.clear()
+        self.model_builder.set_remote_files([self._movie()])
+        m = self._build().get_file("Movie.mkv")
+        self.assertIsNone(m.staged_size)
+        self.assertFalse(m.has_staged_copy)
+        self.assertIsNone(m.local_size)

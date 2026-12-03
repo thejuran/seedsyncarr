@@ -205,6 +205,8 @@ class TestCheckWebhookImportsSanitization(unittest.TestCase):
         # Post-transfer grace-window state (122-13, WR-02)
         c._Controller__last_transferring_at = {}
         c._Controller__persist_callback = None
+        # Fresh-claim times handed to the webhook pass (D-16)
+        c._Controller__fresh_claim_at = {}
 
         return c
 
@@ -277,6 +279,9 @@ class TestProcessCommandsSanitization(unittest.TestCase):
         c._Controller__command_queue = Queue()
         c._Controller__model = MagicMock()
         c._Controller__model_lock = Lock()
+        c._Controller__ownership = MagicMock()
+        c._Controller__ownership.pop_fresh_claims.return_value = {}
+        c._Controller__fresh_claim_at = {}
 
         return c
 
@@ -360,6 +365,8 @@ class TestAutoDeleteLogSanitization(unittest.TestCase):
         c._Controller__auto_delete_lock = threading.Lock()
         c._Controller__pending_auto_deletes = {}
         c._Controller__auto_delete_rearms = {}
+        c._Controller__auto_delete_extraction_waiters = {}
+        c._Controller__auto_delete_extraction_seen = set()
         c._Controller__auto_delete_epochs = collections.defaultdict(int)
         c._Controller__shutdown_event = threading.Event()
         c._Controller__started = True
@@ -368,7 +375,15 @@ class TestAutoDeleteLogSanitization(unittest.TestCase):
         c._Controller__model = MagicMock()
         c._Controller__model_lock = threading.Lock()
         c._Controller__persist = MagicMock()
+        # The delete path is incidental here (direct schedule, feature-disabled
+        # skip, exit cancel): give the persist's ownership reads real answers
+        # (no record anywhere) instead of truthy MagicMocks.
+        c._Controller__persist.ownership_states.return_value = {}
+        c._Controller__persist.ownership_id.return_value = None
+        c._Controller__persist.ownership_get.return_value = None
+        c._Controller__persist.legacy_upgrade = False
         c._Controller__file_op_manager = MagicMock()
+        c._Controller__file_op_manager.is_extraction_pending.return_value = False
 
         # managers needed by exit()
         c._Controller__lftp_manager = MagicMock()
