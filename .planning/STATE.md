@@ -3,8 +3,8 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: "Phase 131.1 PR #160 CI green at 84efb584; owner ruled SA-01/SA-02 fix (D-58/D-59), SA-04 and inode limit accepted (D-60/D-61); gap planning next"
-stopped_at: "Owner rulings recorded (D-58..D-62); next /bm:plan-phase 131.1 --gaps for SA-01 (preserve post-transfer verification) and SA-02 (no symlink following) plus inode deployment note; then gap-fix CI and NAS walkthrough checks before the 1.8.2 tag"
-last_updated: "2026-12-03T00:37:34.000Z"
+stopped_at: "PAUSED mid-revision (planner hit model limit): gap plans 131.1-35..39 written (5b452f35); SA gap round 1 reviews found 1 checker blocker + 2 Codex HIGH on plan 36; owner ruled D-63..D-66; revision of plans 36-38 partly applied (uncommitted), plan 39 not yet revised; resume the planner revision, then re-run plan checker + Codex"
+last_updated: "2026-12-03T02:39:33.000Z"
 last_activity: 2026-12-02
 progress:
   total_phases: 6
