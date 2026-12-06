@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 37/39 plans executed
+**Plans:** 38/39 plans executed
 
 Plans:
 **Wave 1**
@@ -278,7 +278,7 @@ Plans:
 
 **Wave 23** *(gap closure; blocked on Wave 22 completion)*
 
-- [ ] 131.1-38-PLAN.md — D-61 and D-60: a plain-language warning when the staging folder changes identity during a scan; deployment note on stable file identities (CIFS with noserverino, some FUSE filesystems); SECURITY.md, configuration notes and draft release notes brought in line with D-58 and D-59, with D-63, D-64, D-67 and the behaviour accepted under D-68; the Held label reworded (D-65); SA-04 recorded as accepted
+- [x] 131.1-38-PLAN.md — D-61 and D-60: a plain-language warning when the staging folder changes identity during a scan; deployment note on stable file identities (CIFS with noserverino, some FUSE filesystems); SECURITY.md, configuration notes and draft release notes brought in line with D-58 and D-59, with D-63, D-64, D-67 and the behaviour accepted under D-68; the Held label reworded (D-65); SA-04 recorded as accepted
 
 **Wave 24** *(gap closure; blocked on Wave 23 completion)*
 
