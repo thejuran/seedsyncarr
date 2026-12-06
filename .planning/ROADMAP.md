@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 34/39 plans executed (131.1-35 to 131.1-39 are gap closure for owner decisions D-58 to D-62, planned 2026-12-02, not yet executed)
+**Plans:** 34/39 plans executed (131.1-35 to 131.1-39 are gap closure for owner decisions D-58 to D-62, planned 2026-12-02 and revised in two plan-review rounds with owner rulings D-63 to D-68 (2026-12-02 and 2026-12-06), not yet executed)
 
 Plans:
 **Wave 1**
@@ -274,15 +274,15 @@ Plans:
 
 **Wave 22** *(gap closure; blocked on Wave 21 completion)*
 
-- [ ] 131.1-36-PLAN.md — D-58, second part (first review SA-01): a release that matched a fresh seedbox listing is still moved when its seedbox copy is gone, only while its staged files are exactly the checked ones and with the same durable save and no-replace move; a release that was never checked is held as before
+- [ ] 131.1-36-PLAN.md — D-58, second part (first review SA-01): a release that matched a fresh seedbox listing is still moved when its seedbox copy is gone, only while its staged files are exactly the checked ones and with the same durable save and no-replace move; a release that was never checked is held as before; a later listing that shows less keeps the check, one that shows more (or has more entries than can be verified) removes it for good (D-63, D-67); the check is saved durably with retry, and a removal that could not be saved at all followed by a restart is accepted as documented behaviour (D-68)
 
 **Wave 23** *(gap closure; blocked on Wave 22 completion)*
 
-- [ ] 131.1-38-PLAN.md — D-61 and D-60: a plain-language warning when the staging folder changes identity during a scan; deployment note on stable file identities (CIFS with noserverino, some FUSE filesystems); SECURITY.md, configuration notes and draft release notes brought in line with D-58 and D-59; SA-04 recorded as accepted
+- [ ] 131.1-38-PLAN.md — D-61 and D-60: a plain-language warning when the staging folder changes identity during a scan; deployment note on stable file identities (CIFS with noserverino, some FUSE filesystems); SECURITY.md, configuration notes and draft release notes brought in line with D-58 and D-59, with D-63, D-64, D-67 and the behaviour accepted under D-68; the Held label reworded (D-65); SA-04 recorded as accepted
 
 **Wave 24** *(gap closure; blocked on Wave 23 completion)*
 
-- [ ] 131.1-39-PLAN.md — Gate for plans 131.1-35 to 131.1-38: mutation checks M48 to M67, the full local suite and ruff on their result, the validation record, UAT items 8 and 9 and a new item for the gap-fix CI run (D-62)
+- [ ] 131.1-39-PLAN.md — Gate for plans 131.1-35 to 131.1-38: mutation checks M48 to M81, the full local suite and ruff on their result, the validation record, UAT items 8 and 9 and a new item for the gap-fix CI run (D-62)
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
