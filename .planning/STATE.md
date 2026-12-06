@@ -3,9 +3,9 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: executing
-stopped_at: "Phase 131.1 re-verified after WR-01 gap closure (plans 40-41): human_needed, 92/92 must-haves, no gaps; waiting on Linux PR CI (UAT item 10), owner rulings (UAT items 11-13) and NAS walkthrough items 4-7"
-last_updated: "2026-12-06T22:22:30.000Z"
-last_activity: 2026-12-06 -- Re-verified Phase 131.1 (human_needed, no gaps)
+stopped_at: "Phase 131.1 re-verified (human_needed, no gaps); Linux PR CI passed at ccbbe35b (UAT item 10); waiting on owner rulings (UAT items 11-13) and NAS walkthrough items 4-7"
+last_updated: "2026-12-06T22:58:42Z.000Z"
+last_activity: 2026-12-06 -- PR CI passed at ccbbe35b (e2e seed timeout fixed)
 progress:
   total_phases: 6
   completed_phases: 1
