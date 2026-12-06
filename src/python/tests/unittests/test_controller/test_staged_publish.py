@@ -2334,6 +2334,252 @@ class TestVerifiedSourceGone(_CheckCase):
         self.assertTrue(os.path.isfile(self._staged(rid, self.PACK, "Season 1", "e2.mkv")))
 
 
+class TestCheckIsSavedDurably(_CheckCase):
+    """
+    A kept or removed check is saved with the durable save, the answer is
+    used, and a failed save is tried again on every later full check until
+    it succeeds (Codex HIGH 2). What a restart finds depends on what reached
+    the disk; each test that restarts says which restart it models.
+    """
+
+    def _with_collision(self, name=None, is_dir=False):
+        name = name or self.FILE
+        rid = self._seed(name, is_dir)
+        with open(self._dl(name), "wb") as f:
+            f.write(b"d" * 7)
+        return rid
+
+    def _no_saved_check(self, saver, name=None):
+        for saved in saver.saved:
+            self.assertIsNone(self._verified_in(saved, name or self.FILE))
+
+    def test_failed_write_of_a_kept_check_is_retried_until_it_is_saved(self):
+        self._with_collision()
+        self.strict.fail_on = {1}
+        self.assertEqual(staged_publish.HELD, self._publish_twice(self.FILE, self._file_ev()))
+        self.assertEqual("collision", self.own.held_reason(self.FILE))
+        self.assertTrue(self.own.has_verification(self.FILE))
+        self._no_saved_check(self.strict)
+        self.assertEqual(staged_publish.HELD, self.pub.try_publish(self.FILE, self._file_ev()))
+        self.assertIsNotNone(self._verified_in(self.strict.saved[-1], self.FILE))
+        strict_n = self.strict.n
+        for _ in range(3):
+            self.pub.try_publish(self.FILE, self._file_ev())
+        self.assertEqual(strict_n, self.strict.n)
+
+    def test_failed_folder_sync_of_a_kept_check_is_retried(self):
+        """
+        Models a process restart, which reads the replaced state file. After
+        a power loss before the retry the older file may be back, which is
+        the safe direction for a kept check (F4).
+        """
+        path = self._state_file()
+        self._with_collision()
+        with patch.object(_COMMON_PERSIST, "_fsync_directory", self._failing_on({1}, _REAL_FSYNC_DIRECTORY)):
+            self.assertEqual(staged_publish.HELD, self._publish_twice(self.FILE, self._file_ev()))
+            self.assertTrue(self.own.has_verification(self.FILE))
+            # The file was replaced before the folder sync failed.
+            self.assertIsNotNone(self._verified_in(self._state_text(path), self.FILE))
+            self.assertEqual([], self.strict.saved)
+            attempts = self.durable_attempts
+            self.assertEqual(staged_publish.HELD, self.pub.try_publish(self.FILE, self._file_ev()))
+            self.assertEqual(attempts + 1, self.durable_attempts)
+            self.assertEqual(1, len(self.strict.saved))
+            for _ in range(3):
+                self.pub.try_publish(self.FILE, self._file_ev())
+            self.assertEqual(attempts + 1, self.durable_attempts)
+        self._restart_from(self._state_text(path))
+        os.remove(self._dl(self.FILE))
+        self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(self.FILE, self._gone()))
+
+    def test_failed_folder_sync_of_a_removed_check_then_a_process_restart_has_no_check(self):
+        """
+        Models a process restart after a failed folder sync: the replaced
+        state file is read. A power loss in that window may bring the older
+        file back, which is the case accepted under D-68 (F5b).
+        """
+        path = self._state_file()
+        self._checked_but_held(self.FILE, False)
+        with patch.object(_COMMON_PERSIST, "_fsync_directory", self._failing_on({1}, _REAL_FSYNC_DIRECTORY)):
+            self.pub.try_publish(self.FILE, self._evidence({self.FILE: 12}))
+        self.assertFalse(self.own.has_verification(self.FILE))
+        self.assertIsNone(self._verified_in(self._state_text(path), self.FILE))
+        self._restart_from(self._state_text(path))
+        self.assertFalse(self.own.has_verification(self.FILE))
+        os.remove(self._dl(self.FILE))
+        outcomes = [self.pub.try_publish(self.FILE, self._gone()) for _ in range(3)]
+        self._assert_never_published(outcomes, self.FILE)
+
+    def test_failed_write_of_a_removed_check_is_retried_until_it_is_saved(self):
+        """Models a process restart from the last successful durable save."""
+        self._checked_but_held(self.FILE, False)
+        self.strict.fail_on = {self.strict.n + 1}
+        self.pub.try_publish(self.FILE, self._evidence({self.FILE: 12}))
+        self.assertFalse(self.own.has_verification(self.FILE))
+        self.assertIsNotNone(self._verified_in(self.strict.saved[-1], self.FILE))
+        self.pub.try_publish(self.FILE, self._evidence({self.FILE: 12}))
+        self.assertIsNone(self._verified_in(self.strict.saved[-1], self.FILE))
+        strict_n = self.strict.n
+        for _ in range(3):
+            self.pub.try_publish(self.FILE, self._evidence({self.FILE: 12}))
+        self.assertEqual(strict_n, self.strict.n)
+        self._restart_from(self.strict.saved[-1])
+        os.remove(self._dl(self.FILE))
+        outcomes = [self.pub.try_publish(self.FILE, self._gone()) for _ in range(3)]
+        self._assert_never_published(outcomes, self.FILE)
+
+    def test_failed_write_of_a_check_removed_by_an_over_limit_listing_is_retried(self):
+        self._checked_but_held(self.PACK, True)
+        self.strict.fail_on = {self.strict.n + 1}
+        outcome = self.pub.try_publish(self.PACK, self._evidence(None, too_many=True))
+        self.assertEqual(staged_publish.HELD, outcome)
+        self.assertEqual("staged_invalid", self.own.held_reason(self.PACK))
+        self.assertFalse(self.own.has_verification(self.PACK))
+        self.assertIsNotNone(self._verified_in(self.strict.saved[-1], self.PACK))
+        self.pub.try_publish(self.PACK, self._evidence(None, too_many=True))
+        self.assertIsNone(self._verified_in(self.strict.saved[-1], self.PACK))
+        strict_n = self.strict.n
+        for _ in range(3):
+            self.pub.try_publish(self.PACK, self._evidence(None, too_many=True))
+        self.assertEqual(strict_n, self.strict.n)
+
+    def test_restart_before_a_failed_save_of_a_kept_check_was_retried_falls_back_to_held(self):
+        """
+        The safe direction. The fallback to Held needs both saves to fail:
+        the durable save, and the best-effort ordinary save that follows a
+        failed durable one. Models a restart, by process restart or power
+        loss, with the older state file on disk.
+        """
+        self._with_collision()
+        before = self.persist.to_str()
+        self.assertIsNone(self._verified_in(before, self.FILE))
+        self._fail_both_saves()
+        self.assertEqual(staged_publish.HELD, self._publish_twice(self.FILE, self._file_ev()))
+        self.assertEqual("collision", self.own.held_reason(self.FILE))
+        self.assertTrue(self.own.has_verification(self.FILE))
+        self.assertEqual([], self.strict.saved)
+        self.assertEqual([], self.ordinary.saved)
+        self._restart_from(before)
+        self.assertFalse(self.own.has_verification(self.FILE))
+        os.remove(self._dl(self.FILE))
+        outcomes = [self.pub.try_publish(self.FILE, self._gone()) for _ in range(3)]
+        self._assert_never_published(outcomes, self.FILE)
+        self.assertEqual(staged_publish.HELD, outcomes[-1])
+        self.assertEqual("source_gone", self.own.held_reason(self.FILE))
+
+    def test_restart_after_only_the_durable_save_of_a_kept_check_failed_still_has_the_check(self):
+        """
+        Models a process restart after the best-effort ordinary save wrote
+        the check; the comparison it records really happened.
+        """
+        self._with_collision()
+        self.strict.fail_on = {1}
+        self.assertEqual(staged_publish.HELD, self._publish_twice(self.FILE, self._file_ev()))
+        self._no_saved_check(self.strict)
+        self.assertIsNotNone(self._verified_in(self.ordinary.saved[-1], self.FILE))
+        self._restart_from(self.ordinary.saved[-1])
+        self.assertTrue(self.own.has_verification(self.FILE))
+        os.remove(self._dl(self.FILE))
+        self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(self.FILE, self._gone()))
+
+    def _removal_not_saved_then_restarted(self):
+        self._checked_but_held(self.FILE, False)
+        before = self.persist.to_str()
+        self.assertIsNotNone(self._verified_in(before, self.FILE))
+        strict_saved, ordinary_saved = len(self.strict.saved), len(self.ordinary.saved)
+        self._fail_both_saves()
+        self.pub.try_publish(self.FILE, self._evidence({self.FILE: 12}))
+        self.assertFalse(self.own.has_verification(self.FILE))
+        self.assertEqual((strict_saved, ordinary_saved), (len(self.strict.saved), len(self.ordinary.saved)))
+        self._restart_from(before)
+        self.assertTrue(self.own.has_verification(self.FILE))
+
+    def test_restart_before_a_failed_removal_was_saved_brings_the_check_back(self):
+        """
+        Accepted behaviour (owner decision D-68, plan 131.1-36): a check whose
+        removal could be saved neither durably nor by the ordinary save is
+        back after a restart that comes before a later save succeeds. It is
+        removed again on the next full check that sees more than staging.
+        Models a restart, by process restart or power loss, with the older
+        state file on disk. If this test fails because the check is not
+        back, the behaviour changed: change this test, F5b and the records
+        that name D-68.
+        """
+        self._removal_not_saved_then_restarted()
+        self._publish_twice(self.FILE, self._evidence({self.FILE: 12}))
+        self.assertFalse(self.own.has_verification(self.FILE))
+        self.assertIsNone(self._verified_in(self.strict.saved[-1], self.FILE))
+
+    def test_after_a_failed_removal_and_a_restart_a_gone_seedbox_copy_is_published_from_the_old_check(self):
+        """
+        Accepted behaviour (owner decision D-68): after a removal that could
+        not be saved at all and a restart, a seedbox copy that is gone before
+        a listing shows more again lets the release be published from the
+        staged copy the old check covered. It needs failing disk writes, a
+        restart and that order of events. Recorded so that it is a known
+        outcome. Not closed with a write-ahead protocol in 1.8.2. Models a
+        restart, by process restart or power loss, with the older state file
+        on disk.
+        """
+        self._removal_not_saved_then_restarted()
+        os.remove(self._dl(self.FILE))
+        self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(self.FILE, self._gone()))
+        with open(self._dl(self.FILE), "rb") as f:
+            self.assertEqual(b"m" * 10, f.read())
+
+    def test_restart_after_only_the_durable_save_of_a_removal_failed_has_no_check(self):
+        """
+        D-68 needs both saves to fail: when only the durable save fails, the
+        best-effort ordinary save writes the removal. Models a process
+        restart that reads it.
+        """
+        self._checked_but_held(self.FILE, False)
+        self.strict.fail_on = {self.strict.n + 1}
+        self.pub.try_publish(self.FILE, self._evidence({self.FILE: 12}))
+        self.assertEqual("collision", self.own.held_reason(self.FILE))
+        self.assertIsNone(self._verified_in(self.ordinary.saved[-1], self.FILE))
+        self._restart_from(self.ordinary.saved[-1])
+        self.assertFalse(self.own.has_verification(self.FILE))
+        os.remove(self._dl(self.FILE))
+        outcomes = [self.pub.try_publish(self.FILE, self._gone()) for _ in range(3)]
+        self._assert_never_published(outcomes, self.FILE)
+
+    def test_no_durable_save_is_configured(self):
+        self._build(strict=False)
+        self.assertTrue(self.pub.probe())
+        self._with_collision()
+        self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._file_ev()))
+        self.assertEqual(staged_publish.HELD, self.pub.try_publish(self.FILE, self._file_ev()))
+        self.assertEqual("collision", self.own.held_reason(self.FILE))
+        self.assertTrue(self.own.has_verification(self.FILE))
+        for _ in range(3):
+            self.assertEqual(staged_publish.HELD, self.pub.try_publish(self.FILE, self._file_ev()))
+            self.assertEqual("collision", self.own.held_reason(self.FILE))
+            self.assertTrue(self.own.has_verification(self.FILE))
+
+    def test_a_failed_save_of_a_check_is_not_retried_while_the_staging_root_is_missing(self):
+        self._with_collision()
+        self.strict.fail_on = {1}
+        self.assertEqual(staged_publish.HELD, self._publish_twice(self.FILE, self._file_ev()))
+        self.assertTrue(self.own.has_verification(self.FILE))
+        self._no_saved_check(self.strict)
+        strict_n, ordinary_n = self.strict.n, self.ordinary.n
+        root = self._staging_root()
+        os.rename(root, root + "-aside")
+        try:
+            for _ in range(2):
+                self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._file_ev()))
+                self.assertEqual((strict_n, ordinary_n), (self.strict.n, self.ordinary.n))
+        finally:
+            os.rename(root + "-aside", root)
+        self.pub.try_publish(self.FILE, self._evidence(None, too_many=True, remote_ok=False))
+        self.assertEqual(strict_n, self.strict.n)
+        self.assertEqual(staged_publish.HELD, self.pub.try_publish(self.FILE, self._file_ev()))
+        self.assertEqual("collision", self.own.held_reason(self.FILE))
+        self.assertEqual(strict_n + 1, self.strict.n)
+        self.assertIsNotNone(self._verified_in(self.strict.saved[-1], self.FILE))
+
+
 class TestStagedPublisherCrashRecovery(_PublisherCase):
     """
     Startup recovery and in-run resolution of pending publications (STAGE-03, D-36, D-39, D-51, D-53).
@@ -3274,6 +3520,78 @@ class TestStagedPublisherCrashRecovery(_PublisherCase):
         self.assertFalse(record["complete"])
         token.release()
         self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._file_ev()))
+
+    # A saved post-transfer check across a restart (D-58)
+
+    def _checked_then_restarted(self, name, is_dir):
+        """
+        A complete release matched by a fresh listing and held for a
+        collision, then a process restart from the last ordinary save;
+        returns the record id.
+        """
+        rid = self._seed_release(name, is_dir)
+        with open(self._dl(name), "wb") as f:
+            f.write(b"d" * 7)
+        self.assertEqual(staged_publish.HELD, self._publish_twice(name, self._ev_for(name, is_dir)))
+        self.assertEqual("collision", self.own.held_reason(name))
+        self.assertTrue(self.own.has_verification(name), "no check was kept")
+        self.assertTrue(self.strict.saved, "the check was not saved durably")
+        self.assertIsNotNone(self._saved_record(self.strict.saved[-1], name).get("verified"))
+        saved = self.ordinary.saved[-1]
+        self._restart(saved)
+        return rid
+
+    def test_checked_release_is_published_after_a_restart_when_the_seedbox_copy_is_gone(self):
+        """Models a process restart from the saved state file."""
+        for name, is_dir in (("RestartFile.mkv", False), ("RestartPack", True)):
+            with self.subTest(name):
+                self._checked_then_restarted(name, is_dir)
+                self.assertTrue(self.own.has_verification(name))
+                os.remove(self._dl(name))
+                self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(name, self._evidence(None)))
+                self.assertTrue(self._rec(name)["complete"])
+
+    def test_after_a_restart_a_renumbered_device_does_not_block_a_checked_release(self):
+        """Models a process restart after which the device number differs (D-23)."""
+        self._checked_then_restarted(self.FILE, False)
+        os.remove(self._dl(self.FILE))
+
+        def renumbered(*args, **kwargs):
+            tree = _REAL_CAPTURE(*args, **kwargs)
+            files = {rel: dict(ident, dev=ident["dev"] + 1) for rel, ident in tree.files.items()}
+            return staged_publish.StagedTree(tree.ok, files, tree.problem)
+        with patch.object(staged_publish, "capture_staged_tree", renumbered):
+            self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(self.FILE, self._evidence(None)))
+
+    def test_staged_copy_changed_while_stopped_is_not_published(self):
+        """Models a process restart; the staged file was replaced while the app was not running."""
+        rid = self._checked_then_restarted(self.FILE, False)
+        TestStagedPublisher._replace_with_same_size(self._staged(rid, self.FILE), b"z" * 10)
+        os.remove(self._dl(self.FILE))
+        outcomes = [self.pub.try_publish(self.FILE, self._evidence(None)) for _ in range(3)]
+        self.assertNotIn(staged_publish.PUBLISHED, outcomes)
+        self.assertFalse(os.path.lexists(self._dl(self.FILE)))
+        self.assertEqual("source_gone", self.own.held_reason(self.FILE))
+
+    def test_crash_before_the_move_keeps_the_check(self):
+        """Models a crash after the durable save and before the move, then a process restart."""
+        self._seed_file()
+
+        def crash():
+            raise SystemExit("crash")
+        self.rename_hooks[self.FILE] = crash
+        with self.assertRaises(SystemExit):
+            self._publish_twice(self.FILE, self._file_ev())
+        saved = self.strict.saved[-1]
+        record = self._saved_record(saved, self.FILE)
+        self.assertEqual("publishing", record["phase"])
+        self.assertIsNotNone(record.get("verified"))
+        self._restart(saved)
+        self.rename_hooks.clear()
+        self.pub.recover_at_startup()
+        self.assertEqual("transferring", self.own.phase(self.FILE))
+        self.assertTrue(self.own.has_verification(self.FILE))
+        self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(self.FILE, self._evidence(None)))
 
 
 class TestSupportCheckWhileStagingUnavailable(_PublisherCase):

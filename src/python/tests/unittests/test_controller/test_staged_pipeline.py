@@ -28,10 +28,11 @@ import errno
 import os
 import shutil
 from datetime import datetime, timedelta
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from controller import Controller
+from controller import AutoQueue, AutoQueuePersist, Controller
 from controller import controller as controller_module
+from controller import model_pipeline as model_pipeline_module
 from controller import staged_publish
 from controller.command_processor import CommandProcessor
 from controller.controller_persist import ControllerPersist
@@ -1046,3 +1047,202 @@ class TestActiveScanPairs(_StagedCase):
         self.assertNotIn(MOVIE, entries)
         self.assertIn(OTHER, entries)
         self.assertIn("Extracting.Pack", entries)
+
+
+class TestVerifiedSourceGonePipeline(_StagedCase):
+    """
+    D-58 and D-63 through the real pipeline: a release whose staged copy
+    matched a fresh seedbox listing is still moved when its seedbox copy is
+    gone, while a listing that shows more than staging removes the check.
+    """
+
+    SECOND = "Second.mkv"
+
+    def _build_auto_queue(self):
+        """A real AutoQueue on the current controller, as the unmounted-folder tests build it."""
+        autoqueue = self.mock_context.config.autoqueue
+        autoqueue.enabled = True
+        autoqueue.patterns_only = False
+        # An unset mock attribute is truthy and would switch on automatic extraction.
+        autoqueue.auto_extract = False
+        autoqueue.remote_stability_seconds = 0
+        autoqueue.local_stability_seconds = 0
+        auto_queue = AutoQueue(self.mock_context, AutoQueuePersist(), self.controller)
+        auto_queue.logger = MagicMock()
+        return auto_queue
+
+    def _round(self, auto_queue):
+        self._cycle()
+        auto_queue.process()
+        self._cycle()
+
+    def _cycles_without(self, name, count):
+        """New seedbox scans, one per cycle; the downloads folder never holds name."""
+        for _ in range(count):
+            self._cycle()
+            self.assertFalse(os.path.lexists(self._path(name)))
+
+    def test_collision_held_release_is_published_after_the_seedbox_copy_and_the_collision_are_gone(self):
+        self._held_collision()
+        rid = self.persist.ownership_id(MOVIE)
+        self._remote_gone(MOVIE)
+        self._cycles(4)
+        self.assertEqual(HELD, self._state(MOVIE))
+        self.assertEqual("collision", self._row(MOVIE).staged_reason)
+        self.assertEqual(7, os.path.getsize(self._path(MOVIE)))
+        self._unplace(MOVIE)
+        self._until_published(MOVIE)
+        self.assertEqual(10, os.path.getsize(self._path(MOVIE)))
+        self.assertFalse(os.path.lexists(staged_path(self.dl, rid, MOVIE)))
+        self.assertTrue(self._own().is_complete(MOVIE))
+        self._cycles(4)
+        self.assertIsNotNone(self._record(MOVIE))
+        self.assertTrue(self._own().is_complete(MOVIE))
+        self.assertTrue(self._has_row(MOVIE))
+        self.assertNotEqual(HELD, self._state(MOVIE))
+        self.assertIsNone(self._row(MOVIE).staged_reason)
+        self._assert_no_queue(MOVIE)
+
+    def test_checked_release_survives_a_restart_and_is_published_when_the_seedbox_copy_is_gone(self):
+        """Models a process restart: the state is read back from the saved file."""
+        self._held_collision()
+        self._restart()
+        self._remote_gone(MOVIE)
+        self._unplace(MOVIE)
+        self._until_published(MOVIE)
+        self.assertTrue(self._own().is_complete(MOVIE))
+
+    def test_release_published_from_a_saved_check_is_pruned_like_one_whose_seedbox_copy_went_later(self):
+        """
+        A release moved from a saved check is an ordinary published release;
+        whatever pruning does with a published release whose seedbox copy is
+        gone, it does the same with this one.
+        """
+        self._held_collision()
+        self._remote_gone(MOVIE)
+        self._cycles(2)
+        self._unplace(MOVIE)
+        self._until_published(MOVIE)
+        self._remote(self.SECOND, 10)
+        self._seed(self.SECOND)
+        self._stage(self.SECOND, 10)
+        self._until_published(self.SECOND)
+        self._remote_gone(self.SECOND)
+        self._cycles(2)
+        self.assertEqual(self._own().is_complete(MOVIE), self._own().is_complete(self.SECOND))
+        self._import(MOVIE)
+        self._fire(MOVIE)
+        self._cycle()
+        self._import(self.SECOND)
+        self._fire(self.SECOND)
+        self._cycle()
+        deleted = [c.args[0].name for c in self.mock_file_op_manager.delete_local.call_args_list]
+        self.assertEqual(MOVIE in deleted, self.SECOND in deleted)
+        self.assertEqual(os.path.lexists(self._path(MOVIE)), os.path.lexists(self._path(self.SECOND)))
+
+    def test_a_larger_listing_during_a_collision_hold_blocks_publication(self):
+        """D-63: a listing that shows more than staging removes the check, also during a collision hold."""
+        self._held_collision()
+        rid = self.persist.ownership_id(MOVIE)
+        self._remote(MOVIE, 12)
+        self._cycles(4)
+        self.assertEqual(HELD, self._state(MOVIE))
+        self.assertEqual("collision", self._row(MOVIE).staged_reason)
+        self._remote_gone(MOVIE)
+        self._cycles(2)
+        self._unplace(MOVIE)
+        self._cycles_without(MOVIE, 4)
+        self.assertEqual(10, os.path.getsize(staged_path(self.dl, rid, MOVIE)))
+        self.assertFalse(self._own().is_complete(MOVIE))
+        self.assertEqual(HELD, self._state(MOVIE))
+        self.assertEqual("source_gone", self._row(MOVIE).staged_reason)
+
+    def test_a_smaller_listing_after_the_check_still_publishes(self):
+        """D-63: a listing that shows less than staging counts like a gone seedbox copy."""
+        self._held_collision()
+        self._remote(MOVIE, 4)
+        self._cycles(2)
+        self.assertEqual(HELD, self._state(MOVIE))
+        self.assertEqual("collision", self._row(MOVIE).staged_reason)
+        self._unplace(MOVIE)
+        self._until_published(MOVIE)
+        self.assertEqual(10, os.path.getsize(self._path(MOVIE)))
+        self.assertTrue(self._own().is_complete(MOVIE))
+        self._assert_no_queue(MOVIE)
+
+    def test_an_over_limit_listing_during_a_collision_hold_blocks_publication(self):
+        """Codex round 2, HIGH 1: a fresh listing with more entries than can be verified removes the check."""
+        self._remote(PACK, PACK_FILES)
+        rid = self._seed(PACK)
+        self._stage(PACK, PACK_FILES)
+        self._cycle()
+        self._place(PACK, 7)
+        self._cycles(4)
+        self.assertEqual(HELD, self._state(PACK))
+        self.assertEqual("collision", self._row(PACK).staged_reason)
+        with patch.object(model_pipeline_module, "_AUTO_DELETE_BFS_NODE_LIMIT", 1):
+            self._cycles(4)
+            self.assertEqual(HELD, self._state(PACK))
+            self.assertEqual("staged_invalid", self._row(PACK).staged_reason)
+            self._remote_gone(PACK)
+        self._unplace(PACK)
+        self._cycles_without(PACK, 4)
+        for rel, size in PACK_FILES.items():
+            self.assertEqual(size, os.path.getsize(staged_path(self.dl, rid, PACK, *rel.split("/"))))
+        self.assertFalse(self._own().is_complete(PACK))
+        self.assertEqual(HELD, self._state(PACK))
+        self.assertEqual("source_gone", self._row(PACK).staged_reason)
+
+    def test_a_release_whose_collision_is_removed_after_a_larger_listing_is_resumed(self):
+        """
+        D-67: with no collision and only larger or extra files on the seedbox,
+        the release goes back to waiting and is resumed like any unfinished
+        transfer. A stored collision reason that stayed after the item was
+        removed kept the row Held, and nothing ever queued it again.
+        """
+        self._held_collision()
+        self._remote(MOVIE, 12)
+        self._cycles(3)
+        self.assertEqual(HELD, self._state(MOVIE))
+        self.assertEqual("collision", self._row(MOVIE).staged_reason)
+        rid = self.persist.ownership_id(MOVIE)
+        self._unplace(MOVIE)
+        auto_queue = self._build_auto_queue()
+        for _ in range(6):
+            self._round(auto_queue)
+            if self.mock_lftp_manager.queue.called:
+                break
+        self.assertNotEqual(HELD, self._state(MOVIE))
+        self.assertIsNone(self._row(MOVIE).staged_reason)
+        self.assertIsNone(self._record(MOVIE)["held_reason"])
+        self.assertEqual([(MOVIE, False, staged_path(self.dl, rid))],
+                         [c.args for c in self.mock_lftp_manager.queue.call_args_list])
+        self.assertFalse(os.path.lexists(self._path(MOVIE)))
+        self.assertEqual(10, os.path.getsize(staged_path(self.dl, rid, MOVIE)))
+        self.assertFalse(self._own().is_complete(MOVIE))
+
+    def test_a_mismatch_hold_is_not_resumed_when_a_listing_shows_only_more(self):
+        """
+        Owner ruling D-69: a mismatch hold stays as it is when a later
+        listing shows only more than staging; the transfer is not queued
+        again by that.
+        """
+        name = "MixedPack"
+        self._remote(name, {"e1.mkv": 5, "Season 1/e2.mkv": 5})
+        rid = self._seed(name)
+        self._stage(name, {"e1.mkv": 6, "Season 1/e2.mkv": 4})
+        self._cycles(4)
+        self.assertEqual(HELD, self._state(name))
+        self.assertEqual("staged_invalid", self._row(name).staged_reason)
+        self._remote(name, {"e1.mkv": 6, "Season 1/e2.mkv": 5})
+        auto_queue = self._build_auto_queue()
+        for _ in range(6):
+            self._round(auto_queue)
+            self.assertEqual(HELD, self._state(name))
+            self.assertEqual("staged_invalid", self._row(name).staged_reason)
+            self.assertEqual("staged_invalid", self._record(name)["held_reason"])
+            self.mock_lftp_manager.queue.assert_not_called()
+            self.assertFalse(os.path.lexists(self._path(name)))
+        self.assertEqual(6, os.path.getsize(staged_path(self.dl, rid, name, "e1.mkv")))
+        self.assertEqual(4, os.path.getsize(staged_path(self.dl, rid, name, "Season 1", "e2.mkv")))
+        self.assertFalse(self._own().is_complete(name))
