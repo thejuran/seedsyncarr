@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import os
 import shutil
@@ -14,6 +15,25 @@ from system import SystemScannerError
 
 ID1 = "0123456789abcdef0123456789abcdef"
 ID2 = "fedcba9876543210fedcba9876543210"
+
+
+@contextlib.contextmanager
+def _fenced_scandir(allowed_root):
+    """Within the block, os.scandir (as system.scanner sees it) raises AssertionError for any
+    folder that does not resolve inside allowed_root. A descriptor argument is passed through."""
+    real_scandir = os.scandir
+    allowed = os.path.realpath(allowed_root)
+
+    def fenced(path="."):
+        if isinstance(path, int):
+            return real_scandir(path)
+        resolved = os.path.realpath(path)
+        if resolved != allowed and not resolved.startswith(allowed + os.sep):
+            raise AssertionError("scan left the staging folder: {}".format(resolved))
+        return real_scandir(path)
+
+    with patch("system.scanner.os.scandir", new=fenced):
+        yield
 
 
 class TestStagedScanner(unittest.TestCase):
@@ -742,6 +762,79 @@ class TestStagedScanner(unittest.TestCase):
         for r in records:
             self.assertNotIn(self.root, r.getMessage())
             self.assertIsNone(r.exc_info)
+
+    # Symbolic links inside a record folder are never followed (review SA-02, D-59)
+
+    def _outside(self):
+        """A folder beside the scanner's temporary folder, holding a 4096-byte file."""
+        outside = tempfile.mkdtemp(prefix="test_staged_scanner_outside")
+        self.addCleanup(shutil.rmtree, outside, True)
+        with open(os.path.join(outside, "big.bin"), "wb") as f:
+            f.write(b"x" * 4096)
+        return outside
+
+    @staticmethod
+    def _by_name(files):
+        return {f.name: f for f in files}
+
+    def test_link_to_a_folder_outside_staging_is_not_followed(self):
+        outside = self._outside()
+        self._touch(ID1, "Pack", "e1.mkv")
+        link = os.path.join(self.root, ID1, "Pack", "out")
+        os.symlink(outside, link)
+        scanner = self._scanner()
+        with _fenced_scandir(self.temp_dir):
+            files, _, _ = scanner.scan()
+        self.assertEqual(([ID1], []), self._split(files))
+        root = self._by_name(files)[ID1]
+        self.assertEqual(10 + os.lstat(link).st_size, root.size)
+        out = self._by_name(self._by_name(root.children)["Pack"].children)["out"]
+        self.assertFalse(out.is_dir)
+        self.assertEqual([], out.children)
+
+    def test_link_to_the_filesystem_root_is_not_followed(self):
+        self._touch(ID1, "Pack", "e1.mkv")
+        os.symlink("/", os.path.join(self.root, ID1, "Pack", "root"))
+        scanner = self._scanner()
+        with _fenced_scandir(self.temp_dir):
+            files, _, _ = scanner.scan()
+        self.assertEqual(([ID1], []), self._split(files))
+
+    def test_link_loop_is_a_good_scan(self):
+        self._touch(ID1, "Pack", "e1.mkv")
+        os.symlink(".", os.path.join(self.root, ID1, "Pack", "self"))
+        os.symlink(os.path.join(self.root, ID1), os.path.join(self.root, ID1, "Pack", "rec"))
+        scanner, records = self._recording_scanner()
+        with _fenced_scandir(self.temp_dir):
+            files, _, _ = scanner.scan()
+        self.assertEqual(([ID1], []), self._split(files))
+        self.assertEqual([], [r.getMessage() for r in records if r.levelno >= logging.WARNING])
+
+    def test_release_that_is_a_link_is_listed_but_not_followed(self):
+        outside = self._outside()
+        os.makedirs(os.path.join(self.root, ID1))
+        link = os.path.join(self.root, ID1, "Movie")
+        os.symlink(outside, link)
+        scanner = self._scanner()
+        with _fenced_scandir(self.temp_dir):
+            files, _, _ = scanner.scan()
+        root = self._by_name(files)[ID1]
+        self.assertEqual(1, len(root.children))
+        movie = root.children[0]
+        self.assertFalse(movie.is_dir)
+        self.assertEqual(os.lstat(link).st_size, movie.size)
+
+    def test_status_file_link_in_staging_is_not_read(self):
+        outside = self._outside()
+        status = os.path.join(outside, "status.txt")
+        with open(status, "w") as f:
+            f.write("size=999\n0.pos=5\n0.limit=999\n")
+        self._touch(ID1, "a.mkv")
+        os.symlink(status, os.path.join(self.root, ID1, "a.mkv.lftp-pget-status"))
+        scanner = self._scanner()
+        with _fenced_scandir(self.temp_dir):
+            files, _, _ = scanner.scan()
+        self.assertEqual(10, self._by_name(files)[ID1].size)
 
 
 if __name__ == "__main__":
