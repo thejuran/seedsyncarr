@@ -40,6 +40,10 @@ class StagedScanner(IScanner):
     Each returned root SystemFile is named by a record id; its children are
     what that record's staging folder holds (normally one child: the release).
     lftp temp and status files are resolved to the real names and sizes.
+    Symbolic links inside a record folder are listed as entries with their
+    own size and are never followed, so a link in a staged release cannot
+    make the scan read outside the staging folder or loop (D-59); the
+    publisher refuses such a release by its own check.
 
     Staged data is reported only through this scanner and never mixes with
     the local listing, so it can drive progress without ever looking like a
@@ -125,6 +129,7 @@ class StagedScanner(IScanner):
         for record_id, record_path in record_dirs:
             try:
                 scanner = SystemScanner(record_path)
+                scanner.set_follow_symlinks(False)
                 scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
                 children = scanner.scan()
                 root = SystemFile(record_id, sum(child.size for child in children), True)
