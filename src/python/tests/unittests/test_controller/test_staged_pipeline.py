@@ -1001,7 +1001,7 @@ class TestStartupWiring(_StagedCase):
         self._cycles(4)
         self.assertEqual("collision", self._own().held_reason("Two.mkv"))
         self.assertIn("ordinary", self.saves)
-        self.assertNotIn("strict", self.saves)
+        self.assertEqual(1, self.saves.count("strict"))
 
     def test_no_staging_folder_left_by_probe(self):
         self._rebuild()
@@ -1101,7 +1101,13 @@ class TestVerifiedSourceGonePipeline(_StagedCase):
         self.assertTrue(self._has_row(MOVIE))
         self.assertNotEqual(HELD, self._state(MOVIE))
         self.assertIsNone(self._row(MOVIE).staged_reason)
-        self._assert_no_queue(MOVIE)
+        # With no seedbox copy the row is a local-only row, as for any
+        # published release whose seedbox copy went away; a real auto-queue
+        # shows that nothing queues it again.
+        auto_queue = self._build_auto_queue()
+        for _ in range(3):
+            self._round(auto_queue)
+        self.mock_lftp_manager.queue.assert_not_called()
 
     def test_checked_release_survives_a_restart_and_is_published_when_the_seedbox_copy_is_gone(self):
         """Models a process restart: the state is read back from the saved file."""

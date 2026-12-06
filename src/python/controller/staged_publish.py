@@ -39,7 +39,7 @@ import stat
 import sys
 import time
 import uuid
-from typing import Dict, List, NamedTuple, Optional
+from typing import Dict, List, NamedTuple, Optional, Set
 
 from common import Constants, sanitize_log_value
 
@@ -556,6 +556,25 @@ _CAUSE_LEGACY_NOT_OWNED = "started before transfer staging; not owned"
 _ROOT_MISSING_TEXT = ("The staging folder is missing from the downloads folder; the record of '{}' is kept "
                       "unchanged until it is back")
 
+# Answers of StagedPublisher._compare_with_listing: the staged copy against a
+# seedbox listing. MATCH: the same paths with equal sizes. LESS: the listing
+# lacks a staged file or lists one smaller, and lists nothing larger or
+# absent from staging. MORE: the listing has a file staging lacks or lists
+# one larger, and nothing less. MIXED: both kinds of difference.
+_MATCH = "match"
+_LESS = "less"
+_MORE = "more"
+_MIXED = "mixed"
+
+# The two lines for a release that is gone or partly gone from the seedbox
+# and has a saved check; the name is filled in sanitized, no path is named.
+_VERIFIED_PUBLISH_TEXT = (
+    "'{}' is gone or partly gone from the seedbox. Its staged copy was checked against the seedbox after the "
+    "transfer finished and has not changed since; it is moved into the downloads folder")
+_VERIFIED_CHANGED_TEXT = (
+    "'{}' is gone or partly gone from the seedbox, and its staged copy is not the one that was checked against "
+    "the seedbox; it is not moved")
+
 
 class _Resolution(NamedTuple):
     """
@@ -581,7 +600,11 @@ class PublishEvidence(NamedTuple):
     use comes from a successful scan that started after lftp let go of the
     release. remote_files: path to size of every file of the release on the
     seedbox, in the key format of StagedTree.files; None when the release is
-    not in the seedbox listing. too_many: the release has more files than can
+    not in the seedbox listing. Such a release is published only from a
+    check kept with its record, made when a fresh listing matched the staged
+    copy, and only while the staged copy is still exactly that one; without
+    one it is held as gone after two scans miss it. The disappearance itself
+    is never evidence (D-58). too_many: the release has more files than can
     be verified. remote_scan_id: the start time of the seedbox scan the
     listing comes from (two evidences with the same value describe the same
     scan); None when no scan is known.
@@ -623,8 +646,21 @@ class StagedPublisher:
     cycle repeats the syncs before anything is confirmed; a release is never
     reported published on a move that was not synced. At completion, the
     completing save is strict as well; when it fails the record is put back
-    to publishing. Every other save made here (held reasons, the unverified
-    notice) is best-effort, because none of them grants anything.
+    to publishing. A kept or removed post-transfer check is saved with the
+    durable save as well and its answer is used: a failed save is tried
+    again on every later full check of the release until it succeeds. The
+    check grants nothing by itself, but a removal lost at a restart could
+    let a release be published from a check a later listing disproved.
+    Every other save made here (held reasons, the unverified notice) is
+    best-effort, because none of them grants anything.
+
+    A release whose staged copy matched a fresh seedbox listing keeps that
+    check with its record. When the seedbox copy is later gone, or listed
+    with less than staging, the release is still published, from the
+    check, but only while the staged copy is exactly the one that was
+    checked; a listing that shows more than staging removes the check. A
+    release without such a check is held as gone after two seedbox scans
+    miss it; the disappearance itself is never evidence (D-58, D-63).
 
     Fail-closed outcomes: a partial staged copy waits in staging; a staged
     copy that can never match, a collision at the destination, a release gone
@@ -670,6 +706,10 @@ class StagedPublisher:
         self._gone_counts: Dict[str, tuple] = {}
         self._last_unsuccessful: Dict[str, float] = {}
         self._last_move_error: Dict[str, str] = {}
+        # The seedbox scan a held release was last compared on, and the
+        # records whose kept or removed check is not yet confirmed saved.
+        self._compared_scans: Dict[str, Optional[float]] = {}
+        self._unsaved_checks: Set[str] = set()
         self._last_probe: Optional[float] = None
 
     # Support check (D-50)
@@ -721,26 +761,134 @@ class StagedPublisher:
     # Counters
 
     def _drop_stale(self, live_ids) -> None:
-        for counters in (self._idle_counts, self._gone_counts, self._last_unsuccessful, self._last_move_error):
+        for counters in (self._idle_counts, self._gone_counts, self._last_unsuccessful, self._last_move_error,
+                         self._compared_scans):
             for record_id in [rid for rid in counters if rid not in live_ids]:
                 del counters[record_id]
+        self._unsaved_checks.intersection_update(live_ids)
 
     def _forget(self, record_id: str) -> None:
         self._idle_counts.pop(record_id, None)
         self._gone_counts.pop(record_id, None)
         self._last_unsuccessful.pop(record_id, None)
+        self._compared_scans.pop(record_id, None)
+        self._unsaved_checks.discard(record_id)
 
-    def _unsuccessful(self, record_id: str, outcome: str, held_changed: bool) -> str:
-        """Finish an unsuccessful full check: save a changed held reason, note the time."""
-        if held_changed:
+    def _note_check(self, record_id: str, changed: bool) -> None:
+        """Remember that the kept or removed check of record_id must still be saved durably."""
+        if changed:
+            self._unsaved_checks.add(record_id)
+
+    def _save_check(self, record_id: str) -> bool:
+        """
+        Save a kept or removed check of record_id durably; True when nothing is outstanding.
+
+        The answer of the save is used: a check that is only in memory is
+        lost at a restart, and a removed one comes back. A failed save keeps
+        the record id, so the save is tried again on the next full check.
+        """
+        if record_id not in self._unsaved_checks:
+            return True
+        if not self._ownership.persist_now(strict=True):
+            return False
+        self._unsaved_checks.discard(record_id)
+        return True
+
+    def _unsuccessful(self, record_id: str, outcome: str, held_changed: bool, save_check: bool = True) -> str:
+        """
+        Finish an unsuccessful full check: save a kept or removed check
+        durably (unless save_check is False), save a changed held reason,
+        note the time. When the durable save of a check failed, the ordinary
+        save is made as a best effort even if no held reason changed.
+        """
+        check_saved = self._save_check(record_id) if save_check else True
+        if held_changed or not check_saved:
             self._ownership.persist_now()
         self._last_unsuccessful[record_id] = _monotonic()
         return outcome
 
-    def _hold(self, name: str, record, reason: str, held_changed: bool) -> str:
+    def _hold(self, name: str, record, reason: str, held_changed: bool, save_check: bool = True) -> str:
         if record.held_reason != reason and self._ownership.set_held(name, reason):
             held_changed = True
-        return self._unsuccessful(record.id, HELD, held_changed)
+        return self._unsuccessful(record.id, HELD, held_changed, save_check=save_check)
+
+    def _source_gone(self, name: str, record, evidence: PublishEvidence, held_changed: bool) -> str:
+        """
+        A release not in a fresh seedbox listing and not publishable from a
+        saved check: held as gone once two different seedbox scans missed it.
+        """
+        record_id = record.id
+        count, last_scan = self._gone_counts.get(record_id, (0, None))
+        scan_id = evidence.remote_scan_id
+        if scan_id is None or scan_id == last_scan:
+            return self._unsuccessful(record_id, WAITING, held_changed)
+        count += 1
+        self._gone_counts[record_id] = (count, scan_id)
+        if count >= _SOURCE_GONE_CHECKS:
+            return self._hold(name, record, _HELD_SOURCE_GONE, held_changed)
+        return self._unsuccessful(record_id, WAITING, held_changed)
+
+    @staticmethod
+    def _compare_with_listing(files: Dict[str, dict], remote: Dict[str, int]) -> str:
+        """_MATCH, _LESS, _MORE or _MIXED for a captured staged copy against a seedbox listing."""
+        less = more = False
+        for path, identity in files.items():
+            remote_size = remote.get(path)
+            if remote_size is None or identity["size"] > remote_size:
+                less = True
+        for path, remote_size in remote.items():
+            staged = files.get(path)
+            if staged is None or staged["size"] < remote_size:
+                more = True
+        if less and more:
+            return _MIXED
+        if less:
+            return _LESS
+        if more:
+            return _MORE
+        return _MATCH
+
+    def _compare_while_held(self, name: str, record, remote: Dict[str, int], downloads: str,
+                            scan_id: Optional[float]) -> bool:
+        """
+        Compare the staged copy of a release held for a collision with a new
+        seedbox listing; True when the kept check changed.
+
+        The wait for a free name can outlast the seedbox copy (D-43), so a
+        match is kept as a check while the release waits; a listing that
+        shows more than staging must remove the check also during the hold
+        (D-63). Less than staging changes nothing here. A chain or capture
+        that fails changes nothing and notes no scan, so the next full check
+        looks again. Never changes the outcome: the release stays held.
+        """
+        record_id = record.id
+        dl_fd = root_fd = rec_fd = None
+        try:
+            try:
+                dl_fd = open_downloads_dir(downloads)
+                root_fd = open_staging_root(dl_fd)
+                rec_fd = open_record_dir(root_fd, record_id)
+            except StagingTrustError as e:
+                self.logger.debug("Staging folder of held '{}' not compared: {}".format(
+                    sanitize_log_value(name), e.problem))
+                return False
+            tree = capture_staged_tree(rec_fd, name, record.is_dir, _NODE_LIMIT)
+        finally:
+            for fd in (rec_fd, root_fd, dl_fd):
+                if fd is not None:
+                    _close_quietly(fd)
+        if not tree.ok:
+            return False
+        answer = self._compare_with_listing(tree.files, remote)
+        if answer == _MATCH:
+            changed = self._ownership.record_verification(name, tree.files)
+        elif answer == _LESS:
+            changed = False
+        else:
+            changed = self._ownership.clear_verification(name)
+        self._note_check(record_id, changed)
+        self._compared_scans[record_id] = scan_id
+        return changed
 
     # Publication
 
@@ -791,8 +939,14 @@ class StagedPublisher:
         if self._ownership.staging_root_missing():
             self._ownership.log_once(name, "staging-root-missing",
                                      _ROOT_MISSING_TEXT.format(sanitize_log_value(name)), level="warning")
-            return self._unsuccessful(record_id, WAITING, False)
+            return self._unsuccessful(record_id, WAITING, False, save_check=False)
         if evidence.too_many:
+            # A fresh listing with more entries than can be verified says the
+            # seedbox copy is not what was checked, so a saved check goes; a
+            # listing that is not fresh is no evidence and removes nothing.
+            if not evidence.remote_ok:
+                return self._hold(name, record, _HELD_STAGED_INVALID, False, save_check=False)
+            self._note_check(record_id, self._ownership.clear_verification(name))
             return self._hold(name, record, _HELD_STAGED_INVALID, False)
         if not evidence.remote_ok:
             # No time is noted: nothing was walked on disk, and the seedbox
@@ -800,22 +954,28 @@ class StagedPublisher:
             # spacing here would only publish every release late.
             return WAITING
         remote = evidence.remote_files
-        if remote is None:
-            count, last_scan = self._gone_counts.get(record_id, (0, None))
-            scan_id = evidence.remote_scan_id
-            if scan_id is None or scan_id == last_scan:
-                return self._unsuccessful(record_id, WAITING, False)
-            count += 1
-            self._gone_counts[record_id] = (count, scan_id)
-            if count >= _SOURCE_GONE_CHECKS:
-                return self._hold(name, record, _HELD_SOURCE_GONE, False)
-            return self._unsuccessful(record_id, WAITING, False)
-        self._gone_counts.pop(record_id, None)
         held_changed = False
-        if record.held_reason == _HELD_SOURCE_GONE:
-            held_changed = self._ownership.clear_held(name)
+        if remote is None:
+            # Gone from the seedbox: only a saved check can let the release
+            # be published, never the disappearance itself (D-58).
+            if not self._ownership.has_verification(name):
+                return self._source_gone(name, record, evidence, False)
+        else:
+            self._gone_counts.pop(record_id, None)
+            if record.held_reason == _HELD_SOURCE_GONE:
+                held_changed = self._ownership.clear_held(name)
         if self._ownership.destination_collision(name):
-            return self._hold(name, record, "collision", held_changed)
+            if remote is not None:
+                downloads = self._ownership.downloads_dir()
+                scan_id = evidence.remote_scan_id
+                if downloads is not None and (scan_id is None or self._compared_scans.get(record_id) != scan_id):
+                    self._compare_while_held(name, record, remote, downloads, scan_id)
+            return self._hold(name, record, REASON_COLLISION, held_changed)
+        if record.held_reason == REASON_COLLISION:
+            # Nothing is at the destination any more. A collision reason that
+            # is no longer true would keep the row Held with nothing for the
+            # user to act on, and the transfer would never resume (D-67).
+            held_changed = self._ownership.clear_held(name) or held_changed
         downloads = self._ownership.downloads_dir()
         if downloads is None:
             return self._unsuccessful(record_id, WAITING, held_changed)
@@ -839,17 +999,44 @@ class StagedPublisher:
                 return self._hold(name, record, _HELD_STAGED_INVALID, held_changed)
 
             tree = capture_staged_tree(rec_fd, name, record.is_dir, _NODE_LIMIT)
-            if not tree.ok:
-                if tree.problem in _TREE_WAIT_PROBLEMS:
-                    return self._unsuccessful(record_id, WAITING, held_changed)
-                return self._hold(name, record, _HELD_STAGED_INVALID, held_changed)
-            for path, identity in tree.files.items():
-                remote_size = remote.get(path)
-                if remote_size is None or identity["size"] > remote_size:
+            if remote is None:
+                if not tree.ok or not self._ownership.verification_matches(name, tree.files):
+                    if tree.ok:
+                        self._ownership.log_once(
+                            name, "publish-verified", _VERIFIED_CHANGED_TEXT.format(sanitize_log_value(name)),
+                            level="warning")
+                    return self._source_gone(name, record, evidence, held_changed)
+                self._gone_counts.pop(record_id, None)
+                self._ownership.log_once(
+                    name, "publish-verified", _VERIFIED_PUBLISH_TEXT.format(sanitize_log_value(name)))
+            else:
+                if not tree.ok:
+                    if tree.problem in _TREE_WAIT_PROBLEMS:
+                        return self._unsuccessful(record_id, WAITING, held_changed)
                     return self._hold(name, record, _HELD_STAGED_INVALID, held_changed)
-            for path, remote_size in remote.items():
-                staged = tree.files.get(path)
-                if staged is None or staged["size"] < remote_size:
+                answer = self._compare_with_listing(tree.files, remote)
+                if answer == _MATCH:
+                    self._note_check(record_id, self._ownership.record_verification(name, tree.files))
+                elif answer == _LESS:
+                    # The seedbox copy is going away piece by piece: like a
+                    # gone copy, only a matching saved check publishes it.
+                    if not self._ownership.verification_matches(name, tree.files):
+                        if self._ownership.has_verification(name):
+                            self._ownership.log_once(
+                                name, "publish-verified",
+                                _VERIFIED_CHANGED_TEXT.format(sanitize_log_value(name)), level="warning")
+                        return self._hold(name, record, _HELD_STAGED_INVALID, held_changed)
+                    self._ownership.log_once(
+                        name, "publish-verified", _VERIFIED_PUBLISH_TEXT.format(sanitize_log_value(name)))
+                else:
+                    # The seedbox copy is no longer what was checked (D-63).
+                    self._note_check(record_id, self._ownership.clear_verification(name))
+                    if answer == _MIXED:
+                        return self._hold(name, record, _HELD_STAGED_INVALID, held_changed)
+                    if record.held_reason == REASON_PUBLISH_FAILED:
+                        # The failed move is moot: the copy needs more bytes
+                        # before it is a candidate for the move again (D-67).
+                        held_changed = self._ownership.clear_held(name) or held_changed
                     return self._unsuccessful(record_id, WAITING, held_changed)
 
             if not self._ownership.begin_publication(name, tree.files):
@@ -867,7 +1054,10 @@ class StagedPublisher:
                     name, "publish",
                     "Publication of '{}' postponed: its ownership record could not be saved durably".format(
                         sanitize_log_value(name)))
-                return self._unsuccessful(record_id, WAITING, held_changed)
+                # The durable save of a kept check was this save; it is
+                # tried again on the next full check.
+                return self._unsuccessful(record_id, WAITING, held_changed, save_check=False)
+            self._unsaved_checks.discard(record_id)
 
             try:
                 no_replace_rename(rec_fd, name, dl_fd, name)
