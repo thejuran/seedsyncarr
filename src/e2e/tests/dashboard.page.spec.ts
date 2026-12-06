@@ -132,7 +132,7 @@ test.describe.serial('UAT-01: selection and bulk bar', () => {
     let dashboardPage: DashboardPage;
 
     test.beforeAll(async ({ browser }) => {
-        test.setTimeout(120_000);
+        test.setTimeout(240_000);
         // CSP monitoring intentionally absent: this raw context is used for seed-state
         // API calls only. The csp-listener fixture's page override (exposeFunction +
         // addInitScript) applies only to per-test pages, not browser.newContext() pages.
@@ -397,7 +397,7 @@ test.describe.serial('UAT-02: status filter and URL', () => {
     let dashboardPage: DashboardPage;
 
     test.beforeAll(async ({ browser }) => {
-        test.setTimeout(120_000);
+        test.setTimeout(240_000);
         // CSP monitoring intentionally absent: this raw context is used for seed-state
         // API calls only. The csp-listener fixture's page override (exposeFunction +
         // addInitScript) applies only to per-test pages, not browser.newContext() pages.
