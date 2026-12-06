@@ -43,6 +43,19 @@ class ControllerPersist(Persist):
     # Staging keys: a record holds all three or none of them
     _OWNERSHIP_STAGING_KEYS = ("phase", "pending_files", "held_reason")
 
+    # Optional key of a staged record: the saved post-transfer check, a
+    # fingerprint of the staged files that matched the seedbox listing
+    _OWNERSHIP_VERIFIED_KEY = "verified"
+
+    # Exact key set of the saved post-transfer check
+    _OWNERSHIP_VERIFIED_KEYS = frozenset(("count", "digest", "digest_dev", "run"))
+
+    # Phases whose record may carry the saved post-transfer check
+    _OWNERSHIP_VERIFIED_PHASES = frozenset(("transferring", "publishing"))
+
+    # Characters of a SHA-256 hex digest as stored
+    _HEX_DIGITS = frozenset("0123456789abcdef")
+
     # Default maximum tracked files (shared between downloaded and extracted)
     DEFAULT_MAX_TRACKED_FILES = 10000
 
@@ -103,7 +116,8 @@ class ControllerPersist(Persist):
         # downloaded_file_names, so size is bounded by max_tracked_files.
         self.absent_since: dict = {}
         # Transfer ownership records: root name -> record (see
-        # _valid_ownership_record for the shape), oldest first. The only
+        # _valid_ownership_record for the shape, including the optional
+        # "verified" check of a staged record), oldest first. The only
         # writer is the transfer-start claim (TransferOwnership); the legacy
         # downloaded list, import evidence and Delete Local never write it.
         # Callers go through the ownership_* methods and never mutate this
@@ -207,6 +221,34 @@ class ControllerPersist(Persist):
                    for key, identity in entries.items())
 
     @staticmethod
+    def _valid_ownership_verified(value: Any) -> bool:
+        """
+        Check the shape of a saved post-transfer check.
+
+        A dict with exactly the keys count, digest, digest_dev and run:
+        count an int (not a bool) from 1 to OWNERSHIP_MAX_FILES_PER_ROOT,
+        digest and digest_dev strings of exactly 64 lowercase hexadecimal
+        characters, run a non-empty str naming the process run that made it.
+        """
+        if not isinstance(value, dict):
+            return False
+        if set(value.keys()) != ControllerPersist._OWNERSHIP_VERIFIED_KEYS:
+            return False
+        count = value["count"]
+        if not ControllerPersist._is_int(count):
+            return False
+        if not 1 <= count <= ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT:
+            return False
+        for field in ("digest", "digest_dev"):
+            digest = value[field]
+            if not isinstance(digest, str) or len(digest) != 64:
+                return False
+            if not set(digest) <= ControllerPersist._HEX_DIGITS:
+                return False
+        run = value["run"]
+        return isinstance(run, str) and bool(run)
+
+    @staticmethod
     def _valid_ownership_record(record: Any) -> bool:
         """
         Check the shape of one ownership record.
@@ -222,6 +264,12 @@ class ControllerPersist(Persist):
         valid entries dict that is non-empty only in phase "publishing";
         phase "unverified" and reason "unverified" occur only together; and
         pending_files counts toward OWNERSHIP_MAX_FILES_PER_ROOT.
+
+        The optional key "verified" (the saved post-transfer check) is
+        allowed only on a record with the staging keys in phase transferring
+        or publishing, and its value must pass _valid_ownership_verified. It
+        is one fixed-size value and does not count toward the file limits.
+        A record without the key validates as if the key did not exist.
         """
         if not isinstance(record, dict):
             return False
@@ -246,7 +294,10 @@ class ControllerPersist(Persist):
         if absent_since is not None and not ControllerPersist._is_number(absent_since):
             return False
         present = [key in record for key in ControllerPersist._OWNERSHIP_STAGING_KEYS]
+        has_verified = ControllerPersist._OWNERSHIP_VERIFIED_KEY in record
         if not any(present):
+            if has_verified:
+                return False
             return len(files) + len(extracted) <= ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT
         if not all(present):
             return False
@@ -254,6 +305,11 @@ class ControllerPersist(Persist):
         pending = record["pending_files"]
         held_reason = record["held_reason"]
         if not isinstance(phase, str) or phase not in ControllerPersist.OWNERSHIP_PHASES:
+            return False
+        if has_verified and (
+                phase not in ControllerPersist._OWNERSHIP_VERIFIED_PHASES
+                or not ControllerPersist._valid_ownership_verified(
+                    record[ControllerPersist._OWNERSHIP_VERIFIED_KEY])):
             return False
         if held_reason is not None and (
                 not isinstance(held_reason, str)
@@ -269,6 +325,24 @@ class ControllerPersist(Persist):
             return False
         total = len(files) + len(extracted) + len(pending)
         return total <= ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT
+
+    @staticmethod
+    def _strip_unreadable_verified(record: Any) -> bool:
+        """
+        Remove a saved post-transfer check from a loaded record when it cannot stand.
+
+        It cannot stand when its value fails _valid_ownership_verified, the
+        record has no staging keys, or the record's phase is neither
+        transferring nor publishing. Returns True when a check was removed.
+        """
+        key = ControllerPersist._OWNERSHIP_VERIFIED_KEY
+        if not isinstance(record, dict) or key not in record:
+            return False
+        if (ControllerPersist._valid_ownership_verified(record[key])
+                and record.get("phase") in ControllerPersist._OWNERSHIP_VERIFIED_PHASES):
+            return False
+        del record[key]
+        return True
 
     @staticmethod
     def _ownership_record_file_count(record: dict) -> int:
@@ -378,8 +452,8 @@ class ControllerPersist(Persist):
         Store the completion file list for root and mark the record complete.
 
         A record with the staging keys also moves to phase "published" with
-        pending_files and held_reason cleared in the same step; a legacy
-        record gains no keys.
+        pending_files and held_reason cleared and its saved post-transfer
+        check removed in the same step; a legacy record gains no keys.
 
         :return: False (nothing stored) when root has no record, it is already
                  complete, any entry fails validation, or files plus the
@@ -402,6 +476,7 @@ class ControllerPersist(Persist):
                 record["phase"] = "published"
                 record["pending_files"] = {}
                 record["held_reason"] = None
+            record.pop(self._OWNERSHIP_VERIFIED_KEY, None)
             self._ownership_file_count += self._ownership_record_file_count(record)
             budget_evicted = self._enforce_file_budget(root)
         self._log_ownership_evictions(None, budget_evicted)
@@ -464,8 +539,10 @@ class ControllerPersist(Persist):
 
         Phase "published" is reached only through ownership_mark_complete.
         pending_files is stored (as a deep copy) only for phase "publishing"
-        and emptied otherwise; phase "unverified" also empties files and
-        clears complete. held_reason replaces the stored reason.
+        and emptied otherwise; phase "unverified" also empties files, clears
+        complete and removes the saved post-transfer check, which phases
+        transferring and publishing keep. held_reason replaces the stored
+        reason.
 
         :return: False (nothing changed) when root has no record, the record
                  is legacy-shaped, the phase is not one of the three, any
@@ -491,11 +568,15 @@ class ControllerPersist(Persist):
             if phase == "unverified":
                 candidate["files"] = {}
                 candidate["complete"] = False
+                candidate.pop(self._OWNERSHIP_VERIFIED_KEY, None)
             if not self._valid_ownership_record(candidate):
                 return False
             self._ownership_file_count += (self._ownership_record_file_count(candidate)
                                            - self._ownership_record_file_count(record))
             record.update(candidate)
+            if phase == "unverified":
+                # update() adds and replaces keys but never removes one
+                record.pop(self._OWNERSHIP_VERIFIED_KEY, None)
             budget_evicted = self._enforce_file_budget(root)
         self._log_ownership_evictions(None, budget_evicted)
         return True
@@ -516,6 +597,43 @@ class ControllerPersist(Persist):
             if record is None or record.get("phase") != "transferring":
                 return False
             record["held_reason"] = held_reason
+            return True
+
+    def ownership_verified(self, root: str) -> Optional[dict]:
+        """A copy of the saved post-transfer check of root's record, or None."""
+        with self._ownership_lock:
+            record = self.ownership.get(root)
+            if record is None:
+                return None
+            value = record.get(self._OWNERSHIP_VERIFIED_KEY)
+            return dict(value) if isinstance(value, dict) else None
+
+    def ownership_set_verified(self, root: str, marker: Optional[dict]) -> bool:
+        """
+        Store (or remove with None) the saved post-transfer check of root's record.
+
+        Only a record in phase transferring takes a new check; a stored copy
+        of marker is kept. With None the key is removed.
+
+        :return: False (nothing changed) when root has no record, the record
+                 is not in phase "transferring", or marker is not None and
+                 fails _valid_ownership_verified. With None: True when a
+                 check was removed, False when there was none. With a
+                 marker: True when the stored value changed, False when an
+                 equal value was already stored.
+        """
+        if marker is not None and not self._valid_ownership_verified(marker):
+            return False
+        stored = None if marker is None else dict(marker)
+        with self._ownership_lock:
+            record = self.ownership.get(root)
+            if record is None or record.get("phase") != "transferring":
+                return False
+            if stored is None:
+                return record.pop(self._OWNERSHIP_VERIFIED_KEY, None) is not None
+            if record.get(self._OWNERSHIP_VERIFIED_KEY) == stored:
+                return False
+            record[self._OWNERSHIP_VERIFIED_KEY] = stored
             return True
 
     def ownership_staged(self) -> Dict[str, dict]:
@@ -701,7 +819,13 @@ class ControllerPersist(Persist):
                     "Error parsing ControllerPersist: 'ownership' must be a dict, "
                     "got {}".format(type(ownership_dct).__name__)
                 )
+            dropped_checks = 0
             for root_name, record in (ownership_dct or {}).items():
+                # A saved post-transfer check that cannot be read costs only
+                # itself: the record is kept and its release counts as not
+                # checked.
+                if ControllerPersist._strip_unreadable_verified(record):
+                    dropped_checks += 1
                 if not isinstance(root_name, str) or not ControllerPersist._valid_ownership_record(record):
                     # Skip malformed records: the item is then unowned, which is
                     # the safe direction (it will not be pruned automatically)
@@ -717,6 +841,11 @@ class ControllerPersist(Persist):
                         "Skipped ownership record for '{}' on load (limit: {}); every kept record "
                         "has staged data".format(sanitize_log_value(root_name), persist._max_tracked_files)
                     )
+            if dropped_checks > 0:
+                persist._logger.warning(
+                    "Dropped the saved seedbox check of {} transfer record(s) while loading the state "
+                    "file: it could not be read. Those releases count as not checked.".format(dropped_checks)
+                )
 
             return persist
         except (json.decoder.JSONDecodeError, KeyError, TypeError, AttributeError) as e:
