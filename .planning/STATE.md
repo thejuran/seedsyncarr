@@ -2,14 +2,14 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: verifying
-stopped_at: "Phase 131.1 gap plans 35-39 executed 2026-12-06 (39/39); re-verification gaps_found 76/77, one minor gap (WR-01 symlink-root ModelError from plan 37), has_blocking_gaps false; awaiting owner rulings on WR-01, WR-02 label, review SA-01/SA-02; branch unpushed, Linux PR CI and NAS checks pending"
-last_updated: "2026-12-06T21:04:12.000Z"
-last_activity: 2026-12-06 -- Phase 131.1 gap plans 35-39 executed; re-verification gaps_found (1 minor)
+status: "Phase 131.1 gap plans 40-41 ready to execute (WR-01)"
+stopped_at: "Phase 131.1 gap plans 131.1-40/41 planned 2026-12-06 for review WR-01 (staged root link/file + listed lftp job + no seedbox listing no longer raises ModelError); plan checker PASSED round 2, Codex LOW; 39/41 executed; next /bm:execute-phase 131.1 --gaps-only; owner rulings WR-02 label, SA-01/SA-02 still pending; Linux PR CI and NAS checks pending"
+last_updated: "2026-12-06T21:32:39.000Z"
+last_activity: 2026-12-06 -- Phase 131.1 gap plans 40-41 planned (WR-01)
 progress:
   total_phases: 6
   completed_phases: 1
-  total_plans: 60
+  total_plans: 62
   completed_plans: 60
   percent: 17
 ---
@@ -25,14 +25,16 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 131.1 (staging-based-transfer-ownership) — VERIFYING
-Plan: 39 of 39 (all executed)
-Status: Re-verification gaps_found (76/77, one minor gap WR-01); owner rulings pending
-Last activity: 2026-12-06 -- Phase 131.1 gap plans 35-39 executed
+Phase: 131.1 (staging-based-transfer-ownership) — READY TO EXECUTE (gap plans 40-41)
+Plan: 39 of 41 executed
+Status: Gap plans 40-41 planned for WR-01 (owner ran --gaps: fix before tag); WR-02 label, SA-01/SA-02 rulings pending
+Last activity: 2026-12-06 -- Phase 131.1 gap plans 40-41 planned (WR-01)
 
 ## Accumulated Context
 
 ### Roadmap Evolution
+
+- 2026-12-06: Phase 131.1 gap plans 131.1-40 (TDD: ModelBuilder compares a staged root with the seedbox listing, else the lftp job type, else the record type, and drops it as a local source on a mismatch; MB1-MB4 and controller tests C4-C7) and 131.1-41 (mutations M86-M92, seven rows, six distinct; VALIDATION and UAT item 10 records) planned for review WR-01. Plan checker: round 1 one warning (pre-commit clean-tree check), round 2 PASSED; Codex: round 1 LOW (one MEDIUM, the same check), round 2 LOW, applied its byte-comparison suggestion. Held reason unchanged in the WR-01 case (source_gone once the job is gone; staged_invalid wording is the open WR-02 ruling). Nothing implemented.
 
 - 2026-12-06: Phase 131.1 SA gap plans 131.1-35..39 finished planning after five plan-checker and five Codex rounds (round 1 on 2026-12-02; owner approved one bounded pass beyond the three-iteration limit). Owner rulings D-67 ("held" in D-63 means held back from publication, no new Held state; a release whose clash is gone and whose listing shows more resumes), D-68 (a failed check removal followed by a restart is accepted and documented), D-69 (a mismatch hold is not cleared by a listing that only shows more; Delete staged copy is the only manual exit). Final: plan checker PASSED (3 info notes, 2 applied), Codex MEDIUM risk, READY TO EXECUTE. Plan 36 now has 50 new tests; plan 39 runs mutations M48-M85. Nothing implemented.
 
