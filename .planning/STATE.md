@@ -3,9 +3,9 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: executing
-stopped_at: "Completed 131.1-41 (mutation gate M86-M92 for the WR-01 staged-root guard: all caught; validation and UAT item 10 records); all 41 plans executed; next: re-verification of Phase 131.1, then Linux PR CI (UAT item 10), then NAS walkthrough items 4-7"
-last_updated: "2026-12-06T22:12:11.000Z"
-last_activity: 2026-12-06 -- Completed 131.1-41 (mutation gate for the WR-01 fix)
+stopped_at: "Phase 131.1 re-verified after WR-01 gap closure (plans 40-41): human_needed, 92/92 must-haves, no gaps; waiting on Linux PR CI (UAT item 10), owner rulings (UAT items 11-13) and NAS walkthrough items 4-7"
+last_updated: "2026-12-06T22:22:30.000Z"
+last_activity: 2026-12-06 -- Re-verified Phase 131.1 (human_needed, no gaps)
 progress:
   total_phases: 6
   completed_phases: 1
