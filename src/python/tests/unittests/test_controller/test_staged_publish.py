@@ -1801,6 +1801,539 @@ class TestStagedPublisher(_PublisherCase):
                          self._publish_twice("Other.mkv", self._evidence({"Other.mkv": 10})))
 
 
+class _CheckCase(_PublisherCase):
+    """
+    Helpers of the tests of a saved post-transfer check (D-58): a release
+    checked against a fresh seedbox listing and kept from the move, a gone
+    seedbox copy, a restart from a saved state text and a real state file.
+    """
+
+    def _listing(self, name, is_dir, **kwargs):
+        """The seedbox listing that matches the seeded release name."""
+        return self._evidence(dict(self.PACK_REMOTE) if is_dir else {name: 10}, **kwargs)
+
+    def _seed(self, name, is_dir):
+        return self._seed_pack(name=name) if is_dir else self._seed_file(name=name)
+
+    def _checked_but_held(self, name, is_dir):
+        """A complete release, matched by a fresh listing and held for a collision; returns its record id."""
+        rid = self._seed(name, is_dir)
+        with open(self._dl(name), "wb") as f:
+            f.write(b"d" * 7)
+        outcome = self._publish_twice(name, self._listing(name, is_dir))
+        self.assertEqual(staged_publish.HELD, outcome)
+        self.assertEqual("collision", self.own.held_reason(name))
+        self.assertTrue(self.own.has_verification(name), "no check was kept")
+        self.assertTrue(self.strict.saved, "the check was not saved durably")
+        self.assertIsNotNone(self._saved_record(self.strict.saved[-1], name).get("verified"))
+        return rid
+
+    def _gone(self, **kwargs):
+        return self._evidence(None, **kwargs)
+
+    def _restart_from(self, saved, strict=True):
+        """A new process started from the state text saved; the new publisher is probed."""
+        self.persist = ControllerPersist.from_str(saved, max_tracked_files=100)
+        self.ordinary = _Saver(self.calls, "persist", self.persist)
+        self.strict = _Saver(self.calls, "strict", self.persist)
+        self.reservations = RootReservations()
+        self._build(strict=strict)
+        self.assertTrue(self.pub.probe())
+        return self.persist, self.own, self.pub
+
+    def _state_file(self):
+        """A real state file written by the strict save; every durable attempt is counted."""
+        path = os.path.join(self.parent, "state.json")
+        self.durable_attempts = 0
+
+        def strict_cb():
+            self.durable_attempts += 1
+            self.persist.to_file(path, strict_dir_fsync=True)
+            self.strict.saved.append(self.persist.to_str())
+        self._build(strict_callback=strict_cb)
+        self.assertTrue(self.pub.probe())
+        return path
+
+    @staticmethod
+    def _state_text(path):
+        """The state file as it is on disk now (what a process restart reads)."""
+        with open(path, "r") as f:
+            return f.read()
+
+    def _fail_both_saves(self):
+        self.strict.fail_always = True
+        self.ordinary.fail_always = True
+
+    def _saves_work(self):
+        self.strict.fail_always = False
+        self.ordinary.fail_always = False
+
+    def _verified_in(self, saved, name):
+        record = self._saved_record(saved, name)
+        return None if record is None else record.get("verified")
+
+    def _own_lines(self, level, text, name=None):
+        return [m for m in self._messages(level)
+                if text in m and (name is None or sanitize_log_value(name) in m)]
+
+    def _assert_never_published(self, outcomes, name):
+        self.assertNotIn(staged_publish.PUBLISHED, outcomes)
+        self.assertFalse(os.path.lexists(self._dl(name)))
+
+
+class TestVerifiedSourceGone(_CheckCase):
+    """
+    A release whose staged copy matched a fresh seedbox listing keeps that
+    check with its record and is published from it when the seedbox copy is
+    gone or partly gone, only while the staged copy is exactly the checked
+    one (D-58, D-63). The disappearance itself is never evidence.
+    """
+
+    def test_checked_file_is_published_after_the_seedbox_copy_is_gone(self):
+        rid = self._checked_but_held(self.FILE, False)
+        before = self._lident(self._staged(rid, self.FILE))
+        os.remove(self._dl(self.FILE))
+        self.calls.clear()
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._gone()))
+        with open(self._dl(self.FILE), "rb") as f:
+            self.assertEqual(b"m" * 10, f.read())
+        record = self._rec(self.FILE)
+        self.assertTrue(record["complete"])
+        self.assertEqual("published", record["phase"])
+        self.assertEqual({self.FILE: self._with_run(before)}, record["files"])
+        self.assertNotIn("verified", record)
+        self.assertEqual(1, self.calls.count("rename"))
+        self.assertLess(self.calls.index("strict"), self.calls.index("rename"))
+        self.assertEqual(1, len(self._own_lines("info", "has not changed since", self.FILE)),
+                         self._messages("info"))
+
+    def test_checked_folder_is_published_after_the_seedbox_copy_is_gone(self):
+        rid = self._checked_but_held(self.PACK, True)
+        before = {rel: self._with_run(self._lident(self._staged(rid, self.PACK, *rel.split("/"))))
+                  for rel in self.PACK_FILES}
+        os.remove(self._dl(self.PACK))
+        self.calls.clear()
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.PACK, self._gone()))
+        self.assertTrue(os.path.isfile(self._dl(self.PACK, "e1.mkv")))
+        self.assertTrue(os.path.isfile(self._dl(self.PACK, "Season 1", "e2.mkv")))
+        record = self._rec(self.PACK)
+        self.assertTrue(record["complete"])
+        self.assertEqual("published", record["phase"])
+        self.assertEqual(before, record["files"])
+        self.assertNotIn("verified", record)
+        self.assertEqual(1, self.calls.count("rename"))
+        self.assertLess(self.calls.index("strict"), self.calls.index("rename"))
+
+    def test_complete_release_that_was_never_checked_stays_held_when_the_seedbox_copy_is_gone(self):
+        rid = self._seed_file()
+        for _ in range(2):
+            self.assertEqual(staged_publish.WAITING,
+                             self.pub.try_publish(self.FILE, self._file_ev(remote_ok=False)))
+        self.assertFalse(self.own.has_verification(self.FILE))
+        self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._gone()))
+        self.assertEqual(staged_publish.HELD, self.pub.try_publish(self.FILE, self._gone()))
+        self._assert_held(self.FILE, rid, "source_gone", self.pub.try_publish(self.FILE, self._gone()))
+        self.assertEqual([], self.renamed)
+        self.assertFalse(self.own.has_verification(self.FILE))
+
+    def test_a_gone_seedbox_copy_never_writes_a_check(self):
+        self._seed_file()
+        with open(self._dl(self.FILE), "wb") as f:
+            f.write(b"d" * 7)
+        for _ in range(4):
+            self.pub.try_publish(self.FILE, self._gone())
+            self.assertFalse(self.own.has_verification(self.FILE))
+        os.remove(self._dl(self.FILE))
+        outcomes = [self.pub.try_publish(self.FILE, self._gone()) for _ in range(2)]
+        self.assertNotIn(staged_publish.PUBLISHED, outcomes)
+        self.assertEqual("source_gone", self.own.held_reason(self.FILE))
+        self.assertFalse(self.own.has_verification(self.FILE))
+        for saved in self.strict.saved:
+            self.assertIsNone(self._verified_in(saved, self.FILE))
+
+    def test_changed_staged_copy_is_not_published(self):
+        outside = os.path.join(self.parent, "outside.mkv")
+        with open(outside, "wb") as f:
+            f.write(b"o" * 6)
+
+        def replaced(rid, name):
+            TestStagedPublisher._replace_with_same_size(self._staged(rid, name), b"z" * 10)
+
+        def appended(rid, name):
+            with open(self._staged(rid, name), "ab") as f:
+                f.write(b"x")
+
+        def touched(rid, name):
+            path = self._staged(rid, name)
+            st = os.lstat(path)
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+        def added(rid, name):
+            with open(self._staged(rid, name, "extra.mkv"), "wb") as f:
+                f.write(b"e")
+
+        def removed(rid, name):
+            os.remove(self._staged(rid, name, "Season 1", "e2.mkv"))
+
+        def linked(rid, name):
+            path = self._staged(rid, name, "e1.mkv")
+            os.remove(path)
+            os.symlink(outside, path)
+
+        cases = (("ChangedReplaced.mkv", False, replaced, True),
+                 ("ChangedAppended.mkv", False, appended, True),
+                 ("ChangedTouched.mkv", False, touched, True),
+                 ("ChangedAdded", True, added, True),
+                 ("ChangedRemoved", True, removed, True),
+                 ("ChangedLinked", True, linked, False))
+        for name, is_dir, change, capture_ok in cases:
+            with self.subTest(change.__name__):
+                rid = self._checked_but_held(name, is_dir)
+                change(rid, name)
+                os.remove(self._dl(name))
+                outcomes = [self.pub.try_publish(name, self._gone()) for _ in range(3)]
+                self._assert_never_published(outcomes, name)
+                self.assertEqual(staged_publish.HELD, outcomes[-1])
+                self.assertEqual("source_gone", self.own.held_reason(name))
+                self.assertTrue(os.path.lexists(self._staged(rid, name)))
+                if capture_ok:
+                    self.assertEqual(1, len(self._own_lines("warning", "is not the one that was checked", name)),
+                                     self._messages("warning"))
+
+    def test_checked_release_with_a_collision_stays_held_as_collision(self):
+        self._checked_but_held(self.FILE, False)
+        dest_before = _snapshot(self._dl(self.FILE))
+        for _ in range(3):
+            self.assertEqual(staged_publish.HELD, self.pub.try_publish(self.FILE, self._gone()))
+            self.assertEqual("collision", self.own.held_reason(self.FILE))
+            self.assertEqual(dest_before, _snapshot(self._dl(self.FILE)))
+        self.assertEqual([], self.renamed)
+        os.remove(self._dl(self.FILE))
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._gone()))
+
+    def test_a_larger_listing_during_a_collision_hold_removes_the_check(self):
+        self._checked_but_held(self.FILE, False)
+        self.assertEqual(staged_publish.HELD, self.pub.try_publish(self.FILE, self._evidence({self.FILE: 12})))
+        self.assertEqual("collision", self.own.held_reason(self.FILE))
+        self.assertFalse(self.own.has_verification(self.FILE))
+        self.assertIsNone(self._verified_in(self.strict.saved[-1], self.FILE))
+        # The check is gone: this is the first of the two scans that must miss it.
+        self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._gone()))
+        self.assertEqual("collision", self.own.held_reason(self.FILE))
+        os.remove(self._dl(self.FILE))
+        outcomes = [self.pub.try_publish(self.FILE, self._gone()) for _ in range(3)]
+        self._assert_never_published(outcomes, self.FILE)
+        self.assertEqual(staged_publish.HELD, outcomes[-1])
+        self.assertEqual("source_gone", self.own.held_reason(self.FILE))
+        self.assertEqual([], self.renamed)
+
+    def _listing_removes_the_check(self, prefix, remote, held_reason_free):
+        for keep_collision in (True, False):
+            with self.subTest(collision=keep_collision):
+                name = prefix + ("Kept" if keep_collision else "Free")
+                self._checked_but_held(name, True)
+                if not keep_collision:
+                    os.remove(self._dl(name))
+                outcome = self.pub.try_publish(name, self._evidence(dict(remote)))
+                self.assertFalse(self.own.has_verification(name))
+                if keep_collision:
+                    self.assertEqual(staged_publish.HELD, outcome)
+                    self.assertEqual("collision", self.own.held_reason(name))
+                    os.remove(self._dl(name))
+                else:
+                    self.assertEqual(staged_publish.HELD if held_reason_free else staged_publish.WAITING, outcome)
+                    self.assertEqual(held_reason_free, self.own.held_reason(name))
+                outcomes = [self.pub.try_publish(name, self._gone()) for _ in range(3)]
+                self._assert_never_published(outcomes, name)
+
+    def test_a_listing_with_an_extra_file_removes_the_check(self):
+        remote = dict(self.PACK_REMOTE)
+        remote["extra.mkv"] = 3
+        self._listing_removes_the_check("Extra", remote, None)
+
+    def test_a_listing_that_is_smaller_in_one_file_and_larger_in_another_removes_the_check(self):
+        self._listing_removes_the_check("Mixed", {"e1.mkv": 5, "Season 1/e2.mkv": 5}, "staged_invalid")
+
+    def test_a_held_release_is_compared_once_per_seedbox_scan(self):
+        self._checked_but_held(self.FILE, False)
+        counter = {"n": 0}
+
+        def counting(*args, **kwargs):
+            counter["n"] += 1
+            return _REAL_CAPTURE(*args, **kwargs)
+        with patch.object(staged_publish, "capture_staged_tree", counting):
+            evidence = self._evidence(dict(self.FILE_REMOTE), scan_id=500.0)
+            for _ in range(3):
+                self.assertEqual(staged_publish.HELD, self.pub.try_publish(self.FILE, evidence))
+            self.assertLessEqual(counter["n"], 1)
+            first = counter["n"]
+            self.assertEqual(staged_publish.HELD,
+                             self.pub.try_publish(self.FILE, self._evidence(dict(self.FILE_REMOTE), scan_id=501.0)))
+            self.assertEqual(first + 1, counter["n"])
+
+    def test_checked_release_waits_while_the_listing_is_not_fresh(self):
+        self._checked_but_held(self.FILE, False)
+        os.remove(self._dl(self.FILE))
+        for _ in range(2):
+            self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._gone(remote_ok=False)))
+        self.assertEqual([], self.renamed)
+        self.assertTrue(self.own.has_verification(self.FILE))
+
+    def test_failed_move_then_gone_seedbox_copy_is_published_on_the_next_try(self):
+        self._seed_file()
+        self.rename_errors[self.FILE] = OSError(errno.EXDEV, "cross-device")
+        self.assertEqual(staged_publish.HELD, self._publish_twice(self.FILE, self._file_ev()))
+        self.assertEqual("publish_failed", self.own.held_reason(self.FILE))
+        self.assertIsNotNone(self._verified_in(self.strict.saved[-1], self.FILE))
+        del self.rename_errors[self.FILE]
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._gone()))
+
+    def test_keeping_a_check_adds_no_save(self):
+        with self.subTest("plain publication"):
+            self._seed_file()
+            self.calls.clear()
+            self.assertEqual(staged_publish.PUBLISHED, self._publish_twice(self.FILE, self._file_ev()))
+            before_move = self.calls[:self.calls.index("rename")]
+            self.assertEqual(1, before_move.count("strict"))
+            self.assertEqual(0, before_move.count("persist"))
+        with self.subTest("held for a collision"):
+            name = "Second.mkv"
+            self.calls.clear()
+            self._checked_but_held(name, False)
+            self.assertEqual(1, self.calls.count("strict"))
+            ordinary_n, strict_n = self.ordinary.n, self.strict.n
+            for _ in range(3):
+                self.assertEqual(staged_publish.HELD, self.pub.try_publish(name, self._listing(name, False)))
+            self.assertEqual((ordinary_n, strict_n), (self.ordinary.n, self.strict.n))
+
+    def test_within_one_run_a_changed_device_number_is_not_published(self):
+        self._checked_but_held(self.FILE, False)
+        os.remove(self._dl(self.FILE))
+
+        def renumbered(*args, **kwargs):
+            tree = _REAL_CAPTURE(*args, **kwargs)
+            files = {rel: dict(ident, dev=ident["dev"] + 1) for rel, ident in tree.files.items()}
+            return staged_publish.StagedTree(tree.ok, files, tree.problem)
+        with patch.object(staged_publish, "capture_staged_tree", renumbered):
+            outcomes = [self.pub.try_publish(self.FILE, self._gone()) for _ in range(3)]
+        self._assert_never_published(outcomes, self.FILE)
+        self.assertEqual("source_gone", self.own.held_reason(self.FILE))
+
+    def _assert_published_from_check(self, name):
+        record = self._rec(name)
+        self.assertTrue(record["complete"])
+        self.assertEqual(1, self.calls.count("rename"))
+        self.assertLess(self.calls.index("strict"), self.calls.index("rename"))
+
+    def test_a_listing_with_less_than_staging_keeps_the_check_and_the_release_is_published(self):
+        with self.subTest("a file missing from the listing, collision kept, then removed"):
+            name = "LessPackA"
+            self._checked_but_held(name, True)
+            less = {"e1.mkv": 6}
+            self.assertEqual(staged_publish.HELD, self.pub.try_publish(name, self._evidence(dict(less))))
+            self.assertEqual("collision", self.own.held_reason(name))
+            self.assertTrue(self.own.has_verification(name))
+            os.remove(self._dl(name))
+            self.calls.clear()
+            self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(name, self._evidence(dict(less))))
+            self.assertTrue(os.path.isfile(self._dl(name, "e1.mkv")))
+            self.assertTrue(os.path.isfile(self._dl(name, "Season 1", "e2.mkv")))
+            self._assert_published_from_check(name)
+        with self.subTest("a single file listed smaller"):
+            name = "LessFileB.mkv"
+            self._checked_but_held(name, False)
+            os.remove(self._dl(name))
+            self.calls.clear()
+            self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(name, self._evidence({name: 4})))
+            self._assert_published_from_check(name)
+        with self.subTest("a folder file listed one byte smaller"):
+            name = "LessPackC"
+            self._checked_but_held(name, True)
+            os.remove(self._dl(name))
+            self.calls.clear()
+            self.assertEqual(staged_publish.PUBLISHED,
+                             self.pub.try_publish(name, self._evidence({"e1.mkv": 5, "Season 1/e2.mkv": 4})))
+            self._assert_published_from_check(name)
+
+    def test_less_than_staging_with_a_changed_staged_copy_is_not_published(self):
+        name = "LessChanged"
+        rid = self._checked_but_held(name, True)
+        os.remove(self._dl(name))
+        TestStagedPublisher._replace_with_same_size(self._staged(rid, name, "e1.mkv"), b"z" * 6)
+        outcome = self.pub.try_publish(name, self._evidence({"e1.mkv": 5, "Season 1/e2.mkv": 4}))
+        self.assertEqual(staged_publish.HELD, outcome)
+        self.assertEqual("staged_invalid", self.own.held_reason(name))
+        self.assertEqual([], self.renamed)
+        self.assertTrue(self.own.has_verification(name))
+        self.assertEqual(1, len(self._own_lines("warning", "is not the one that was checked", name)),
+                         self._messages("warning"))
+
+    def test_less_than_staging_without_a_check_is_held_as_before(self):
+        rid = self._seed_pack()
+        outcome = self._publish_twice(self.PACK, self._evidence({"e1.mkv": 6}))
+        self._assert_held(self.PACK, rid, "staged_invalid", outcome)
+        self.assertFalse(self.own.has_verification(self.PACK))
+
+    def test_no_check_is_saved_while_the_release_is_stopped(self):
+        rid = self._seed_file()
+        self.persist.stopped_file_names.add(self.FILE)
+        for _ in range(4):
+            self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._file_ev()))
+            self.assertFalse(self.own.has_verification(self.FILE))
+        for saved in self.strict.saved:
+            self.assertIsNone(self._verified_in(saved, self.FILE))
+        self.persist.stopped_file_names.discard(self.FILE)
+        outcomes = [self.pub.try_publish(self.FILE, self._gone()) for _ in range(5)]
+        self.assertNotIn(staged_publish.PUBLISHED, outcomes)
+        self.assertEqual(staged_publish.HELD, outcomes[-1])
+        self.assertEqual("source_gone", self.own.held_reason(self.FILE))
+        self.assertEqual([], self.renamed)
+        self.assertTrue(os.path.isfile(self._staged(rid, self.FILE)))
+
+    def test_no_check_is_saved_while_safe_moves_are_unavailable(self):
+        self._seed_file()
+        with patch.object(staged_publish, "probe_no_replace", return_value=False):
+            self.assertFalse(self.pub.probe())
+            self.assertEqual("unavailable", self.own.safe_publish_status)
+            for _ in range(4):
+                self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._file_ev()))
+                self.assertFalse(self.own.has_verification(self.FILE))
+        self.assertTrue(self.pub.probe())
+        outcomes = [self.pub.try_publish(self.FILE, self._gone()) for _ in range(5)]
+        self.assertNotIn(staged_publish.PUBLISHED, outcomes)
+        self.assertEqual(staged_publish.HELD, outcomes[-1])
+        self.assertEqual("source_gone", self.own.held_reason(self.FILE))
+        # The probe's own moves go through the recording mover; only the release counts.
+        self.assertNotIn(self.FILE, self.renamed)
+
+    def test_an_over_limit_listing_removes_the_check(self):
+        self._checked_but_held(self.PACK, True)
+        outcome = self.pub.try_publish(self.PACK, self._evidence(None, too_many=True))
+        self.assertEqual(staged_publish.HELD, outcome)
+        self.assertEqual("staged_invalid", self.own.held_reason(self.PACK))
+        self.assertFalse(self.own.has_verification(self.PACK))
+        self.assertIsNone(self._verified_in(self.strict.saved[-1], self.PACK))
+        os.remove(self._dl(self.PACK))
+        outcomes = [self.pub.try_publish(self.PACK, self._gone()) for _ in range(3)]
+        self._assert_never_published(outcomes, self.PACK)
+        self.assertEqual(staged_publish.HELD, outcomes[-1])
+        self.assertEqual("source_gone", self.own.held_reason(self.PACK))
+        self.assertEqual([], self.renamed)
+
+    def test_an_over_limit_listing_that_is_not_fresh_keeps_the_check(self):
+        """A listing that is not fresh is never evidence, in either direction: it removes no check."""
+        self._checked_but_held(self.PACK, True)
+        strict_n = self.strict.n
+        outcome = self.pub.try_publish(self.PACK, self._evidence(None, too_many=True, remote_ok=False))
+        self.assertEqual(staged_publish.HELD, outcome)
+        self.assertEqual("staged_invalid", self.own.held_reason(self.PACK))
+        self.assertTrue(self.own.has_verification(self.PACK))
+        self.assertEqual(strict_n, self.strict.n)
+        os.remove(self._dl(self.PACK))
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.PACK, self._gone()))
+        self.assertTrue(os.path.isfile(self._dl(self.PACK, "e1.mkv")))
+        self.assertTrue(os.path.isfile(self._dl(self.PACK, "Season 1", "e2.mkv")))
+
+    def test_a_removed_collision_after_a_larger_listing_clears_the_held_reason(self):
+        rid = self._checked_but_held(self.FILE, False)
+        self.assertEqual(staged_publish.HELD, self.pub.try_publish(self.FILE, self._evidence({self.FILE: 12})))
+        self.assertEqual("collision", self.own.held_reason(self.FILE))
+        os.remove(self._dl(self.FILE))
+        self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._evidence({self.FILE: 12})))
+        self.assertIsNone(self.own.held_reason(self.FILE))
+        self.assertIsNone(self._saved_record(self.ordinary.saved[-1], self.FILE)["held_reason"])
+        self.assertFalse(self.own.has_verification(self.FILE))
+        self.assertEqual([], self.renamed)
+        outcomes = [self.pub.try_publish(self.FILE, self._gone()) for _ in range(3)]
+        self._assert_never_published(outcomes, self.FILE)
+        self.assertEqual(staged_publish.HELD, outcomes[-1])
+        self.assertEqual("source_gone", self.own.held_reason(self.FILE))
+        self.assertTrue(os.path.isfile(self._staged(rid, self.FILE)))
+
+    def test_a_removed_collision_clears_the_held_reason_of_a_partial_release(self):
+        name = "PartialFree.mkv"
+        rid = self._seed_file(name=name, data=b"p" * 4)
+        with open(self._dl(name), "wb") as f:
+            f.write(b"d" * 7)
+        self.assertEqual(staged_publish.HELD, self._publish_twice(name, self._evidence({name: 10})))
+        self.assertEqual("collision", self.own.held_reason(name))
+        os.remove(self._dl(name))
+        self.assertEqual(staged_publish.WAITING, self.pub.try_publish(name, self._evidence({name: 10})))
+        self.assertIsNone(self.own.held_reason(name))
+        self.assertIsNone(self._saved_record(self.ordinary.saved[-1], name)["held_reason"])
+        self.assertFalse(self.own.has_verification(name))
+        self.assertEqual([], self.renamed)
+        with open(self._staged(rid, name), "rb") as f:
+            self.assertEqual(b"p" * 4, f.read())
+
+    def _failed_move(self):
+        rid = self._seed_file()
+        self.rename_errors[self.FILE] = OSError(errno.EXDEV, "cross-device")
+        self.assertEqual(staged_publish.HELD, self._publish_twice(self.FILE, self._file_ev()))
+        self.assertEqual("publish_failed", self.own.held_reason(self.FILE))
+        return rid
+
+    def test_a_failed_move_reason_is_cleared_when_a_listing_shows_more(self):
+        self._failed_move()
+        self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._evidence({self.FILE: 12})))
+        self.assertIsNone(self.own.held_reason(self.FILE))
+        self.assertIsNone(self._saved_record(self.ordinary.saved[-1], self.FILE)["held_reason"])
+        self.assertFalse(self.own.has_verification(self.FILE))
+        # The failed move is in self.renamed: the fixture notes the attempt before it raises.
+        moves = self.renamed.count(self.FILE)
+        self.assertEqual(1, moves)
+        del self.rename_errors[self.FILE]
+        outcomes = [self.pub.try_publish(self.FILE, self._gone()) for _ in range(3)]
+        self.assertNotIn(staged_publish.PUBLISHED, outcomes)
+        self.assertEqual(staged_publish.HELD, outcomes[-1])
+        self.assertEqual("source_gone", self.own.held_reason(self.FILE))
+        self.assertEqual(moves, self.renamed.count(self.FILE))
+
+    def test_a_failed_move_keeps_its_reason_until_a_listing_shows_more(self):
+        self._failed_move()
+        self.assertEqual(staged_publish.WAITING,
+                         self.pub.try_publish(self.FILE, self._file_ev(remote_ok=False)))
+        self.assertEqual("publish_failed", self.own.held_reason(self.FILE))
+        root = self._staging_root()
+        os.rename(root, root + "-aside")
+        try:
+            self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._file_ev()))
+            self.assertEqual("publish_failed", self.own.held_reason(self.FILE))
+        finally:
+            os.rename(root + "-aside", root)
+        self.assertEqual(staged_publish.HELD, self.pub.try_publish(self.FILE, self._file_ev()))
+        self.assertEqual("publish_failed", self.own.held_reason(self.FILE))
+
+    def test_a_mismatch_hold_keeps_its_reason_when_a_listing_shows_only_more(self):
+        """
+        Owner ruling D-69: a release held because its staged copy did not
+        match the seedbox keeps that reason when a later listing shows only
+        more than staging. Only a stored collision reason, and a failed-move
+        reason on MORE, are cleared so that a release resumes (D-67).
+        """
+        rid = self._seed_pack()
+        outcome = self._publish_twice(self.PACK, self._evidence({"e1.mkv": 5, "Season 1/e2.mkv": 5}))
+        self._assert_held(self.PACK, rid, "staged_invalid", outcome)
+        strict_n = self.strict.n
+        renamed = list(self.renamed)
+        for _ in range(3):
+            outcome = self.pub.try_publish(self.PACK, self._evidence({"e1.mkv": 6, "Season 1/e2.mkv": 5}))
+            self.assertEqual(staged_publish.WAITING, outcome)
+            self.assertEqual("staged_invalid", self.own.held_reason(self.PACK))
+            self.assertEqual("staged_invalid", self._saved_record(self.ordinary.saved[-1], self.PACK)["held_reason"])
+            self.assertFalse(self.own.has_verification(self.PACK))
+            for saved in self.strict.saved:
+                self.assertIsNone(self._verified_in(saved, self.PACK))
+        extra = {"e1.mkv": 6, "Season 1/e2.mkv": 4, "extra.mkv": 1}
+        self.pub.try_publish(self.PACK, self._evidence(extra))
+        self.assertEqual("staged_invalid", self.own.held_reason(self.PACK))
+        self.assertEqual(strict_n, self.strict.n)
+        self.assertEqual(renamed, self.renamed)
+        self.assertFalse(os.path.lexists(self._dl(self.PACK)))
+        self.assertTrue(os.path.isfile(self._staged(rid, self.PACK, "e1.mkv")))
+        self.assertTrue(os.path.isfile(self._staged(rid, self.PACK, "Season 1", "e2.mkv")))
+
+
 class TestStagedPublisherCrashRecovery(_PublisherCase):
     """
     Startup recovery and in-run resolution of pending publications (STAGE-03, D-36, D-39, D-51, D-53).
