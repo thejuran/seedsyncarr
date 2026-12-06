@@ -36,6 +36,7 @@ deleted, and it deletes nothing.
 
 import collections
 import enum
+import hashlib
 import os
 import stat
 import threading
@@ -1039,6 +1040,113 @@ class TransferOwnership:
             return False
         self.logger.warning("Completion of '{}' was not saved; it stays pending".format(sanitize_log_value(name)))
         return True
+
+    # Saved post-transfer check. A fingerprint (file count and two SHA-256
+    # digests) of a staged copy that matched a seedbox listing from a scan
+    # started after lftp let go of the release (D-58). Only the publisher
+    # writes one; like the transitions above, none of these methods saves.
+
+    @staticmethod
+    def _verification_digests(files) -> Optional[Tuple[int, str, str]]:
+        """
+        Count, digest and digest_dev of an identity map, or None when it is refused.
+
+        files maps a relative path to an identity with exactly the keys size,
+        mtime_ns, ino and dev (ints, not bools, ino > 0). Refused: anything
+        else, an empty map, more than OWNERSHIP_MAX_FILES_PER_ROOT entries or
+        an unclean path. Each path in sorted order gives one line: the path
+        as UTF-8 (surrogateescape), then size, mtime_ns and ino as decimal
+        text, separated by a zero byte and ended by a newline; digest_dev
+        adds dev as a fifth part. A path holds no zero byte, so two different
+        maps never give the same lines.
+        """
+        if not isinstance(files, dict) or not files:
+            return None
+        if len(files) > ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT:
+            return None
+        if not all(TransferOwnership._clean_rel(rel) for rel in files):
+            return None
+        digest = hashlib.sha256()
+        digest_dev = hashlib.sha256()
+        for rel in sorted(files):
+            identity = files[rel]
+            if not isinstance(identity, dict) or set(identity.keys()) != set(_IDENTITY_FIELDS):
+                return None
+            if not all(_is_int(identity[field]) for field in _IDENTITY_FIELDS):
+                return None
+            if identity["ino"] <= 0:
+                return None
+            try:
+                encoded = rel.encode("utf-8", "surrogateescape")
+            except UnicodeEncodeError:
+                return None
+            parts = [encoded]
+            parts.extend(str(identity[field]).encode("ascii") for field in ("size", "mtime_ns", "ino"))
+            digest.update(b"\x00".join(parts) + b"\n")
+            parts.append(str(identity["dev"]).encode("ascii"))
+            digest_dev.update(b"\x00".join(parts) + b"\n")
+        return len(files), digest.hexdigest(), digest_dev.hexdigest()
+
+    def record_verification(self, name: str, files: Dict[str, dict]) -> bool:
+        """
+        Keep a passed post-transfer check of name's staged copy with its record.
+
+        True when the stored value changed (a check with equal digests from
+        an earlier run is restamped with this run). False, with nothing
+        changed, for an unsafe name, a record not in phase transferring, or
+        an identity map _verification_digests refuses.
+        """
+        if not self._safe_name(name):
+            return False
+        digests = self._verification_digests(files)
+        if digests is None:
+            return False
+        if self._persist.ownership_phase(name) != "transferring":
+            return False
+        count, digest, digest_dev = digests
+        marker = {"count": count, "digest": digest, "digest_dev": digest_dev, "run": self._run_id}
+        if not self._persist.ownership_set_verified(name, marker):
+            return False
+        self.logger.debug("Staged copy of '{}' matched the seedbox; the check is kept with its record".format(
+            sanitize_log_value(name)))
+        return True
+
+    def clear_verification(self, name: str) -> bool:
+        """Remove the saved post-transfer check of name's record; True when there was one."""
+        if not self._safe_name(name):
+            return False
+        return self._persist.ownership_set_verified(name, None)
+
+    def has_verification(self, name: str) -> bool:
+        """True when name's record keeps a saved post-transfer check."""
+        if not self._safe_name(name):
+            return False
+        return self._persist.ownership_verified(name) is not None
+
+    def verification_matches(self, name: str, files: Dict[str, dict]) -> bool:
+        """
+        True when files is, file for file, the staged copy whose check name's record keeps.
+
+        Within the process run that saved the check the device number is
+        compared as well; after a restart it is not, because device numbers
+        can change across a restart while the files are untouched (D-23). A
+        missing, malformed or different saved check, or a map
+        _verification_digests refuses, answers False.
+        """
+        if not self._safe_name(name):
+            return False
+        stored = self._persist.ownership_verified(name)
+        if stored is None or not ControllerPersist._valid_ownership_verified(stored):
+            return False
+        digests = self._verification_digests(files)
+        if digests is None:
+            return False
+        count, digest, digest_dev = digests
+        if count != stored["count"]:
+            return False
+        if stored["run"] == self._run_id:
+            return digest_dev == stored["digest_dev"]
+        return digest == stored["digest"]
 
     # Recovery of a pending publication
 

@@ -1567,3 +1567,181 @@ class TestStagingUnavailable(BaseStagingTestCase):
         self._assert_records(records)
         self._remount()
         self._assert_staged_data(rid, data)
+
+
+def _idents(**sizes):
+    """An identity map as capture_staged_tree returns it: "<key>.mkv" -> identity, distinct inodes."""
+    return {
+        "{}.mkv".format(key): {"size": size, "mtime_ns": 1_700_000_000_000_000_000 + index,
+                               "ino": 2000 + index, "dev": 7}
+        for index, (key, size) in enumerate(sorted(sizes.items()), start=1)
+    }
+
+
+def _with(files, rel, **changes):
+    """A deep copy of files with one identity's fields changed."""
+    result = {path: dict(identity) for path, identity in files.items()}
+    result[rel].update(changes)
+    return result
+
+
+def _dev_shifted(files):
+    """A deep copy of files with every device number increased by one."""
+    return {path: dict(identity, dev=identity["dev"] + 1) for path, identity in files.items()}
+
+
+class TestVerificationMarker(BaseStagingTestCase):
+    """The saved post-transfer check kept with a staged record (D-58, D-23)."""
+
+    def _recorded(self, name="Pack"):
+        self._seed(name)
+        files = _idents(a=10, b=20)
+        self.assertTrue(self.own.record_verification(name, files))
+        return files
+
+    def _restarted(self):
+        """A second ownership object over the reloaded state file (a new run id)."""
+        persist2 = ControllerPersist.from_str(self.persist.to_str())
+        own2 = TransferOwnership(self.context, persist2, self.logger, persist_callback=MagicMock())
+        self.assertNotEqual(self.own._run_id, own2._run_id)
+        return own2
+
+    def test_record_then_match(self):
+        files = self._recorded()
+        self.assertTrue(self.own.has_verification("Pack"))
+        self.assertTrue(self.own.verification_matches("Pack", files))
+        self.assertFalse(self.own.record_verification("Pack", files))
+        self.assertTrue(self.own.verification_matches("Pack", files))
+
+    def test_match_is_exact(self):
+        files = self._recorded()
+        added = dict(files)
+        added["c.mkv"] = {"size": 30, "mtime_ns": 1, "ino": 3000, "dev": 7}
+        removed = {path: identity for path, identity in files.items() if path != "b.mkv"}
+        renamed = {("c.mkv" if path == "b.mkv" else path): identity for path, identity in files.items()}
+        cases = {
+            "size": _with(files, "a.mkv", size=11),
+            "mtime_ns": _with(files, "a.mkv", mtime_ns=files["a.mkv"]["mtime_ns"] + 1),
+            "ino": _with(files, "a.mkv", ino=9999),
+            "dev": _with(files, "a.mkv", dev=8),
+            "added": added,
+            "removed": removed,
+            "renamed": renamed,
+        }
+        for case, other in cases.items():
+            with self.subTest(case=case):
+                self.assertFalse(self.own.verification_matches("Pack", other))
+        self.assertTrue(self.own.verification_matches("Pack", files))
+
+    def test_no_marker_never_matches(self):
+        self._seed("Pack")
+        self.assertFalse(self.own.has_verification("Pack"))
+        self.assertFalse(self.own.verification_matches("Pack", _idents(a=10, b=20)))
+        self.assertFalse(self.own.verification_matches("Pack", {}))
+        self.assertFalse(self.own.verification_matches("Unknown", _idents(a=10)))
+
+    def test_malformed_maps_are_refused(self):
+        self._seed("Pack")
+        good = _idents(a=10, b=20)
+        missing = _with(good, "a.mkv")
+        del missing["a.mkv"]["ino"]
+        cases = {
+            "empty": {},
+            "missing_field": missing,
+            "extra_field": _with(good, "a.mkv", run="r"),
+            "bool_field": _with(good, "a.mkv", size=True),
+            "inode_zero": _with(good, "a.mkv", ino=0),
+            "unclean_path": {"../x": dict(good["a.mkv"]), "b.mkv": dict(good["b.mkv"])},
+            "not_a_dict": [("a.mkv", good["a.mkv"])],
+        }
+        for case, files in cases.items():
+            with self.subTest(case=case):
+                self.assertFalse(self.own.record_verification("Pack", files))
+                self.assertFalse(self.own.has_verification("Pack"))
+                self.assertTrue(self.own.record_verification("Pack", good))
+                self.assertFalse(self.own.verification_matches("Pack", files))
+                self.assertTrue(self.own.clear_verification("Pack"))
+        with self.subTest(case="too_many"):
+            with patch.object(ControllerPersist, "OWNERSHIP_MAX_FILES_PER_ROOT", 2):
+                too_many = _idents(a=10, b=20, c=30)
+                self.assertFalse(self.own.record_verification("Pack", too_many))
+                self.assertFalse(self.own.has_verification("Pack"))
+                self.assertTrue(self.own.record_verification("Pack", good))
+                self.assertFalse(self.own.verification_matches("Pack", too_many))
+
+    def test_digest_does_not_depend_on_insertion_order(self):
+        files = self._recorded()
+        reordered = {path: dict(files[path]) for path in reversed(list(files))}
+        self.assertNotEqual(list(files), list(reordered))
+        self.assertTrue(self.own.verification_matches("Pack", reordered))
+
+    def test_recording_is_refused_outside_phase_transferring(self):
+        self._seed("Publishing", phase="publishing", pending_files={"e1.mkv": dict(_identity(), run="r")})
+        self._seed("Published", phase="published")
+        self._seed("Unverified", phase="unverified")
+        files = _idents(a=10)
+        for name in ("Publishing", "Published", "Unverified", "..", "a/b"):
+            with self.subTest(name=name):
+                before = self.persist.ownership_get(name)
+                self.assertFalse(self.own.record_verification(name, files))
+                self.assertFalse(self.own.has_verification(name))
+                self.assertEqual(before, self.persist.ownership_get(name))
+
+    def test_after_a_restart_the_device_number_is_not_compared(self):
+        files = self._recorded()
+        own2 = self._restarted()
+        self.assertTrue(own2.has_verification("Pack"))
+        self.assertTrue(own2.verification_matches("Pack", _dev_shifted(files)))
+        self.assertTrue(own2.verification_matches("Pack", files))
+        self.assertFalse(own2.verification_matches("Pack", _with(files, "b.mkv", ino=9999)))
+
+    def test_within_one_run_the_device_number_is_compared(self):
+        files = self._recorded()
+        self.assertFalse(self.own.verification_matches("Pack", _dev_shifted(files)))
+
+    def test_recording_again_after_a_restart_restamps_the_run(self):
+        files = self._recorded()
+        own2 = self._restarted()
+        self.assertTrue(own2.record_verification("Pack", files))
+        self.assertFalse(own2.verification_matches("Pack", _dev_shifted(files)))
+        self.assertTrue(own2.verification_matches("Pack", files))
+
+    def test_clear_verification(self):
+        self._recorded()
+        self.assertTrue(self.own.clear_verification("Pack"))
+        self.assertFalse(self.own.has_verification("Pack"))
+        self.assertFalse(self.own.clear_verification("Pack"))
+        self.assertNotIn("verified", self.persist.ownership_get("Pack"))
+
+    def test_marker_lifecycle_through_the_record_transitions(self):
+        self._recorded("Pack")
+        self._begin("Pack")
+        self.assertTrue(self.own.has_verification("Pack"))
+        self.assertTrue(self.own.abort_publication("Pack", "publish_failed"))
+        self.assertTrue(self.own.has_verification("Pack"))
+        self._begin("Pack")
+        self.assertTrue(self.own.complete_publication("Pack"))
+        self.assertFalse(self.own.has_verification("Pack"))
+        self.assertNotIn("verified", self.persist.ownership_get("Pack"))
+
+        self._recorded("Two")
+        self.assertTrue(self.own.mark_unverified("Two"))
+        self.assertFalse(self.own.has_verification("Two"))
+        self.assertNotIn("verified", self.persist.ownership_get("Two"))
+
+        self._recorded("Three")
+        self._begin("Three")
+        self.assertTrue(self.own.complete_publication("Three"))
+        self.own.confirm_completion("Three")
+        self.assertEqual(ClaimResult.FRESH, self.own.claim("Three", True))
+        self.assertEqual("transferring", self.own.phase("Three"))
+        self.assertFalse(self.own.has_verification("Three"))
+        self.assertNotIn("verified", self.persist.ownership_get("Three"))
+
+    def test_recording_does_not_save(self):
+        files = self._recorded()
+        self.own.has_verification("Pack")
+        self.own.verification_matches("Pack", files)
+        self.own.clear_verification("Pack")
+        self.own.record_verification("Pack", files)
+        self.persist_callback.assert_not_called()
