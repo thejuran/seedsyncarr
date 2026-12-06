@@ -942,3 +942,177 @@ class TestControllerPersistStagingFields(unittest.TestCase):
             q.ownership_put("big", _record(complete=True, files=two))
             q.ownership_put("big2", _record(complete=True, files=two))
             self.assertEqual(["u", "big2"], q.ownership_roots())
+
+
+# A valid saved post-transfer check: count, two 64-character lowercase hex
+# digests and the run that made it.
+_VERIFIED = {"count": 2, "digest": "a" * 64, "digest_dev": "b" * 64, "run": "run-a"}
+
+
+def _verified(**overrides):
+    """A copy of the valid saved check, with optional field overrides."""
+    marker = dict(_VERIFIED)
+    marker.update(overrides)
+    return marker
+
+
+class TestOwnershipVerifiedMarker(unittest.TestCase):
+    """The saved post-transfer check on a staged ownership record (D-58)."""
+
+    def _content(self, ownership):
+        return json.dumps({"downloaded": [], "extracted": [], "ownership": ownership})
+
+    def test_marker_is_stored_and_returned_as_a_copy(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record())
+        self.assertTrue(p.ownership_set_verified("a", _verified()))
+        got = p.ownership_verified("a")
+        self.assertEqual(_VERIFIED, got)
+        got["count"] = 99
+        self.assertEqual(_VERIFIED, p.ownership_verified("a"))
+        self.assertFalse(p.ownership_set_verified("a", _verified()))
+        self.assertEqual(_VERIFIED, p.ownership_get("a")["verified"])
+
+    def test_marker_is_refused_outside_phase_transferring(self):
+        p = ControllerPersist()
+        p.ownership_put("publishing", _staged_record(phase="publishing", pending={"x": _ident()}))
+        p.ownership_put("published", _staged_record(phase="published", complete=True, files={"x": _ident()}))
+        p.ownership_put("unverified", _staged_record(phase="unverified", held_reason="unverified"))
+        p.ownership_put("legacy", _record())
+        for name in ("publishing", "published", "unverified", "legacy", "missing"):
+            with self.subTest(name=name):
+                self.assertFalse(p.ownership_set_verified(name, _verified()))
+                self.assertIsNone(p.ownership_verified(name))
+                record = p.ownership_get(name)
+                if record is not None:
+                    self.assertNotIn("verified", record)
+
+    def test_malformed_marker_is_refused(self):
+        cap = ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT
+        missing = _verified()
+        del missing["run"]
+        cases = {
+            "missing_key": missing,
+            "extra_key": _verified(extra=1),
+            "count_zero": _verified(count=0),
+            "count_bool": _verified(count=True),
+            "count_above_cap": _verified(count=cap + 1),
+            "digest_63": _verified(digest="a" * 63),
+            "digest_upper": _verified(digest="A" + "a" * 63),
+            "digest_not_str": _verified(digest_dev=5),
+            "empty_run": _verified(run=""),
+            "not_a_dict": ["count", 2],
+        }
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record())
+        for case, marker in cases.items():
+            with self.subTest(case=case):
+                self.assertFalse(p.ownership_set_verified("a", marker))
+                self.assertIsNone(p.ownership_verified("a"))
+                self.assertNotIn("verified", p.ownership_get("a"))
+
+    def test_none_removes_the_marker(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record())
+        self.assertTrue(p.ownership_set_verified("a", _verified()))
+        self.assertTrue(p.ownership_set_verified("a", None))
+        self.assertIsNone(p.ownership_verified("a"))
+        self.assertNotIn("verified", p.ownership_get("a"))
+        self.assertFalse(p.ownership_set_verified("a", None))
+
+    def test_marker_survives_publishing_and_back(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record())
+        self.assertTrue(p.ownership_set_verified("a", _verified()))
+        self.assertTrue(p.ownership_set_phase("a", "publishing", pending_files={"x": _ident()}))
+        self.assertEqual(_VERIFIED, p.ownership_verified("a"))
+        self.assertTrue(p.ownership_set_phase("a", "transferring", held_reason="collision"))
+        self.assertEqual(_VERIFIED, p.ownership_verified("a"))
+
+    def test_marker_is_removed_when_the_record_is_published(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record())
+        self.assertTrue(p.ownership_set_verified("a", _verified()))
+        self.assertTrue(p.ownership_set_phase("a", "publishing", pending_files={"x": _ident()}))
+        self.assertTrue(p.ownership_mark_complete("a", {"x": _ident()}))
+        self.assertNotIn("verified", p.ownership_get("a"))
+        self.assertIsNone(p.ownership_verified("a"))
+
+    def test_marker_is_removed_when_the_record_becomes_an_unverified_notice(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record())
+        self.assertTrue(p.ownership_set_verified("a", _verified()))
+        self.assertTrue(p.ownership_set_phase("a", "unverified", held_reason="unverified"))
+        self.assertNotIn("verified", p.ownership_get("a"))
+        self.assertIsNone(p.ownership_verified("a"))
+
+    def test_marker_round_trips_through_the_state_file(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record(held_reason="collision"))
+        self.assertTrue(p.ownership_set_verified("a", _verified()))
+        loaded = ControllerPersist.from_str(p.to_str())
+        self.assertEqual(_VERIFIED, loaded.ownership_verified("a"))
+        self.assertEqual(p.ownership_get("a"), loaded.ownership_get("a"))
+
+    def test_marker_does_not_count_as_files(self):
+        p = ControllerPersist()
+        p.ownership_put("a", _staged_record())
+        p.ownership_put("b", _staged_record(phase="published", complete=True, files={"x": _ident()}))
+        before = p.get_eviction_stats()["ownership_file_count"]
+        cap = ControllerPersist.OWNERSHIP_MAX_FILES_PER_ROOT
+        self.assertTrue(p.ownership_set_verified("a", _verified(count=cap)))
+        self.assertEqual(before, p.get_eviction_stats()["ownership_file_count"])
+
+    def test_record_validation_rejects_a_marker_in_the_wrong_place(self):
+        p = ControllerPersist()
+        published = _staged_record(phase="published", complete=True, files={"x": _ident()})
+        published["verified"] = _verified()
+        malformed = _staged_record()
+        malformed["verified"] = _verified(count=0)
+        for name, record in (("published", published), ("malformed", malformed)):
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    p.ownership_put(name, record)
+        self.assertEqual([], p.ownership_roots())
+
+    def test_load_drops_only_a_malformed_marker(self):
+        broken = _staged_record()
+        broken["verified"] = {"count": 1}
+        good = _staged_record(held_reason="collision")
+        good["verified"] = _verified()
+        ownership = {"SecretAlpha": broken, "SecretBeta": good}
+        with self.assertLogs("ControllerPersist", level="WARNING") as logs:
+            persist = ControllerPersist.from_str(self._content(ownership))
+        self.assertEqual(["SecretAlpha", "SecretBeta"], persist.ownership_roots())
+        self.assertNotIn("verified", persist.ownership_get("SecretAlpha"))
+        self.assertEqual("transferring", persist.ownership_phase("SecretAlpha"))
+        self.assertEqual(_VERIFIED, persist.ownership_verified("SecretBeta"))
+        self.assertEqual(1, len(logs.records))
+        message = logs.records[0].getMessage()
+        self.assertIn("Dropped the saved seedbox check of 1 transfer record(s)", message)
+        self.assertNotIn("SecretAlpha", message)
+        self.assertNotIn("SecretBeta", message)
+
+    def test_load_drops_a_marker_on_a_published_record(self):
+        published = _staged_record(phase="published", complete=True, files={"x": _ident()})
+        published["verified"] = _verified()
+        persist = ControllerPersist.from_str(self._content({"a": published}))
+        record = persist.ownership_get("a")
+        self.assertIsNotNone(record)
+        self.assertTrue(record["complete"])
+        self.assertEqual("published", record["phase"])
+        self.assertNotIn("verified", record)
+
+    def test_state_file_without_markers_loads_unchanged(self):
+        ownership = {
+            "t": _staged_record(held_reason="collision"),
+            "pub": _staged_record(phase="publishing", pending={"x": _ident()}),
+            "done": _staged_record(phase="published", complete=True, files={"x": _ident()}),
+            "u": _staged_record(phase="unverified", held_reason="unverified"),
+        }
+        with self.assertNoLogs("ControllerPersist", level="WARNING"):
+            persist = ControllerPersist.from_str(self._content(ownership))
+        for name, record in ownership.items():
+            with self.subTest(name=name):
+                self.assertEqual(record, persist.ownership_get(name))
+                self.assertNotIn("verified", persist.ownership_get(name))
