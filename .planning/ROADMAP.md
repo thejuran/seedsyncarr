@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 34/39 plans executed (131.1-35 to 131.1-39 are gap closure for owner decisions D-58 to D-62, planned 2026-12-02 and revised in four plan-review rounds plus one owner-approved bounded pass, with owner rulings D-63 to D-69 (2026-12-02 and 2026-12-06), not yet executed)
+**Plans:** 36/39 plans executed
 
 Plans:
 **Wave 1**
@@ -269,8 +269,8 @@ Plans:
 
 **Wave 21** *(gap closure, owner decisions D-58 to D-62; blocked on Wave 20 completion)*
 
-- [ ] 131.1-35-PLAN.md — D-58, first part: an ownership record can keep a passed post-transfer check (a fixed-size fingerprint of the staged files, saved with the record, read back after a restart, dropped when the record is published or ends); nothing uses it yet
-- [ ] 131.1-37-PLAN.md — D-59 (first review SA-02): the staged scan and the scan of running transfers in staging never follow symbolic links, also for sizes; the shared scanner's default, the downloads-folder scan and the seedbox scan are unchanged
+- [x] 131.1-35-PLAN.md — D-58, first part: an ownership record can keep a passed post-transfer check (a fixed-size fingerprint of the staged files, saved with the record, read back after a restart, dropped when the record is published or ends); nothing uses it yet
+- [x] 131.1-37-PLAN.md — D-59 (first review SA-02): the staged scan and the scan of running transfers in staging never follow symbolic links, also for sizes; the shared scanner's default, the downloads-folder scan and the seedbox scan are unchanged
 
 **Wave 22** *(gap closure; blocked on Wave 21 completion)*
 
