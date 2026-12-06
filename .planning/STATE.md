@@ -3,14 +3,14 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: executing
-stopped_at: "Completed 131.1-40 (WR-01 staged-root type guard, TDD RED c901d5a1 / GREEN ff3edfc4); next plan 131.1-41 (mutations M86-M92, records); native amd64 Linux and e2e pending PR CI"
-last_updated: "2026-12-06T21:45:07.135Z"
-last_activity: 2026-12-06 -- Completed 131.1-40 (WR-01 fix)
+stopped_at: "Completed 131.1-41 (mutation gate M86-M92 for the WR-01 staged-root guard: all caught; validation and UAT item 10 records); all 41 plans executed; next: re-verification of Phase 131.1, then Linux PR CI (UAT item 10), then NAS walkthrough items 4-7"
+last_updated: "2026-12-06T22:12:11.000Z"
+last_activity: 2026-12-06 -- Completed 131.1-41 (mutation gate for the WR-01 fix)
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 62
-  completed_plans: 61
+  completed_plans: 62
   percent: 17
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 Phase: 131.1 (staging-based-transfer-ownership) — EXECUTING
 Plan: 41 of 41
 Status: Executing Phase 131.1
-Last activity: 2026-12-06 -- Completed 131.1-40 (WR-01 fix)
+Last activity: 2026-12-06 -- Completed 131.1-41 (mutation gate M86-M92 for the WR-01 fix; all 41 plans executed, re-verification next)
 
 ## Accumulated Context
 
@@ -187,6 +187,7 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 130]: 130-01: paste #146 and pytz #145 left out of 1.8.1 (paste.session unused; pytz test-only)
 - [Phase 130]: Owner declined @isaacs/nonrecursive-glob-match 1.1.0 (no provenance attestation); minimatch alert #110 stays open, dev-only medium
 - [Phase 131.1]: 131.1-40: staged root compared with seedbox listing, else lftp job type, else record type; dropped as local source on mismatch (WR-01); no Held reason changed
+- [Phase 131.1]: 131.1-41: mutation gate for the WR-01 guard: M86-M92 each broke every listed test (counts match prototype; M87 and M89 identical); full local suite failed only in load-sensitive test_app_process.py; Linux PR CI (UAT item 10) decides
 
 ### Phase 110 Decisions (2026-06-02)
 
@@ -253,8 +254,8 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 
 ## Session Continuity
 
-Last session: 2026-12-06T21:45:01.366Z
-Stopped at: Phase 131.1 gap plans 131.1-33/34 planned (32/34 executed); owner D-57 accepts the away-and-back residual, full closure backlog 999.11; next /bm:execute-phase 131.1 --gaps-only; native amd64 Linux and e2e pending PR CI
+Last session: 2026-12-06T22:11:51.292Z
+Stopped at: Completed 131.1-41 (mutation gate M86-M92 for the WR-01 staged-root guard: all caught; validation and UAT item 10 records); all 41 plans executed; next: re-verification of Phase 131.1, then Linux PR CI (UAT item 10), then NAS walkthrough items 4-7
 Next action: re-verification of Phase 131.1 (bm-verifier) on the gap-closure result; then PR CI (native amd64 Linux, e2e). Phase 131 still needs Linux PR CI at HEAD and owner rulings on WR-01 routing and wall-clock stamps.
 
 **Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
