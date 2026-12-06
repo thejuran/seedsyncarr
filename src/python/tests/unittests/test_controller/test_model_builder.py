@@ -2040,6 +2040,72 @@ class TestModelBuilderStaged(unittest.TestCase):
         with self.assertRaises(ModelError):
             self._build()
 
+    # -- staged roots of another type than the other sources (review WR-01) -------
+    # Without a seedbox listing the staged root is compared with the lftp job type,
+    # else with the record's own type. A link or a regular file where a folder is
+    # expected (or the reverse) is no local source and must not fail the build.
+
+    def test_staged_root_of_another_type_than_the_lftp_job_without_a_seedbox_listing_does_not_fail(self):
+        kinds = (self.mb.STAGED_KIND_RECORD, self.mb.STAGED_KIND_BRIDGE)
+        for kind in kinds:
+            for job_is_dir in (True, False):
+                for record_is_dir in (True, False):
+                    for staged_is_dir in (True, False):
+                        with self.subTest(kind=kind, job_is_dir=job_is_dir, record_is_dir=record_is_dir,
+                                          staged_is_dir=staged_is_dir):
+                            self.model_builder.clear()
+                            self.model_builder.set_lftp_statuses([self._running_status("Pack", is_dir=job_is_dir)])
+                            self.model_builder.set_staged({"Pack": self._entry(
+                                kind=kind, is_dir=record_is_dir, file=SystemFile("Pack", 50, staged_is_dir))})
+                            m = self._build().get_file("Pack")
+                            self.assertEqual(job_is_dir, m.is_dir)
+                            self.assertEqual(ModelFile.State.DOWNLOADING, m.state)
+                            if staged_is_dir == job_is_dir:
+                                self.assertEqual(50, m.local_size)
+                            else:
+                                self.assertIsNone(m.local_size)
+                            if kind == self.mb.STAGED_KIND_RECORD:
+                                self.assertEqual(50, m.staged_size)
+
+    def test_staged_root_of_another_type_than_its_record_with_no_other_source_is_no_local_source(self):
+        for record_is_dir in (True, False):
+            for staged_is_dir in (True, False):
+                with self.subTest(record_is_dir=record_is_dir, staged_is_dir=staged_is_dir):
+                    self.model_builder.clear()
+                    self.model_builder.set_staged({"Pack": self._entry(
+                        is_dir=record_is_dir, file=SystemFile("Pack", 50, staged_is_dir), reason="source_gone")})
+                    m = self._build().get_file("Pack")
+                    self.assertEqual(ModelFile.State.HELD, m.state)
+                    self.assertEqual(record_is_dir, m.is_dir)
+                    if staged_is_dir == record_is_dir:
+                        self.assertEqual(50, m.local_size)
+                    else:
+                        self.assertIsNone(m.local_size)
+                    self.assertEqual(50, m.staged_size)
+
+    def test_downloads_folder_type_mismatch_with_the_lftp_job_still_fails(self):
+        """The downloads-folder listing keeps its check against the lftp job type too."""
+        self.model_builder.set_lftp_statuses([self._running_status("Pack", is_dir=True)])
+        self.model_builder.set_local_files([SystemFile("Pack", 50, False)])
+        with self.assertRaises(ModelError):
+            self._build()
+
+    def test_staged_root_that_agrees_with_its_record_but_not_with_the_seedbox_listing_is_dropped(self):
+        """The seedbox listing is asked before the record's own type."""
+        cases = (
+            ("seedbox folder", self._pack(), False, SystemFile("Pack", 50, False)),
+            ("seedbox file", SystemFile("Pack", 100, False), True, self._pack(30, 20)),
+        )
+        for label, remote, record_is_dir, staged in cases:
+            with self.subTest(label):
+                self.model_builder.clear()
+                self.model_builder.set_remote_files([remote])
+                self.model_builder.set_staged({"Pack": self._entry(is_dir=record_is_dir, file=staged)})
+                m = self._build().get_file("Pack")
+                self.assertEqual(remote.is_dir, m.is_dir)
+                self.assertIsNone(m.local_size)
+                self.assertEqual(50, m.staged_size)
+
     # -- flags -----------------------------------------------------------------
 
     def _flags_for(self, entry):
