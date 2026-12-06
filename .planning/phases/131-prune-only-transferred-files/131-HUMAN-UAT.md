@@ -3,7 +3,7 @@ status: complete
 phase: 131-prune-only-transferred-files
 source: [131-VERIFICATION.md, 131-REVIEW.md, 131-18-REVIEW.md]
 started: 2026-11-30T03:51:35Z
-updated: 2026-12-02T23:54:39Z
+updated: 2026-12-06T22:12:50Z
 ---
 
 ## Current Test
@@ -47,28 +47,28 @@ blocked: 0
 ## Gaps
 
 - truth: "A hand-placed single file is never pruned (success criterion 2 / PRUNE-02)"
-  status: failed
+  status: resolved
   severity: blocking
   source: 131-REVIEW.md SA-01, reproduced in 131-VERIFICATION.md
   evidence: "Single-file queue stopped at 0 bytes leaves an empty name.lftp; the claim survives idle cycles; a hand-copied file is marked complete and delete_local is called once after import (0-byte and partial temp both)."
   fix: "An empty leftover lftp temp file counts as nothing written → claim voided."
 - truth: "An owned release completes only after lftp has finished writing it"
-  status: failed
+  status: resolved
   severity: minor
   source: 131-REVIEW.md WR-01 (model_pipeline.py:581 before :588)
   fix: "Skip mark_complete while lftp still has the item in progress."
 - truth: "An unexpected extract-worker error never leaves pruning paused until restart"
-  status: failed
+  status: resolved
   severity: minor
   source: 131-REVIEW.md WR-02 (extract/dispatch.py:259-292 catches only ExtractError)
   fix: "Close the request as failed on any exception; keep logging."
 - truth: "A refused automatic extract (409 busy / 503 full) is retried, not lost"
-  status: failed
+  status: resolved
   severity: minor
   source: 131-REVIEW.md WR-03 (command_processor.py:327-339, auto_queue.py:383-421) — regression introduced in this phase
   fix: "Retry refused auto-extracts on a later cycle."
 - truth: "SA-02 (record never completes if Sonarr moves files before fully downloaded) and SA-03 (claim made while share unmounted) are listed as accepted residual risks"
-  status: failed
+  status: resolved
   severity: minor
   source: 131-REVIEW.md SA-02, SA-03 — owner accepted as risks
   fix: "Add both to SECURITY.md 'Residual risks of Post-Import Pruning'."
