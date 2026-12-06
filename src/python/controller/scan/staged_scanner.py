@@ -27,6 +27,19 @@ _FOLDER_ABSENT = "absent"
 _FOLDER_REPLACED = "replaced"
 _FOLDER_UNREAD = "unread"
 
+# What a look at the staging root during a scan found
+_ROOT_SAME = "same"
+_ROOT_GONE = "gone"
+_ROOT_OTHER = "other"
+
+_IDENTITY_CHANGED_TEXT = (
+    "The transfer staging folder changed identity during a scan (its device or inode number is "
+    "different); the staged scan is tried again and staged data is kept. If this keeps happening, "
+    "the downloads folder may be on storage that does not keep stable file identities, for example "
+    "a CIFS share mounted with noserverino or some FUSE filesystems; see the transfer staging notes "
+    "in docs/CONFIGURATION.md"
+)
+
 
 def is_record_id(value) -> bool:
     return isinstance(value, str) and RECORD_ID_PATTERN.fullmatch(value) is not None
@@ -60,7 +73,11 @@ class StagedScanner(IScanner):
     share that drops in the middle of a scan says nothing about the staged
     transfers). The root is looked at before a folder is taken as gone and
     once before a good result is returned; a root that goes away and is back
-    as the same directory between two looks is not seen. A record
+    as the same directory between two looks is not seen. A root that is
+    a directory with another device or inode number is reported once per
+    episode at WARNING, because on storage without stable inode numbers it is
+    the only sign of why interrupted transfers do not resume (D-61); a root
+    that is gone or is not a directory stays at DEBUG. A record
     folder that still exists but cannot be read is reported as unread (under
     the reserved root UNREAD_ROOT_NAME), so that its last listing is kept and
     the transfer is not queued again; each is reported once per folder and
@@ -77,6 +94,9 @@ class StagedScanner(IScanner):
         # Exception type name of the root failure already reported at ERROR,
         # or _ROOT_MISSING while a missing root has been reported at DEBUG
         self.__reported_root_error: Optional[str] = None
+        # Whether a root with another identity has been reported at WARNING
+        # since the last scan that returned a good result
+        self.__reported_identity_change = False
 
     @overrides(IScanner)
     def set_base_logger(self, base_logger: logging.Logger):
@@ -146,14 +166,14 @@ class StagedScanner(IScanner):
         # SystemScanner skips entries that vanish while it reads a folder, so a
         # folder scan can come back empty without an error when the root went
         # away under it; only a look at the root itself shows that.
-        if not self.__root_unchanged(root_identity):
-            self.__root_unavailable()
+        self.__check_root(root_identity)
 
         if unread:
             marker = SystemFile(UNREAD_ROOT_NAME, 0, True)
             for record_id in sorted(unread):
                 marker.add_child(SystemFile(record_id, 0, True))
             result.append(marker)
+        self.__reported_identity_change = False
         return result, None, None
 
     def __classify_failed_folder(self, record_id: str, record_path: str, error: Exception,
@@ -172,8 +192,7 @@ class StagedScanner(IScanner):
         try:
             folder_stat = os.lstat(record_path)
         except (FileNotFoundError, NotADirectoryError):
-            if not self.__root_unchanged(root_identity):
-                self.__root_unavailable()
+            self.__check_root(root_identity)
             # Published or deleted between listing and scanning
             self.logger.debug("Staging folder {} is gone; skipped".format(record_id))
             return _FOLDER_ABSENT
@@ -202,13 +221,38 @@ class StagedScanner(IScanner):
             key for key in self.__reported_folder_errors if key[0] != record_id
         }
 
-    def __root_unchanged(self, root_identity: Tuple[int, int]) -> bool:
+    def __root_state(self, root_identity: Tuple[int, int]) -> str:
         # Whether the staging root is still the directory the scan started on
+        # (_ROOT_SAME), is gone or not a directory (_ROOT_GONE), or is a
+        # directory with another device or inode (_ROOT_OTHER)
         try:
             root_stat = os.lstat(self.__staging_root)
         except OSError:
-            return False
-        return stat.S_ISDIR(root_stat.st_mode) and (root_stat.st_dev, root_stat.st_ino) == root_identity
+            return _ROOT_GONE
+        if not stat.S_ISDIR(root_stat.st_mode):
+            return _ROOT_GONE
+        if (root_stat.st_dev, root_stat.st_ino) != root_identity:
+            return _ROOT_OTHER
+        return _ROOT_SAME
+
+    def __check_root(self, root_identity: Tuple[int, int]):
+        # Fails the scan unless the staging root is still the directory the
+        # scan started on
+        state = self.__root_state(root_identity)
+        if state == _ROOT_GONE:
+            self.__root_unavailable()
+        if state == _ROOT_OTHER:
+            self.__root_identity_changed()
+
+    def __root_identity_changed(self) -> NoReturn:
+        # Once per episode at WARNING, without the path or the numbers; an
+        # episode ends with a scan that returns a good result.
+        if self.__reported_identity_change:
+            self.logger.debug(_IDENTITY_CHANGED_TEXT)
+        else:
+            self.__reported_identity_change = True
+            self.logger.warning(_IDENTITY_CHANGED_TEXT)
+        raise ScannerError(Localization.Error.LOCAL_SERVER_SCAN, recoverable=True)
 
     def __root_unavailable(self) -> NoReturn:
         # A missing root is normal on a fresh install: DEBUG only, once per
