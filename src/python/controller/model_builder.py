@@ -247,11 +247,14 @@ class ModelBuilder:
             # the downloads folder never describes it.
             local = staged.file
             local_is_staged = True
-            if local is not None and remote is not None and local.is_dir != remote.is_dir:
+            if local is not None and local.is_dir != self._expected_staged_is_dir(remote, status, staged):
                 # The staging scans never follow a symbolic link and the seedbox
-                # scan does (D-59): a staged link whose seedbox target is a folder
-                # (or the reverse) does not describe the release. The publisher
-                # holds such a copy; it is no local source for the model.
+                # scan does (D-59), and a staged root can also be a file where a
+                # folder is expected. A staged entry of another type than the
+                # other sources give does not describe the release; the publisher
+                # holds or keeps such a copy, and it is no local source for the
+                # model. Without this the consistency check below raises and the
+                # error stops the controller (review WR-01 of 2026-12-06).
                 local = None
         else:
             local = self.__local_files.get(name, None)
@@ -279,6 +282,18 @@ class ModelBuilder:
         self._estimate_root_eta(model_file)
 
         return model_file
+
+    @staticmethod
+    def _expected_staged_is_dir(remote: Optional[SystemFile],
+                                status: Optional[LftpJobStatus],
+                                staged: StagedInfo) -> bool:
+        """The type the other sources give for a staged root: the seedbox listing
+        first, else the lftp job type, else the record's own type."""
+        if remote is not None:
+            return remote.is_dir
+        if status is not None:
+            return status.type == LftpJobStatus.Type.MIRROR
+        return staged.is_dir
 
     def _determine_is_dir(self,
                           remote: Optional[SystemFile],
