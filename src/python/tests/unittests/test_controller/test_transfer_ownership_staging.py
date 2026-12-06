@@ -617,6 +617,14 @@ class TestHeldAndUnverified(BaseStagingTestCase):
         self.assertNotIn(self.tmp, infos[0])
         self.assertNotIn("\n", infos[0])
 
+    def test_source_gone_log_line_says_before_it_could_be_checked(self):
+        self._seed("Pack")
+        self.assertTrue(self.own.set_held("Pack", "source_gone"))
+        lines = [m for m in self._messages("info") if "'Pack'" in m]
+        self.assertEqual(1, len(lines), lines)
+        self.assertIn("before it could be checked", lines[0])
+        self.assertNotIn("before it finished", lines[0])
+
     def test_clear_held(self):
         self._seed("Pack", held_reason="collision")
         self.assertTrue(self.own.clear_held("Pack"))

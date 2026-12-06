@@ -7,7 +7,7 @@ describe("Localization", () => {
         const expected: [string, string][] = [
             ["collision",
                 "Already in downloads folder — move or delete it and SeedSyncarr will finish automatically"],
-            ["source_gone", "Removed from seedbox before it finished"],
+            ["source_gone", "Removed from seedbox before it could be checked"],
             ["publish_failed", "Couldn't move into the downloads folder"],
             ["staged_invalid", "Staged copy didn't match the seedbox"],
             ["safe_publish_unavailable",
