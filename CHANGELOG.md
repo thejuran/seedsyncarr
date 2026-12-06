@@ -35,6 +35,11 @@ once to the app log at the first start after the upgrade. (STAGE-06)
   the folder `.seedsyncarr-transferring` in the downloads folder is shown as an
   ordinary item by the older version; staged copies in it can be removed by
   hand.
+- The storage that holds the downloads folder must keep stable file identities
+  (device and inode numbers). A CIFS/SMB share mounted with `noserverino` and
+  some FUSE filesystems have been reported not to; on such storage nothing is
+  deleted, but interrupted transfers may not resume and finished releases may
+  not be pruned. See the transfer staging notes in docs/CONFIGURATION.md.
 
 ### Security
 
@@ -83,6 +88,17 @@ once to the app log at the first start after the upgrade. (STAGE-06)
   the configuration reference (docs/CONFIGURATION.md, transfer staging) for how
   to end the pause. (STAGE-03)
 - Stop and resume continue from the staged data. (STAGE-02)
+- A finished release that matched the seedbox is still moved into the
+  downloads folder when its seedbox copy has been removed in the meantime (for
+  example while it waited for a free name), as long as its staged files are
+  unchanged. A release whose seedbox copy disappears before it was checked is
+  still held, and its Held label now reads "Removed from seedbox before it
+  could be checked". (STAGE-01, STAGE-03, STAGE-05)
+- Symbolic links inside a release in staging are never followed when the
+  staging folder is read. (STAGE-05)
+- The staged scan now logs a warning when the staging folder changes identity
+  (its device or inode number), which points to storage without stable file
+  identities, for example a CIFS share mounted with `noserverino`.
 
 ## [1.8.1] - 2026-11-22
 
