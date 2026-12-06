@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 36/39 plans executed
+**Plans:** 37/39 plans executed
 
 Plans:
 **Wave 1**
@@ -274,7 +274,7 @@ Plans:
 
 **Wave 22** *(gap closure; blocked on Wave 21 completion)*
 
-- [ ] 131.1-36-PLAN.md — D-58, second part (first review SA-01): a release that matched a fresh seedbox listing is still moved when its seedbox copy is gone, only while its staged files are exactly the checked ones and with the same durable save and no-replace move; a release that was never checked is held as before; a later listing that shows less keeps the check, one that shows more (or has more entries than can be verified) removes it for good, and the release then goes back to waiting and is resumed, a Held reason that no longer applies being cleared (D-63, D-67); the check is saved durably with retry, and a removal that could not be saved at all followed by a restart is accepted as documented behaviour (D-68)
+- [x] 131.1-36-PLAN.md — D-58, second part (first review SA-01): a release that matched a fresh seedbox listing is still moved when its seedbox copy is gone, only while its staged files are exactly the checked ones and with the same durable save and no-replace move; a release that was never checked is held as before; a later listing that shows less keeps the check, one that shows more (or has more entries than can be verified) removes it for good, and the release then goes back to waiting and is resumed, a Held reason that no longer applies being cleared (D-63, D-67); the check is saved durably with retry, and a removal that could not be saved at all followed by a restart is accepted as documented behaviour (D-68)
 
 **Wave 23** *(gap closure; blocked on Wave 22 completion)*
 
