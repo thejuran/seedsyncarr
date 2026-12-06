@@ -95,7 +95,8 @@ _HELD_REASONS = ("collision", "source_gone", "publish_failed", "staged_invalid")
 _HELD_TEXTS = {
     "collision": "'{}' is held: something already exists under its name in the downloads folder; "
                  "the staged copy is kept",
-    "source_gone": "'{}' is held: it was removed from the seedbox before it finished; the staged copy is kept",
+    "source_gone": "'{}' is held: it was removed from the seedbox before it could be checked against it; "
+                   "the staged copy is kept",
     "publish_failed": "'{}' is held: it could not be moved into the downloads folder; the staged copy is kept",
     "staged_invalid": "'{}' is held: the staged copy did not match the seedbox; the staged copy is kept",
 }
@@ -446,9 +447,10 @@ class TransferOwnership:
         exception type and its sanitized message (server-side detail); the
         caller gets only the bool and writes any user-facing text itself.
 
-        strict=True is for the two saves that gate a publication: the save
-        of the publishing record before the move into the downloads folder,
-        and the save of its completion after it. It goes through the strict
+        strict=True is for three saves: the two that gate a publication (the
+        save of the publishing record before the move into the downloads
+        folder, and the save of its completion after it) and the publisher's
+        save of a kept or removed post-transfer check. It goes through the strict
         callback only, which writes the state file with a required sync of
         the state folder, so a True answer means the record survives a power
         loss. There is no fallback to the ordinary callback, and without a
