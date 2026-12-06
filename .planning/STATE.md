@@ -2,10 +2,10 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: executing
-stopped_at: "Phase 131.1 gap plans 131.1-33/34 planned (32/34 executed); owner D-57 accepts the away-and-back residual, full closure backlog 999.11; next /bm:execute-phase 131.1 --gaps-only; native amd64 Linux and e2e pending PR CI"
-last_updated: "2026-12-06T19:55:18.059Z"
-last_activity: 2026-12-06 -- Phase 131.1 execution started
+status: verifying
+stopped_at: "Phase 131.1 gap plans 35-39 executed 2026-12-06 (39/39); re-verification gaps_found 76/77, one minor gap (WR-01 symlink-root ModelError from plan 37), has_blocking_gaps false; awaiting owner rulings on WR-01, WR-02 label, review SA-01/SA-02; branch unpushed, Linux PR CI and NAS checks pending"
+last_updated: "2026-12-06T21:04:12.000Z"
+last_activity: 2026-12-06 -- Phase 131.1 gap plans 35-39 executed; re-verification gaps_found (1 minor)
 progress:
   total_phases: 6
   completed_phases: 1
@@ -25,10 +25,10 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 131.1 (staging-based-transfer-ownership) — EXECUTING
-Plan: 35 of 39
-Status: Executing Phase 131.1
-Last activity: 2026-12-06 -- Phase 131.1 execution started
+Phase: 131.1 (staging-based-transfer-ownership) — VERIFYING
+Plan: 39 of 39 (all executed)
+Status: Re-verification gaps_found (76/77, one minor gap WR-01); owner rulings pending
+Last activity: 2026-12-06 -- Phase 131.1 gap plans 35-39 executed
 
 ## Accumulated Context
 
