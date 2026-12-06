@@ -23,7 +23,7 @@ Milestone v1.8.2 Pruning and Webhook Trust. Order of work: pruning, then webhook
 - [ ] **STAGE-02**: A transfer that is stopped, fails or is killed resumes from staging where lftp can resume, and nothing partial is ever published into the downloads folder.
 - [ ] **STAGE-03**: Ownership and staging state survive a restart or crash at any point, including mid-publication. A published file's identity is recorded durably as part of publication, so a half-published release is either completed or left unowned, never recorded from unverified files.
 - [ ] **STAGE-04**: A same-named item already in the downloads folder, or one that appears mid-transfer, is never replaced or merged into. The release is held and the collision reported. Once the existing item is gone, the held copy is published automatically after re-checks.
-- [ ] **STAGE-05**: Staged data that cannot be published shows in the UI as one Held state with a plain-language reason and its size, and can be removed with "Delete staged copy", which touches only that staged data.
+- [x] **STAGE-05**: Staged data that cannot be published shows in the UI as one Held state with a plain-language reason and its size, and can be removed with "Delete staged copy", which touches only that staged data.
 - [ ] **STAGE-06**: Partial downloads left in the downloads folder from before the upgrade are left untouched and treated as collisions. The release notes and the upgrade log advise finishing active transfers before upgrading and explain how to handle partials left behind.
 
 ### Webhook Authentication (backlog 999.8)
@@ -82,7 +82,7 @@ None committed. These stay in the ROADMAP Backlog or as conditional milestones:
 | STAGE-02 | Phase 131.1 | Pending |
 | STAGE-03 | Phase 131.1 | Pending |
 | STAGE-04 | Phase 131.1 | Pending |
-| STAGE-05 | Phase 131.1 | Pending |
+| STAGE-05 | Phase 131.1 | Complete |
 | STAGE-06 | Phase 131.1 | Pending |
 | HOOK-06 | Phase 132 | Pending |
 | HOOK-07 | Phase 132 | Pending |

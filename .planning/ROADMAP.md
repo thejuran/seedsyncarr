@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 39/41 plans complete
+**Plans:** 40/41 plans executed
 
 Plans:
 **Wave 1**
@@ -286,7 +286,7 @@ Plans:
 
 **Wave 25** *(gap closure, review WR-01 of 2026-12-06; blocked on Wave 24 completion)*
 
-- [ ] 131.1-40-PLAN.md — Review WR-01: a staged release whose root is a link, or a file where a folder is expected, no longer stops the model build while an lftp job is listed and the seedbox does not list it; the staged entry is compared with the seedbox listing, else the lftp job type, else the record's own type; no Held reason and no publisher code changed
+- [x] 131.1-40-PLAN.md — Review WR-01: a staged release whose root is a link, or a file where a folder is expected, no longer stops the model build while an lftp job is listed and the seedbox does not list it; the staged entry is compared with the seedbox listing, else the lftp job type, else the record's own type; no Held reason and no publisher code changed
 
 **Wave 26** *(gap closure; blocked on Wave 25 completion)*
 
