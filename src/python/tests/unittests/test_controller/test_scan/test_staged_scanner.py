@@ -596,6 +596,112 @@ class TestStagedScanner(unittest.TestCase):
         by_name = {f.name: f for f in files}
         self.assertEqual([], by_name[ID2].children)
 
+    # A staging folder whose identity changed is reported in plain language (D-61)
+
+    @contextlib.contextmanager
+    def _root_on_another_device(self, switch):
+        """Within the block, os.lstat of the staging root answers another device (the real mode
+        and inode, the device plus one) while switch["on"] is True, from the second look at the
+        root in a scan on; the first look of each scan (the one the scan starts from) is real.
+        A test sets switch["looks"] to 0 before each scan()."""
+        real_lstat = os.lstat
+        root = self.root
+        switch.setdefault("looks", 0)
+
+        def lstat(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if os.fspath(path) != root:
+                return result
+            switch["looks"] += 1
+            if switch["on"] and switch["looks"] > 1:
+                return types.SimpleNamespace(st_mode=result.st_mode, st_ino=result.st_ino,
+                                             st_dev=result.st_dev + 1)
+            return result
+
+        with patch("controller.scan.staged_scanner.os.lstat", side_effect=lstat):
+            yield
+
+    @staticmethod
+    def _identity_warnings(records):
+        return [r.getMessage() for r in records
+                if r.levelno == logging.WARNING and "changed identity" in r.getMessage()]
+
+    def test_staging_folder_with_another_identity_logs_one_plain_warning(self):
+        self._stage_two()
+        scanner, records = self._recording_scanner()
+        switch = {"on": True, "looks": 0}
+
+        with self._root_on_another_device(switch):
+            self._assert_recoverable_failure(scanner)
+
+        warnings = [r.getMessage() for r in records if r.levelno == logging.WARNING]
+        self.assertEqual(1, len(warnings))
+        self.assertEqual([], [r for r in records if r.levelno >= logging.ERROR])
+        message = warnings[0]
+        for needle in ("changed identity", "noserverino", "FUSE", "kept"):
+            self.assertIn(needle, message)
+        self.assertNotIn(self.root, message)
+        self.assertNotIn(self.temp_dir, message)
+
+    def test_identity_warning_is_written_once_per_episode(self):
+        self._stage_two()
+        scanner, records = self._recording_scanner()
+        switch = {"on": True, "looks": 0}
+
+        with self._root_on_another_device(switch):
+            for _ in range(3):
+                switch["looks"] = 0
+                self._assert_recoverable_failure(scanner)
+            self.assertEqual(1, len(self._identity_warnings(records)))
+
+            switch["on"] = False
+            switch["looks"] = 0
+            files, _, _ = scanner.scan()
+            self.assertEqual(([ID1, ID2], []), self._split(files))
+
+            switch["on"] = True
+            switch["looks"] = 0
+            self._assert_recoverable_failure(scanner)
+        self.assertEqual(2, len(self._identity_warnings(records)))
+
+    def test_swapped_staging_folder_gets_the_identity_warning(self):
+        self._stage_two()
+        scanner, records = self._recording_scanner()
+
+        def swap(path):
+            os.rename(self.root, self.root + "-moved")
+            os.mkdir(self.root)
+            return SystemScannerError("gone")
+
+        with self._scan_raising_for(ID1, swap):
+            self._assert_recoverable_failure(scanner)
+
+        self.assertEqual(1, len(self._identity_warnings(records)))
+
+    def test_missing_or_replaced_by_a_file_stays_debug_only(self):
+        def rename_away(path):
+            os.rename(self.root, self.root + "-moved")
+            return SystemScannerError("gone")
+
+        def replace_by_file(path):
+            shutil.rmtree(self.root)
+            with open(self.root, "wb") as f:
+                f.write(b"x")
+            return NotADirectoryError(20, "Not a directory", path)
+
+        for label, action in (("renamed away", rename_away), ("replaced by a file", replace_by_file)):
+            with self.subTest(label):
+                for leftover in (self.root, self.root + "-moved"):
+                    if os.path.isdir(leftover):
+                        shutil.rmtree(leftover)
+                    elif os.path.lexists(leftover):
+                        os.remove(leftover)
+                self._stage_two()
+                scanner, records = self._recording_scanner()
+                with self._scan_raising_for(ID1, action):
+                    self._assert_recoverable_failure(scanner)
+                self.assertEqual([], [r for r in records if r.levelno >= logging.WARNING])
+
     def test_error_while_iterating_root_is_recoverable(self):
         self._touch(ID1, "A.mkv")
         self._touch(ID2, "B.mkv")

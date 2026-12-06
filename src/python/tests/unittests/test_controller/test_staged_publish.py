@@ -1538,6 +1538,26 @@ class TestStagedPublisher(_PublisherCase):
         self.assertTrue(reason.startswith(REASON_UNOWNED_PREFIX), reason)
         self.assertIn("added.srt", reason)
 
+    def test_moved_copy_that_does_not_match_is_reported_and_kept(self):
+        """D-61: an identity check that fails after the move fails clearly and deletes nothing.
+        On storage without stable inode numbers this is what a finished release would meet."""
+        rid = self._seed_file()
+        self.rename_hooks[self.FILE] = lambda: self._replace_with_same_size(
+            self._staged(rid, self.FILE), b"z" * 10)
+
+        outcome = self._publish_twice(self.FILE, self._file_ev())
+
+        self._assert_unverified(self.FILE, outcome)
+        with open(self._dl(self.FILE), "rb") as f:
+            self.assertEqual(b"z" * 10, f.read())
+        # The staged name is gone because it was moved; nothing is left to delete in staging
+        self.assertFalse(os.path.lexists(self._staged(rid, self.FILE)))
+        self.assertEqual(1, self.pub_log.error.call_count)
+        message = self.pub_log.error.call_args[0][0]
+        self.assertIn("does not match what was staged", message)
+        self.assertIn("not recorded", message)
+        self.assertNotIn(self.tmp, message)
+
     # Save failures and durability (every durability step is a gate)
 
     def test_save_before_move_fails_nothing_moved(self):
