@@ -2,14 +2,14 @@
 gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
-status: "Phase 131.1 PR #160 CI green at 84efb584; owner ruled SA-01/SA-02 fix (D-58/D-59), SA-04 and inode limit accepted (D-60/D-61); gap planning next"
-stopped_at: "PAUSED mid-revision (planner hit model limit): gap plans 131.1-35..39 written (5b452f35); SA gap round 1 reviews found 1 checker blocker + 2 Codex HIGH on plan 36; owner ruled D-63..D-66; revision of plans 36-38 partly applied (uncommitted), plan 39 not yet revised; resume the planner revision, then re-run plan checker + Codex"
-last_updated: "2026-12-03T02:39:33.000Z"
-last_activity: 2026-12-02
+status: "Phase 131.1 gap plans 35-39 (SA-01/SA-02, D-58..D-69) planned and review-clean; ready to execute"
+stopped_at: "Gap plans 131.1-35..39 planned: plan checker PASSED and Codex READY TO EXECUTE (SA gap round 5); next: /bm:execute-phase 131.1 --gaps-only"
+last_updated: "2026-12-06T12:00:00.000Z"
+last_activity: 2026-12-06
 progress:
   total_phases: 6
   completed_phases: 1
-  total_plans: 55
+  total_plans: 60
   completed_plans: 55
   percent: 17
 ---
@@ -26,13 +26,15 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 131.1 (staging-based-transfer-ownership) — VERIFYING (human_needed)
-Plan: 34 of 34
-Status: CI green at 84efb584; owner rulings D-58..D-62 recorded; gap planning for SA-01/SA-02/inode note next
-Last activity: 2026-12-01
+Plan: 34 of 39 (gap plans 35-39 planned, not executed)
+Status: gap plans 35-39 planned and review-clean (checker PASSED, Codex READY); execution next
+Last activity: 2026-12-06
 
 ## Accumulated Context
 
 ### Roadmap Evolution
+
+- 2026-12-06: Phase 131.1 SA gap plans 131.1-35..39 finished planning after five plan-checker and five Codex rounds (round 1 on 2026-12-02; owner approved one bounded pass beyond the three-iteration limit). Owner rulings D-67 ("held" in D-63 means held back from publication, no new Held state; a release whose clash is gone and whose listing shows more resumes), D-68 (a failed check removal followed by a restart is accepted and documented), D-69 (a mismatch hold is not cleared by a listing that only shows more; Delete staged copy is the only manual exit). Final: plan checker PASSED (3 info notes, 2 applied), Codex MEDIUM risk, READY TO EXECUTE. Plan 36 now has 50 new tests; plan 39 runs mutations M48-M85. Nothing implemented.
 
 - 2026-12-02: PR #160 CI failure (test_command_redownload_after_deleting_extracted_file timeout) traced to the publisher arming the 10s re-check spacing while only waiting for the first fresh seedbox scan, delaying every publication up to 10s; owner chose to fix production (be1a919c, deviation note 4 in 131.1-12-SUMMARY.md); CI run 47001500035 green at 84efb584 (UAT item 1 passed). Owner rulings: SA-01 fix before tag (D-58, keep a successful post-transfer verification; source disappearance alone never proves completion), SA-02 fix before tag (D-59, staged scans never follow symlinks), SA-04 accepted (D-60), inode-stability limit accepted and documented (D-61); one bounded gap plan with review and regression tests before the NAS walkthrough (D-62).
 - 2026-12-02: Phase 131.1 gap plans 131.1-33 (staged scanner keeps the root identity; a root lost after the listing is a failed scan) and 131.1-34 (mutations M39-M47, suites, VALIDATION and HUMAN-UAT records) executed. Code review of the change: 0 critical, 0 warning, IN-01 (misleading per-folder WARNING on an EIO root drop), SA-01 (check assumes stable inode numbers; CIFS noserverino/some FUSE mounts could make staged scans fail repeatedly) for owner ruling. Re-verification human_needed, 33/33 must-haves, no gaps; T-131.1-33-03 deferred under D-57 to backlog 999.11. Local full suite: clean post-merge run; test_app_process.py flaky under load on macOS (also on main), Linux PR CI decides.
