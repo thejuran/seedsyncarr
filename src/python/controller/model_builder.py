@@ -246,8 +246,16 @@ class ModelBuilder:
             # source, also when no snapshot is available. A same-named item in
             # the downloads folder never describes it.
             local = staged.file
+            local_is_staged = True
+            if local is not None and remote is not None and local.is_dir != remote.is_dir:
+                # The staging scans never follow a symbolic link and the seedbox
+                # scan does (D-59): a staged link whose seedbox target is a folder
+                # (or the reverse) does not describe the release. The publisher
+                # holds such a copy; it is no local source for the model.
+                local = None
         else:
             local = self.__local_files.get(name, None)
+            local_is_staged = False
 
         if remote is None and local is None and status is None and staged is None:
             raise ModelError("Zero sources have a file object")
@@ -265,7 +273,7 @@ class ModelBuilder:
 
         # Build children if sources exist
         if remote or local:
-            self._build_children(model_file, remote, local, status)
+            self._build_children(model_file, remote, local, status, local_is_staged)
 
         # Estimate ETA if not provided
         self._estimate_root_eta(model_file)
@@ -401,7 +409,8 @@ class ModelBuilder:
                         root_model_file: ModelFile,
                         remote: Optional[SystemFile],
                         local: Optional[SystemFile],
-                        status: Optional[LftpJobStatus]) -> None:
+                        status: Optional[LftpJobStatus],
+                        local_is_staged: bool = False) -> None:
         """
         Build child ModelFiles using BFS traversal.
 
@@ -413,6 +422,9 @@ class ModelBuilder:
             remote: Remote SystemFile (may have children)
             local: Local SystemFile (may have children)
             status: LFTP status for transfer state lookup
+            local_is_staged: local is staged data, read without following
+                symbolic links: a child whose type differs from the seedbox
+                child is no local source for it
         """
         # Frontier contains (remote, local, status, parent_model_file) tuples
         frontier = collections.deque([(remote, local, status, root_model_file)])
@@ -427,6 +439,9 @@ class ModelBuilder:
             for child_name in all_children_names:
                 remote_child = remote_children.get(child_name, None)
                 local_child = local_children.get(child_name, None)
+                if local_is_staged and remote_child is not None and local_child is not None \
+                        and local_child.is_dir != remote_child.is_dir:
+                    local_child = None
 
                 child_model_file = self._build_child_file(
                     child_name, remote_child, local_child, parent_status, root_model_file, parent_model_file

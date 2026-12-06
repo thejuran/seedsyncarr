@@ -1,5 +1,6 @@
 import os
 import re
+import stat
 from typing import List
 from datetime import datetime
 
@@ -40,6 +41,7 @@ class SystemScanner:
         self.exclude_prefixes = []
         self.exclude_suffixes = [SystemScanner.__LFTP_STATUS_FILE_SUFFIX]
         self.__lftp_temp_file_suffix = None
+        self.__follow_symlinks = True
 
     def add_exclude_prefix(self, prefix: str):
         """
@@ -61,12 +63,30 @@ class SystemScanner:
         """
         self.__lftp_temp_file_suffix = suffix
 
+    def set_follow_symlinks(self, follow: bool):
+        """
+        Set whether symbolic links are followed (the default is True)
+        With False, a symbolic link is reported as one entry that is not a
+        directory, with the size and times of the link itself; nothing behind
+        it is listed, stat-ed or opened. The staging scans turn following off
+        (D-59); the downloads-folder scan and the seedbox scan script keep the
+        default.
+        """
+        self.__follow_symlinks = follow
+
     def scan(self) -> List[SystemFile]:
         """Scan the path and return a list of SystemFile objects.
 
         Raises:
             SystemScannerError: If the path does not exist or is not a directory.
         """
+        if not self.__follow_symlinks:
+            path_stat = SystemScanner.__lstat_or_none(self.path_to_scan)
+            if path_stat is None:
+                raise SystemScannerError("Path does not exist: {}".format(self.path_to_scan))
+            if not stat.S_ISDIR(path_stat.st_mode):
+                raise SystemScannerError("Path is not a directory: {}".format(self.path_to_scan))
+            return self.__create_children(self.path_to_scan)
         if not os.path.exists(self.path_to_scan):
             raise SystemScannerError("Path does not exist: {}".format(self.path_to_scan))
         elif not os.path.isdir(self.path_to_scan):
@@ -79,6 +99,9 @@ class SystemScanner:
         """
         path = os.path.join(self.path_to_scan, name)
         temp_path = (path + self.__lftp_temp_file_suffix) if self.__lftp_temp_file_suffix else None
+
+        if not self.__follow_symlinks:
+            return self.__scan_single_no_follow(name, path, temp_path)
 
         if os.path.exists(path):
             # We're good to go
@@ -98,6 +121,64 @@ class SystemScanner:
             )
         )
 
+    def __scan_single_no_follow(self, name: str, path: str, temp_path) -> SystemFile:
+        path_stat = SystemScanner.__lstat_or_none(path)
+        if path_stat is None and temp_path:
+            temp_stat = SystemScanner.__lstat_or_none(temp_path)
+            if temp_stat is not None and stat.S_ISREG(temp_stat.st_mode):
+                path, path_stat = temp_path, temp_stat
+        if path_stat is None:
+            raise SystemScannerError("Path does not exist: {}".format(path))
+        return self.__create_system_file(
+            PseudoDirEntry(
+                name=name,
+                path=path,
+                is_dir=stat.S_ISDIR(path_stat.st_mode),
+                stat=path_stat
+            )
+        )
+
+    @staticmethod
+    def __lstat_or_none(path: str):
+        # Like os.path.exists, an error while reading the path counts as absent
+        try:
+            return os.lstat(path)
+        except (OSError, ValueError):
+            return None
+
+    def __entry_is_dir(self, entry) -> bool:
+        if self.__follow_symlinks or isinstance(entry, PseudoDirEntry):
+            return entry.is_dir()
+        return entry.is_dir(follow_symlinks=False)
+
+    def __entry_stat(self, entry):
+        if self.__follow_symlinks or isinstance(entry, PseudoDirEntry):
+            return entry.stat()
+        return entry.stat(follow_symlinks=False)
+
+    def __read_lftp_status(self, status_path: str):
+        """
+        The content of the lftp status file at status_path, or None when there
+        is none. Without link following, only a regular file is read, and it
+        is opened so that a link put in its place is refused as well.
+        """
+        if self.__follow_symlinks:
+            if not os.path.isfile(status_path):
+                return None
+            with open(status_path, "r") as f:
+                return f.read()
+        status_stat = SystemScanner.__lstat_or_none(status_path)
+        if status_stat is None or not stat.S_ISREG(status_stat.st_mode):
+            return None
+        fd = os.open(status_path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            f = os.fdopen(fd, "r")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
+            return f.read()
+
     def __create_system_file(self, entry) -> SystemFile:
         """
         Creates a system file from a DirEntry.
@@ -112,16 +193,16 @@ class SystemScanner:
         Returns:
             The SystemFile object
         """
-        if entry.is_dir():
+        if self.__entry_is_dir(entry):
             sub_children = self.__create_children(entry.path)
             name = entry.name.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
             size = sum(sub_child.size for sub_child in sub_children)
             time_created = None
             try:
-                time_created = datetime.fromtimestamp(entry.stat().st_birthtime)
+                time_created = datetime.fromtimestamp(self.__entry_stat(entry).st_birthtime)
             except AttributeError:
-                time_created = datetime.fromtimestamp(entry.stat().st_ctime)
-            time_modified = datetime.fromtimestamp(entry.stat().st_mtime)
+                time_created = datetime.fromtimestamp(self.__entry_stat(entry).st_ctime)
+            time_modified = datetime.fromtimestamp(self.__entry_stat(entry).st_mtime)
             sys_file = SystemFile(name,
                                   size,
                                   True,
@@ -130,13 +211,13 @@ class SystemScanner:
             for sub_child in sub_children:
                 sys_file.add_child(sub_child)
         else:
-            file_size = entry.stat().st_size
+            file_size = self.__entry_stat(entry).st_size
             # Check if it's a partial lftp file, and if so, use the lftp
             # status to get the real file size
             lftp_status_file_path = entry.path + SystemScanner.__LFTP_STATUS_FILE_SUFFIX
-            if os.path.isfile(lftp_status_file_path):
-                with open(lftp_status_file_path, "r") as f:
-                    file_size = SystemScanner._lftp_status_file_size(f.read())
+            status = self.__read_lftp_status(lftp_status_file_path)
+            if status is not None:
+                file_size = SystemScanner._lftp_status_file_size(status)
             # Check to see if this is a lftp temp file, and if so, use the real name
             file_name = entry.name.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
             if self.__lftp_temp_file_suffix is not None and \
@@ -145,10 +226,10 @@ class SystemScanner:
                 file_name = file_name[:-len(self.__lftp_temp_file_suffix)]
             time_created = None
             try:
-                time_created = datetime.fromtimestamp(entry.stat().st_birthtime)
+                time_created = datetime.fromtimestamp(self.__entry_stat(entry).st_birthtime)
             except AttributeError:
-                time_created = datetime.fromtimestamp(entry.stat().st_ctime)
-            time_modified = datetime.fromtimestamp(entry.stat().st_mtime)
+                time_created = datetime.fromtimestamp(self.__entry_stat(entry).st_ctime)
+            time_modified = datetime.fromtimestamp(self.__entry_stat(entry).st_mtime)
             sys_file = SystemFile(file_name,
                                   file_size,
                                   False,

@@ -104,3 +104,24 @@ class TestStagedSymlinks(StagedScenarioBase):
         self.assertEqual(os.lstat(link).st_size, row.staged_size)
         self.assertFalse(os.path.lexists(self._path(MOVIE)))
         self._assert_no_queue(MOVIE)
+
+    def test_release_that_is_a_link_to_a_folder_is_held(self):
+        """The seedbox scan follows the link and lists a folder; the staged scan lists one
+        entry that is not a folder. The disagreement must not stop the model build."""
+        outside = self._outside()
+        self._remote(PACK, {"big.bin": 4096})
+        self._seed(PACK)
+        self._ensure_record_dir(PACK)
+        link = self._staged_file(PACK)
+        os.symlink(outside, link)
+
+        with _fenced_scandir(self.dl):
+            self._cycles(5)
+
+        row = self._row(PACK)
+        self.assertEqual(HELD, row.state)
+        self.assertTrue(row.is_dir)
+        self.assertEqual("staged_invalid", row.staged_reason)
+        self.assertEqual(os.lstat(link).st_size, row.staged_size)
+        self.assertFalse(os.path.lexists(self._path(PACK)))
+        self._assert_no_queue(PACK)

@@ -1,5 +1,6 @@
 import logging
 import os
+import stat
 from typing import Dict, Hashable, List, Optional, Tuple, Union
 import multiprocessing
 import queue
@@ -24,7 +25,9 @@ class ActiveScanner(IScanner):
     A (name, record_id) entry is scanned at
     <local_path>/.seedsyncarr-transferring/<record_id>/<name> and reported
     under <name>. A same-named item in the downloads folder is never reported
-    as the progress of a staged transfer.
+    as the progress of a staged transfer. Symbolic links are never followed
+    in a staging folder, and a staging root or record folder that is a link
+    is a miss (D-59).
     """
     def __init__(self, local_path: str, use_temp_file: bool = False):
         self.__local_path = local_path
@@ -113,8 +116,20 @@ class ActiveScanner(IScanner):
         if not isinstance(name, str) or not name or name in (".", "..") \
                 or os.sep in name or (os.altsep and os.altsep in name):
             raise SystemScannerError("Invalid staged entry name {!r}".format(name))
-        staging_dir = os.path.join(self.__local_path, Constants.TRANSFER_STAGING_DIR_NAME, record_id)
+        staging_root = os.path.join(self.__local_path, Constants.TRANSFER_STAGING_DIR_NAME)
+        staging_dir = os.path.join(staging_root, record_id)
+        # A link in a parent folder would still be followed by the operating
+        # system, so both parents must be real directories (os.lstat does not
+        # follow a link, and a link is not a directory for it).
+        for folder in (staging_root, staging_dir):
+            try:
+                folder_stat = os.lstat(folder)
+            except OSError:
+                raise SystemScannerError("Staging folder of {!r} does not exist".format(name))
+            if not stat.S_ISDIR(folder_stat.st_mode):
+                raise SystemScannerError("Staging folder of {!r} is not a directory".format(name))
         scanner = SystemScanner(staging_dir)
+        scanner.set_follow_symlinks(False)
         if self.__use_temp_file:
             scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
         found = scanner.scan_single(name)

@@ -2002,6 +2002,44 @@ class TestModelBuilderStaged(unittest.TestCase):
         self.assertEqual(ModelFile.State.DOWNLOADING, m.state)
         self.assertIsNone(m.local_size)
 
+    # -- staged links whose seedbox target is a folder (D-59) ----------------------
+    # The staging scans never follow a symbolic link, the seedbox scan does: a link
+    # to a folder is a folder on the seedbox and one entry that is not a folder in
+    # staging. That staged copy is Held by the publisher; the model build must not fail.
+
+    def test_staged_child_link_where_the_seedbox_has_a_folder_does_not_fail(self):
+        remote = self._pack()
+        extras = SystemFile("extras", 4096, True)
+        extras.add_child(SystemFile("big.bin", 4096, False))
+        remote.add_child(extras)
+        staged = self._pack()
+        staged.add_child(SystemFile("extras", 50, False))
+        self.model_builder.set_remote_files([remote])
+        self.model_builder.set_staged({"Pack": self._entry(is_dir=True, file=staged, reason="staged_invalid")})
+        m = self._build().get_file("Pack")
+        self.assertEqual(ModelFile.State.HELD, m.state)
+        self.assertEqual(staged.size, m.staged_size)
+        children = {child.name: child for child in m.get_children()}
+        self.assertTrue(children["extras"].is_dir)
+        self.assertIsNone(children["extras"].local_size)
+        self.assertEqual(60, children["e1.mkv"].local_size)
+
+    def test_staged_root_link_where_the_seedbox_has_a_folder_does_not_fail(self):
+        self.model_builder.set_remote_files([self._pack()])
+        self.model_builder.set_staged({"Pack": self._entry(is_dir=True, file=SystemFile("Pack", 50, False),
+                                                           reason="staged_invalid")})
+        m = self._build().get_file("Pack")
+        self.assertEqual(ModelFile.State.HELD, m.state)
+        self.assertTrue(m.is_dir)
+        self.assertEqual(50, m.staged_size)
+
+    def test_downloads_folder_type_mismatch_still_fails(self):
+        """Only staged data is let through: the downloads-folder listing keeps its check."""
+        self.model_builder.set_remote_files([self._pack()])
+        self.model_builder.set_local_files([SystemFile("Pack", 50, False)])
+        with self.assertRaises(ModelError):
+            self._build()
+
     # -- flags -----------------------------------------------------------------
 
     def _flags_for(self, entry):
