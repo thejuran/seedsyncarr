@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 47/47 plans complete
+**Plans:** 47/49 plans complete
 
 Plans:
 **Wave 1**
@@ -315,6 +315,14 @@ Plans:
 **Wave 32** *(gap closure; blocked on Wave 31 completion)*
 
 - [x] 131.1-47-PLAN.md — Gate for plans 131.1-42 to 131.1-46: mutation checks M93 to M114, the suites on their result, the validation record, and UAT items for the Linux PR CI run at the new head, a look at the dashboard changes, and the header version at the release step (no code change)
+
+**Wave 33** *(gap closure; blocked on Wave 32 completion)*
+
+- [ ] 131.1-48-PLAN.md — A checked release held by the two-scan gone path as "Staged copy didn't match the seedbox" leaves Held when the seedbox lists it again (D-72, UAT 17, review WR-01); a mismatch hold keeps its reason (D-69)
+
+**Wave 34** *(gap closure; blocked on Wave 33 completion)*
+
+- [ ] 131.1-49-PLAN.md — Gate for plan 131.1-48: mutation checks M115 to M118, the suites on the result, the validation record, and the fix note on UAT item 17
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
