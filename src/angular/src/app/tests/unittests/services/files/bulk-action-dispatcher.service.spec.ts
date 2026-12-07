@@ -326,6 +326,132 @@ describe("BulkActionDispatcher", () => {
         }));
     });
 
+    describe("release question while the arr queue is still being read (428 + completion_pending)", () => {
+        const PENDING =
+            "SeedSyncarr is still reading the Sonarr or Radarr queue, so completion is not verified yet. " +
+            "Try again in a moment, or transfer and release this item anyway?";
+        const OLD = "Completion could not be verified. Transfer and release this item anyway?";
+        const SUCCEEDED: BulkFileResult = {file: "A", success: true};
+        const pending = (file: string): BulkFileResult => ({
+            file, success: false, error: "Completion not verified yet", error_code: 428,
+            error_kind: "completion_pending"
+        });
+
+        it("says the queue is still being read when the only held file is pending", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValues(
+                of(perFileResult([SUCCEEDED, pending("B")])), of(okResult(1, 0)));
+
+            dispatcher.dispatchQueue(["A", "B"]);
+            tick();
+
+            expect(confirmModal.confirm).toHaveBeenCalledTimes(1);
+            const arg = confirmModal.confirm.calls.mostRecent().args[0];
+            expect(arg.title).toBe("Release unverified transfer");
+            expect(arg.body).toBe(PENDING + "\n\nB");
+            expect(arg.okBtn).toBe("Release");
+        }));
+
+        it("says the queue is still being read when every held file is pending", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValues(
+                of(perFileResult([pending("B"), pending("C")])), of(okResult(2, 0)));
+
+            dispatcher.dispatchQueue(["B", "C"]);
+            tick();
+
+            expect(confirmModal.confirm).toHaveBeenCalledTimes(1);
+            expect(confirmModal.confirm.calls.mostRecent().args[0].body).toBe(PENDING + "\n\nB\nC");
+        }));
+
+        it("Release re-sends queue with releaseUnverified for the pending files", fakeAsync(() => {
+            confirmModal.confirm.and.returnValue(Promise.resolve(true));
+            bulkCommand.executeBulkAction.and.returnValues(
+                of(perFileResult([SUCCEEDED, pending("B")])), of(okResult(1, 0)));
+
+            dispatcher.dispatchQueue(["A", "B"]);
+            tick();
+
+            expect(bulkCommand.executeBulkAction).toHaveBeenCalledTimes(2);
+            expect(bulkCommand.executeBulkAction.calls.argsFor(1))
+                .toEqual(["queue", ["B"], {releaseUnverified: true}]);
+        }));
+
+        it("keeps the verbatim message when a pending file and an unverified file are mixed", fakeAsync(() => {
+            confirmModal.confirm.and.returnValue(Promise.resolve(false));
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
+                pending("B"),
+                {file: "C", success: false, error: "Completion could not be verified", error_code: 428},
+            ])));
+
+            dispatcher.dispatchQueue(["B", "C"]);
+            tick();
+
+            expect(confirmModal.confirm).toHaveBeenCalledTimes(1);
+            expect(confirmModal.confirm.calls.mostRecent().args[0].body).toBe(OLD + "\n\nB\nC");
+        }));
+
+        it("keeps the verbatim message for an unknown error_kind", fakeAsync(() => {
+            confirmModal.confirm.and.returnValue(Promise.resolve(false));
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
+                {file: "B", success: false, error: "held", error_code: 428, error_kind: "something_else"},
+            ])));
+
+            dispatcher.dispatchQueue(["B"]);
+            tick();
+
+            expect(confirmModal.confirm).toHaveBeenCalledTimes(1);
+            expect(confirmModal.confirm.calls.mostRecent().args[0].body).toBe(OLD + "\n\nB");
+        }));
+
+        it("does not ask for a completion_pending that comes with another code", fakeAsync(() => {
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
+                SUCCEEDED,
+                {file: "B", success: false, error: "conflict", error_code: 409, error_kind: "completion_pending"},
+            ])));
+
+            dispatcher.dispatchQueue(["A", "B"]);
+            tick();
+
+            expect(confirmModal.confirm).not.toHaveBeenCalled();
+            const shown = notification.show.calls.mostRecent().args[0];
+            expect(shown.level).toBe(Notification.Level.WARNING);
+            expect(shown.text).toBe(Localization.Bulk.PARTIAL_QUEUED(1, 1));
+            tick(5000);
+        }));
+
+        it("stays quiet when every failure is a pending 428", fakeAsync(() => {
+            let answer: (value: boolean) => void = () => undefined;
+            confirmModal.confirm.and.returnValue(new Promise<boolean>(resolve => { answer = resolve; }));
+            bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([SUCCEEDED, pending("B")])));
+
+            dispatcher.dispatchQueue(["A", "B"]);
+            tick();
+
+            expect(confirmModal.confirm).toHaveBeenCalledTimes(1);
+            expect(notification.show).not.toHaveBeenCalled();
+            answer(false);
+            tick();
+        }));
+
+        it("uses the pending text and still shows the partial-failure toast when another failure is not a 428",
+            fakeAsync(() => {
+                confirmModal.confirm.and.returnValue(Promise.resolve(false));
+                bulkCommand.executeBulkAction.and.returnValue(of(perFileResult([
+                    SUCCEEDED,
+                    pending("B"),
+                    {file: "C", success: false, error: "File 'C' not found", error_code: 404},
+                ])));
+
+                dispatcher.dispatchQueue(["A", "B", "C"]);
+                tick();
+
+                expect(confirmModal.confirm).toHaveBeenCalledTimes(1);
+                expect(confirmModal.confirm.calls.mostRecent().args[0].body).toBe(PENDING + "\n\nB");
+                const shown = notification.show.calls.mostRecent().args[0];
+                expect(shown.level).toBe(Notification.Level.WARNING);
+                tick(5000);
+            }));
+    });
+
     describe("delete staged copy", () => {
         const NOTE = "Files already in your downloads folder are not touched.";
 

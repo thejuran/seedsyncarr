@@ -32,6 +32,9 @@ const ERROR_CODE_TRANSFERS_PAUSED = 503;
 const ERROR_KIND_COLLISION = "collision";
 const ERROR_KIND_BUSY = "busy";
 const ERROR_KIND_STAGING_UNAVAILABLE = "staging_unavailable";
+// Comes with ERROR_CODE_NEEDS_CONFIRMATION when the hold is only pending
+// because the Sonarr or Radarr queue has not been read yet.
+const ERROR_KIND_COMPLETION_PENDING = "completion_pending";
 
 interface DispatchOptions {
     // Called after the result is handled and the concurrency gate is released.
@@ -166,16 +169,23 @@ export class BulkActionDispatcher {
      * Files whose queue request failed only because download completion could
      * not be verified get a single explicit confirmation. On OK they are
      * re-queued once with releaseUnverified; the approval is not remembered,
-     * and the re-queue never prompts again.
+     * and the re-queue never prompts again. When every such file was refused
+     * only because the Sonarr or Radarr queue is still being read, the question
+     * says so. The server's error text is never shown.
      */
     private async _offerReleaseForUnverified(result: BulkActionResult): Promise<void> {
-        const files = BulkActionDispatcher._filesNeedingConfirmation(result);
-        if (files.length === 0) {
+        const failures = BulkActionDispatcher._failuresNeedingConfirmation(result);
+        if (failures.length === 0) {
             return;
         }
+        const files = failures.map(r => r.file);
+        const allPending = failures.every(r => r.error_kind === ERROR_KIND_COMPLETION_PENDING);
+        const message = allPending
+            ? Localization.Modal.RELEASE_PENDING_MESSAGE
+            : Localization.Modal.RELEASE_UNVERIFIED_MESSAGE;
         const confirmed = await this._confirmModalService.confirm({
             title: Localization.Modal.RELEASE_UNVERIFIED_TITLE,
-            body: Localization.Modal.RELEASE_UNVERIFIED_MESSAGE + this._buildPreviewSuffix(files),
+            body: message + this._buildPreviewSuffix(files),
             okBtn: "Release",
             okBtnClass: "btn btn-outline-danger"
         });
@@ -186,10 +196,9 @@ export class BulkActionDispatcher {
         }
     }
 
-    private static _filesNeedingConfirmation(result: BulkActionResult): string[] {
+    private static _failuresNeedingConfirmation(result: BulkActionResult): BulkFileResult[] {
         return (result.response?.results ?? [])
-            .filter(r => !r.success && r.error_code === ERROR_CODE_NEEDS_CONFIRMATION)
-            .map(r => r.file);
+            .filter(r => !r.success && r.error_code === ERROR_CODE_NEEDS_CONFIRMATION);
     }
 
     private _dispatch(
