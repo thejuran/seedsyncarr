@@ -3,7 +3,6 @@ import {ComponentFixture, TestBed} from "@angular/core/testing";
 import {TransferRowComponent} from "../../../../pages/files/transfer-row.component";
 import {ViewFile} from "../../../../services/files/view-file";
 import {FileSelectionService} from "../../../../services/files/file-selection.service";
-import {FileSizePipe} from "../../../../common/file-size.pipe";
 import {Localization} from "../../../../common/localization";
 
 
@@ -413,10 +412,10 @@ describe("TransferRowComponent Held state (production template)", () => {
     });
 
     it("shows the staged size after the reason", () => {
-        const fixture = render(ViewFile.Status.HELD, {stagedReason: "collision", stagedSize: 1503238553});
+        const fixture = render(ViewFile.Status.HELD, {stagedReason: "collision", stagedSize: 1514000000});
         const el: HTMLElement = fixture.nativeElement;
         const staged = el.querySelector(".staged-size")!;
-        expect(staged.textContent!.trim()).toBe("Staged " + new FileSizePipe().transform(1503238553, 1));
+        expect(staged.textContent!.trim()).toBe("Staged 1.41 GB");
         expect(staged.previousElementSibling!.classList.contains("file-meta-dot")).toBe(true);
     });
 
@@ -458,5 +457,49 @@ describe("TransferRowComponent Held state (production template)", () => {
             const staged = render(status, {...opts, stagedSize: 2000, hasStagedCopy: true}).nativeElement.innerHTML;
             expect(staged).toBe(plain);
         }
+    });
+});
+
+// Sizes and speed are shown with three significant digits (13.3 GB, not 10 GB).
+describe("TransferRowComponent sizes and speed (production template)", () => {
+    function render(status: ViewFile.Status, opts: Partial<ViewFile> = {}): ComponentFixture<TransferRowComponent> {
+        const fixture = TestBed.createComponent(TransferRowComponent);
+        fixture.componentInstance.file = new ViewFile({
+            name: "Pack",
+            fullPath: "/Pack",
+            status,
+            remoteSize: 5000,
+            localSize: 5000,
+            percentDownloaded: 100,
+            downloadingSpeed: 0,
+            eta: 0,
+            ...opts
+        });
+        fixture.detectChanges();
+        return fixture;
+    }
+
+    beforeEach(async () => {
+        await TestBed.configureTestingModule({
+            imports: [TransferRowComponent]
+        }).compileComponents();
+    });
+
+    it("shows the size with three significant digits in the Size cell and in the meta line", () => {
+        const fixture = render(ViewFile.Status.DEFAULT, {remoteSize: 14231064617});
+        const el: HTMLElement = fixture.nativeElement;
+        expect(el.querySelector("td.cell-size")!.textContent!.trim()).toBe("13.3 GB");
+        expect(el.querySelector(".file-meta")!.textContent).toContain("13.3 GB");
+    });
+
+    it("shows the downloaded size and the speed with three significant digits", () => {
+        const fixture = render(ViewFile.Status.DOWNLOADING, {
+            localSize: 548405248,
+            percentDownloaded: 4,
+            downloadingSpeed: 5000
+        });
+        const el: HTMLElement = fixture.nativeElement;
+        expect(el.querySelector(".progress-labels span")!.textContent!.trim()).toBe("523 MB");
+        expect(el.querySelector(".speed-value")!.textContent!.trim()).toBe("4.88 KB/s");
     });
 });
