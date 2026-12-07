@@ -21,6 +21,10 @@ export class Localization {
         public static readonly SAFE_PUBLISH_UNAVAILABLE =
             "SeedSyncarr can't safely move finished downloads into your downloads folder, so new " +
             "transfers are paused. Queued items and staged copies are kept. Check the server log for details.";
+
+        public static readonly STAGING_UNAVAILABLE =
+            "New transfers are paused because the staging folder in your downloads folder is unavailable. " +
+            "They resume automatically when it's back.";
     };
 
     static Modal = class {

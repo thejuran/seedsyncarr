@@ -918,6 +918,13 @@ class Controller:
         # can change it.
         self.__context.status.controller.safe_publish_available = self.__ownership.safe_publish_available
 
+        # The D-55 pause: False while a transfer is recorded in staging and the
+        # staging folder is missing from the downloads folder. Written every
+        # cycle like the line above, because the folder can go away and come
+        # back at any time; the check reads the disk only while a transfer is
+        # recorded in staging.
+        self.__context.status.controller.staging_available = not self.is_staging_unavailable()
+
     def __check_webhook_imports(self):
         """
         Process webhook import events and update persist state.

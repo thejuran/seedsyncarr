@@ -793,6 +793,54 @@ class TestStagingUnavailablePause(_UnmountedFolderHelpers, StagedScenarioBase):
         self._assert_stand_in_empty()
         self._assert_records(records)
 
+    # The pause in the status stream
+
+    def _staging_available(self):
+        return self.mock_context.status.controller.staging_available
+
+    def test_status_reports_the_pause_while_the_staging_folder_is_away(self):
+        self._remote(PARTIAL, 10)
+        self._seed(PARTIAL, is_dir=False)
+        self._stage_partial(PARTIAL, PARTIAL, 4)
+        self._save_state()
+        self._restart()
+        self._cycle()
+        self.assertIs(True, self._staging_available())
+
+        self._unmount()
+        self._cycle()
+        self.assertIs(True, self.controller.is_staging_unavailable())
+        self.assertIs(False, self._staging_available())
+
+        self._remount()
+        self._cycle()
+        self.assertIs(True, self._staging_available())
+
+    def test_status_reports_no_pause_once_no_transfer_is_recorded_in_staging(self):
+        self._remote(PARTIAL, 10)
+        self._seed(PARTIAL, is_dir=False)
+        self._stage_partial(PARTIAL, PARTIAL, 4)
+        self._save_state()
+        self._unmount()
+        self._restart()
+        self._cycle()
+        self.assertIs(False, self._staging_available())
+
+        self._delete_staged(PARTIAL)
+        self.assertIsNone(self._record(PARTIAL))
+        self._cycle()
+        self.assertIs(True, self._staging_available())
+        # Still away: the stand-in is in place, nothing was created in it
+        self._assert_stand_in_empty()
+
+    def test_status_reports_no_pause_when_nothing_is_staged(self):
+        self._remote(NEW, 10)
+        self._save_state()
+        self._restart()
+        self._unmount()
+        self._cycle()
+        self.assertIs(True, self._staging_available())
+
     # Delete staged copy as the way out
 
     def test_delete_staged_copy_of_a_kept_partial_ends_the_pause(self):

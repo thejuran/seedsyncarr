@@ -23,6 +23,7 @@ export class HeaderComponent implements OnInit, OnDestroy {
     private _prevWaitingForRemoteScanNotification: Notification | null;
     private _prevRemoteServerErrorNotification: Notification | null = null;
     private _prevSafePublishNotification: Notification | null = null;
+    private _prevStagingNotification: Notification | null = null;
     private destroy$ = new Subject<void>();
 
     constructor(private _logger: LoggerService,
@@ -136,6 +137,29 @@ export class HeaderComponent implements OnInit, OnDestroy {
                     if (this._prevSafePublishNotification != null) {
                         this._notificationService.hide(this._prevSafePublishNotification);
                         this._prevSafePublishNotification = null;
+                    }
+                }
+            }
+        });
+
+        // Set up a subscriber to show the paused-transfers notice for a missing staging folder
+        this._serverStatusService.status.pipe(takeUntil(this.destroy$)).subscribe({
+            next: status => {
+                if (status.server.up && status.controller.stagingAvailable === false) {
+                    // Server up and staging folder unavailable - show notice if not already shown
+                    if (this._prevStagingNotification == null) {
+                        this._prevStagingNotification = new Notification({
+                            level: Notification.Level.WARNING,
+                            text: Localization.Notification.STAGING_UNAVAILABLE,
+                            dismissible: false
+                        });
+                        this._notificationService.show(this._prevStagingNotification);
+                    }
+                } else {
+                    // Server down or staging folder available again - hide notice if showing
+                    if (this._prevStagingNotification != null) {
+                        this._notificationService.hide(this._prevStagingNotification);
+                        this._prevStagingNotification = null;
                     }
                 }
             }

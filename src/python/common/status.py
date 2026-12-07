@@ -118,6 +118,8 @@ class Status(BaseStatus):
         latest_remote_scan_error = StatusComponent._create_property("latest_remote_scan_error")
         # False when transfers cannot be published safely from staging
         safe_publish_available = StatusComponent._create_property("safe_publish_available")
+        # False while new transfers are paused because the staging folder is missing (D-55)
+        staging_available = StatusComponent._create_property("staging_available")
         # Timestamps of the latest scans that did NOT fail. These drive AutoQueue
         # size-stability and are intentionally not serialized to the UI.
         latest_successful_local_scan_time = StatusComponent._create_property("latest_successful_local_scan_time")
@@ -130,6 +132,7 @@ class Status(BaseStatus):
             self.latest_remote_scan_failed = None
             self.latest_remote_scan_error = None
             self.safe_publish_available = True
+            self.staging_available = True
             self.latest_successful_local_scan_time = None
             self.latest_successful_remote_scan_time = None
 

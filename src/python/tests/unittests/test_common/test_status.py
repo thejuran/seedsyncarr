@@ -236,6 +236,21 @@ class TestStatus(unittest.TestCase):
         copy = status.copy()
         self.assertIs(False, copy.controller.safe_publish_available)
 
+    def test_staging_available_default_true(self):
+        status = Status()
+        self.assertIs(True, status.controller.staging_available)
+
+    def test_staging_available_notifies_listeners(self):
+        listener = DummyStatusListener()
+        listener.notify = MagicMock()
+        status = Status()
+        status.add_listener(listener)
+        status.controller.staging_available = False
+        listener.notify.assert_called_once_with()
+        self.assertIs(False, status.controller.staging_available)
+        copy = status.copy()
+        self.assertIs(False, copy.controller.staging_available)
+
     def test_controller_command_action_values(self):
         from controller import Controller
         action = Controller.Command.Action

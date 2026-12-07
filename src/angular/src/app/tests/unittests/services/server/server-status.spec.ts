@@ -82,6 +82,23 @@ describe("Testing log record initialization", () => {
         expect(baseStatus.controller.safePublishAvailable).toBe(true);
     });
 
+    it("should map controller staging_available false", () => {
+        baseJson.controller.staging_available = false;
+        const status = ServerStatus.fromJson(baseJson);
+        expect(status.controller.stagingAvailable).toBe(false);
+    });
+
+    it("should map controller staging_available true", () => {
+        baseJson.controller.staging_available = true;
+        const status = ServerStatus.fromJson(baseJson);
+        expect(status.controller.stagingAvailable).toBe(true);
+    });
+
+    it("should default stagingAvailable to true when the key is absent (older server)", () => {
+        expect(baseJson.controller.staging_available).toBeUndefined();
+        expect(baseStatus.controller.stagingAvailable).toBe(true);
+    });
+
     it("should default safePublishAvailable to true in the Default record", () => {
         const empty = new ServerStatus({});
         expect(empty.controller.safePublishAvailable).toBe(true);
