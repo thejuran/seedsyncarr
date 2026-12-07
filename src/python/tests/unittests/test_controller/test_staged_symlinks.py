@@ -250,8 +250,10 @@ class TestStagedSymlinks(StagedScenarioBase):
         row = self._row(PACK)
         # Only the state is pinned here: two seedbox scans without the release
         # replace the reason with source_gone (existing behaviour).
-        # Which label that case should carry is an open owner question (review
-        # WR-02 and IN-02) and is not pinned in either direction.
+        # The owner ruled on 2026-12-07 (review WR-02 and IN-02): a release with
+        # no saved check keeps source_gone, and a checked release whose staged
+        # copy changed is held as staged_invalid (plan 131.1-42). This scenario
+        # has no saved check, so only the state is pinned, as before.
         self.assertEqual(HELD, row.state)
         self.assertFalse(os.path.lexists(self._path(PACK)))
         self._assert_no_queue(PACK)

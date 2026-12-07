@@ -1163,6 +1163,23 @@ class TestVerifiedSourceGonePipeline(_StagedCase):
         self.assertEqual(HELD, self._state(MOVIE))
         self.assertEqual("source_gone", self._row(MOVIE).staged_reason)
 
+    def test_checked_release_whose_staged_copy_changed_is_held_as_not_matching_when_the_seedbox_copy_is_gone(self):
+        """A checked release whose staged copy changed afterwards reads as a mismatch, not as removed before the check."""
+        self._held_collision()
+        rid = self.persist.ownership_id(MOVIE)
+        staged = staged_path(self.dl, rid, MOVIE)
+        with open(staged, "ab") as f:
+            f.write(b"x")
+        self._remote_gone(MOVIE)
+        self._cycles(2)
+        self._unplace(MOVIE)
+        self._cycles_without(MOVIE, 4)
+        self.assertEqual(HELD, self._state(MOVIE))
+        self.assertEqual("staged_invalid", self._row(MOVIE).staged_reason)
+        self.assertFalse(os.path.lexists(self._path(MOVIE)))
+        self.assertFalse(self._own().is_complete(MOVIE))
+        self.assertEqual(11, os.path.getsize(staged))
+
     def test_a_smaller_listing_after_the_check_still_publishes(self):
         """D-63: a listing that shows less than staging counts like a gone seedbox copy."""
         self._held_collision()
