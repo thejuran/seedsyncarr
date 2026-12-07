@@ -31,7 +31,7 @@ export interface BulkFileResult {
     success: boolean;
     error?: string;
     error_code?: number;
-    // Queue refusals only: "collision", "busy" or "staging_unavailable".
+    // Queue refusals only: "collision", "busy", "staging_unavailable" or "completion_pending".
     error_kind?: string;
 }
 

@@ -56,6 +56,11 @@ export class Localization {
         public static readonly RELEASE_UNVERIFIED_TITLE = "Release unverified transfer";
         public static readonly RELEASE_UNVERIFIED_MESSAGE =
             "Completion could not be verified. Transfer and release this item anyway?";
+        // Shown instead when every listed file was refused only because the
+        // Sonarr or Radarr queue is still being read (error_kind completion_pending).
+        public static readonly RELEASE_PENDING_MESSAGE =
+            "SeedSyncarr is still reading the Sonarr or Radarr queue, so completion is not verified yet. " +
+            "Try again in a moment, or transfer and release this item anyway?";
 
         // Deleting the staged copy of a transfer; never touches the downloads folder
         public static readonly DELETE_STAGED_TITLE = (count: number): string =>
