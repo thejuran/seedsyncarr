@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 41/41 plans executed
+**Plans:** 41/46 plans executed (131.1-42 to 131.1-46 planned 2026-12-07 for the owner rulings on UAT item 11 and the walkthrough observations; not executed)
 
 Plans:
 **Wave 1**
@@ -291,6 +291,26 @@ Plans:
 **Wave 26** *(gap closure; blocked on Wave 25 completion)*
 
 - [x] 131.1-41-PLAN.md — Gate for plan 131.1-40: mutation checks M86 to M91, the full local suite and ruff on its result, the validation record, and UAT item 10 naming the head the Linux PR CI run must cover
+
+**Wave 27** *(gap closure, owner rulings of 2026-12-07; blocked on Wave 26 completion)*
+
+- [ ] 131.1-42-PLAN.md — UAT item 11 (review WR-02, IN-02): a checked release whose staged copy changed or holds a link, and whose seedbox copy is gone, is Held as "Staged copy didn't match the seedbox"; "Removed from seedbox before it could be checked" stays for releases never checked; SECURITY.md, configuration notes and release notes updated
+
+**Wave 28** *(gap closure; blocked on Wave 27 completion)*
+
+- [ ] 131.1-43-PLAN.md — A manual Queue refused while the Sonarr or Radarr queue is still being read (for example right after a start) says so and to try again, not "Sonarr unavailable"; a real outage keeps its wording
+
+**Wave 29** *(gap closure; blocked on Wave 28 completion)*
+
+- [ ] 131.1-44-PLAN.md — Pause hint: the status stream reports when new transfers are paused for a missing staging folder (D-55) and the dashboard shows a notice at the top of the page while it lasts
+
+**Wave 30** *(gap closure; blocked on Wave 29 completion)*
+
+- [ ] 131.1-45-PLAN.md — Size rounding: the size formatter never rounds away digits in front of the decimal point, and every size and speed on the dashboard uses two significant digits (13 GB, not 10 GB); e2e expected sizes updated
+
+**Wave 31** *(gap closure; blocked on Wave 30 completion)*
+
+- [ ] 131.1-46-PLAN.md — Gate for plans 131.1-42 to 131.1-45: mutation checks M93 to M108, the suites on their result, the validation record, and UAT items for the Linux PR CI run at the new head, a look at the dashboard changes, and the header version at the release step (no code change)
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
