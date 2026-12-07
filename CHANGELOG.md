@@ -100,6 +100,9 @@ once to the app log at the first start after the upgrade. (STAGE-06)
 - The staged scan now logs a warning when the staging folder changes identity
   (its device or inode number), which points to storage without stable file
   identities, for example a CIFS share mounted with `noserverino`.
+- A manual Queue made before the Sonarr or Radarr queue had been read (for
+  example right after a start) was refused as "Sonarr unavailable". It now
+  says the queue is still being checked and to try again in a moment.
 
 ## [1.8.1] - 2026-11-22
 
