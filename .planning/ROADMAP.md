@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 42/47 plans executed
+**Plans:** 43/47 plans executed
 
 Plans:
 **Wave 1**
@@ -298,7 +298,7 @@ Plans:
 
 **Wave 28** *(gap closure; blocked on Wave 27 completion)*
 
-- [ ] 131.1-43-PLAN.md — A manual Queue refused while the Sonarr or Radarr queue is still being read (for example right after a start) says so and to try again, not "Sonarr unavailable", and carries a fixed code for the dashboard (D-70); a real outage keeps its wording and carries none
+- [x] 131.1-43-PLAN.md — A manual Queue refused while the Sonarr or Radarr queue is still being read (for example right after a start) says so and to try again, not "Sonarr unavailable", and carries a fixed code for the dashboard (D-70); a real outage keeps its wording and carries none
 
 **Wave 29** *(gap closure; blocked on Wave 28 completion)*
 
