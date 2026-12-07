@@ -1180,6 +1180,23 @@ class TestVerifiedSourceGonePipeline(_StagedCase):
         self.assertFalse(self._own().is_complete(MOVIE))
         self.assertEqual(11, os.path.getsize(staged))
 
+    def test_a_gone_path_hold_row_leaves_held_when_the_seedbox_lists_the_release_again(self):
+        """D-72: a row held as staged_invalid by the gone path leaves Held once the seedbox lists the release again."""
+        self._held_collision()
+        self._write(os.path.join(self._record_dir(MOVIE), MOVIE + ".lftp"), 1)
+        self._remote_gone(MOVIE)
+        self._cycles(2)
+        self._unplace(MOVIE)
+        self._cycles_without(MOVIE, 4)
+        self.assertEqual(HELD, self._state(MOVIE))
+        self.assertEqual("staged_invalid", self._row(MOVIE).staged_reason)
+        self._remote(MOVIE, 10)
+        self._cycles(3)
+        self.assertNotEqual(HELD, self._state(MOVIE))
+        self.assertIsNone(self._row(MOVIE).staged_reason)
+        self.assertIsNone(self._record(MOVIE)["held_reason"])
+        self.assertFalse(os.path.lexists(self._path(MOVIE)))
+
     def test_a_smaller_listing_after_the_check_still_publishes(self):
         """D-63: a listing that shows less than staging counts like a gone seedbox copy."""
         self._held_collision()
