@@ -660,7 +660,12 @@ class StagedPublisher:
     check, but only while the staged copy is exactly the one that was
     checked; a listing that shows more than staging removes the check. A
     release without such a check is held as gone after two seedbox scans
-    miss it; the disappearance itself is never evidence (D-58, D-63).
+    miss it; the disappearance itself is never evidence (D-58, D-63). A
+    checked release whose staged copy cannot be read while the seedbox copy
+    is gone is held as staged_invalid after two scans; that hold is
+    remembered and cleared when a fresh listing shows the release again,
+    unlike a hold for a staged copy that did not match (D-69, D-72). What
+    is remembered is kept in memory only, not across a restart (D-73).
 
     Fail-closed outcomes: a partial staged copy waits in staging; a staged
     copy that can never match, a collision at the destination, a release gone
@@ -710,6 +715,11 @@ class StagedPublisher:
         # records whose kept or removed check is not yet confirmed saved.
         self._compared_scans: Dict[str, Optional[float]] = {}
         self._unsaved_checks: Set[str] = set()
+        # Records whose staged_invalid hold was set by the two-scan gone path
+        # (D-72); only such a hold is cleared when a fresh listing shows the
+        # release again. In memory only: it grants nothing, it only decides
+        # whether a Held label is removed (D-73).
+        self._gone_path_holds: Set[str] = set()
         self._last_probe: Optional[float] = None
 
     # Support check (D-50)
@@ -766,6 +776,7 @@ class StagedPublisher:
             for record_id in [rid for rid in counters if rid not in live_ids]:
                 del counters[record_id]
         self._unsaved_checks.intersection_update(live_ids)
+        self._gone_path_holds.intersection_update(live_ids)
 
     def _forget(self, record_id: str) -> None:
         self._idle_counts.pop(record_id, None)
@@ -773,6 +784,7 @@ class StagedPublisher:
         self._last_unsuccessful.pop(record_id, None)
         self._compared_scans.pop(record_id, None)
         self._unsaved_checks.discard(record_id)
+        self._gone_path_holds.discard(record_id)
 
     def _note_check(self, record_id: str, changed: bool) -> None:
         """Remember that the kept or removed check of record_id must still be saved durably."""
@@ -807,7 +819,11 @@ class StagedPublisher:
         self._last_unsuccessful[record_id] = _monotonic()
         return outcome
 
-    def _hold(self, name: str, record, reason: str, held_changed: bool, save_check: bool = True) -> str:
+    def _hold(self, name: str, record, reason: str, held_changed: bool, save_check: bool = True,
+              gone_path: bool = False) -> str:
+        if not gone_path:
+            # Any other path asserting the hold makes it its own (D-69).
+            self._gone_path_holds.discard(record.id)
         if record.held_reason != reason and self._ownership.set_held(name, reason):
             held_changed = True
         return self._unsuccessful(record.id, HELD, held_changed, save_check=save_check)
@@ -818,7 +834,9 @@ class StagedPublisher:
         A release not in a fresh seedbox listing that cannot be published:
         held once two different seedbox scans missed it. The reason is
         source_gone for a release with no saved check, and staged_invalid
-        for a checked release whose staged copy cannot be read yet.
+        for a checked release whose staged copy cannot be read yet. A
+        staged_invalid hold set here is remembered and cleared when a fresh
+        listing shows the release again (D-72).
         """
         record_id = record.id
         count, last_scan = self._gone_counts.get(record_id, (0, None))
@@ -828,7 +846,12 @@ class StagedPublisher:
         count += 1
         self._gone_counts[record_id] = (count, scan_id)
         if count >= _SOURCE_GONE_CHECKS:
-            return self._hold(name, record, reason, held_changed)
+            may_mark = reason == _HELD_STAGED_INVALID and (
+                record.held_reason != reason or record_id in self._gone_path_holds)
+            outcome = self._hold(name, record, reason, held_changed, gone_path=True)
+            if may_mark and self._ownership.held_reason(name) == reason:
+                self._gone_path_holds.add(record_id)
+            return outcome
         return self._unsuccessful(record_id, WAITING, held_changed)
 
     @staticmethod
@@ -965,8 +988,15 @@ class StagedPublisher:
                 return self._source_gone(name, record, evidence, False)
         else:
             self._gone_counts.pop(record_id, None)
-            if record.held_reason == _HELD_SOURCE_GONE:
+            gone_path_hold = record_id in self._gone_path_holds
+            self._gone_path_holds.discard(record_id)
+            # A listed release is no longer gone: a gone hold ends, and so does
+            # a staged_invalid hold the gone path set (D-72), never a mismatch hold (D-69).
+            if record.held_reason == _HELD_SOURCE_GONE or (
+                    record.held_reason == _HELD_STAGED_INVALID and gone_path_hold):
                 held_changed = self._ownership.clear_held(name)
+                # _hold compares this snapshot; a mismatch found below must store its reason again.
+                record = record._replace(held_reason=None)
         if self._ownership.destination_collision(name):
             if remote is not None:
                 downloads = self._ownership.downloads_dir()
@@ -1056,6 +1086,10 @@ class StagedPublisher:
                         sanitize_log_value(name)),
                     level="debug")
                 return self._unsuccessful(record_id, WAITING, held_changed)
+            # Publication has begun and the held reason is cleared, so the gone-path marker
+            # ends with it; _move_failed and _resolve write a reason only after
+            # this point or at startup, in a new process with no marker.
+            self._gone_path_holds.discard(record_id)
             if not self._ownership.persist_now(strict=True):
                 self._ownership.abort_publication(name, None)
                 self._ownership.log_once(
