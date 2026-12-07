@@ -3,9 +3,9 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: executing
-stopped_at: "Phase 131.1 re-verified (human_needed, no gaps); Linux PR CI passed at ccbbe35b (UAT item 10); waiting on owner rulings (UAT items 11-13) and NAS walkthrough items 4-7"
-last_updated: "2026-12-06T22:58:42Z.000Z"
-last_activity: 2026-12-06 -- PR CI passed at ccbbe35b (e2e seed timeout fixed)
+stopped_at: "Phase 131.1 NAS walkthrough passed (UAT items 4-7, item 6 with a note); production rolled back to 1.8.1 and wud restarted; waiting on owner rulings (UAT items 11-13)"
+last_updated: "2026-12-07T00:45:00.000Z"
+last_activity: 2026-12-06 -- NAS walkthrough of UAT items 4-7 on :466, production back on 1.8.1
 progress:
   total_phases: 6
   completed_phases: 1
@@ -34,6 +34,7 @@ Last activity: 2026-12-06 -- Completed 131.1-41 (mutation gate M86-M92 for the W
 
 ### Roadmap Evolution
 
+- 2026-12-06: Phase 131.1 NAS walkthrough (UAT items 4-7) on production seedsyncarr pinned to PR #160 CI image :466 (owner-approved one-off; wud stopped; compose backup docker-compose.yml.bak-pre-131-1-walkthrough-20261206-180501). Items 4 (stop/resume folder and single file, same record, positions kept, published once), 5 (hand-placed owner-note.txt kept the War.2026.S01 folder after a real Sonarr import: 'Auto-delete skipped ... unowned content') and 7 (staging root and record folder 0700, transfers start) passed; item 6 passed with a note by owner ruling: pause, refusal and same-record resume shown, but the hands-off restart was not, because the test item had no Sonarr/Radarr queue entry and the completion check held it. Publish happened within one 30s seedbox scan. Observations: no pause hint on the dashboard row while staging is away; first manual Queue after restart says 'Sonarr unavailable'; header shows v1.8.1; Size shows 14.23 GB as '10 GB'. Test downloads deleted locally; production rolled back to the 1.8.1 digest (scan OK), wud restarted; empty .seedsyncarr-transferring left on the share; War.2026.S01 folder left for the owner.
 - 2026-12-06: Phase 131.1 gap plans 131.1-40 (TDD: ModelBuilder compares a staged root with the seedbox listing, else the lftp job type, else the record type, and drops it as a local source on a mismatch; MB1-MB4 and controller tests C4-C7) and 131.1-41 (mutations M86-M92, seven rows, six distinct; VALIDATION and UAT item 10 records) planned for review WR-01. Plan checker: round 1 one warning (pre-commit clean-tree check), round 2 PASSED; Codex: round 1 LOW (one MEDIUM, the same check), round 2 LOW, applied its byte-comparison suggestion. Held reason unchanged in the WR-01 case (source_gone once the job is gone; staged_invalid wording is the open WR-02 ruling). Nothing implemented.
 
 - 2026-12-06: Phase 131.1 SA gap plans 131.1-35..39 finished planning after five plan-checker and five Codex rounds (round 1 on 2026-12-02; owner approved one bounded pass beyond the three-iteration limit). Owner rulings D-67 ("held" in D-63 means held back from publication, no new Held state; a release whose clash is gone and whose listing shows more resumes), D-68 (a failed check removal followed by a restart is accepted and documented), D-69 (a mismatch hold is not cleared by a listing that only shows more; Delete staged copy is the only manual exit). Final: plan checker PASSED (3 info notes, 2 applied), Codex MEDIUM risk, READY TO EXECUTE. Plan 36 now has 50 new tests; plan 39 runs mutations M48-M85. Nothing implemented.
@@ -255,7 +256,7 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 ## Session Continuity
 
 Last session: 2026-12-06T22:11:51.292Z
-Stopped at: Completed 131.1-41 (mutation gate M86-M92 for the WR-01 staged-root guard: all caught; validation and UAT item 10 records); all 41 plans executed; next: re-verification of Phase 131.1, then Linux PR CI (UAT item 10), then NAS walkthrough items 4-7
+Stopped at: Phase 131.1 NAS walkthrough done (UAT items 4-7 passed, item 6 with a note); production back on 1.8.1; next: owner rulings on UAT items 11-13
 Next action: re-verification of Phase 131.1 (bm-verifier) on the gap-closure result; then PR CI (native amd64 Linux, e2e). Phase 131 still needs Linux PR CI at HEAD and owner rulings on WR-01 routing and wall-clock stamps.
 
 **Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
