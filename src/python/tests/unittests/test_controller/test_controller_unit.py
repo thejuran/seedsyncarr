@@ -1731,6 +1731,7 @@ class TestQueueCompletionGate(BaseControllerTestCase):
         cmd = Controller.Command(Controller.Command.Action.QUEUE, self.NAME, **kwargs)
         cb = MagicMock(spec=Controller.Command.ICallback)
         cmd.add_callback(cb)
+        self.last_command = cmd
         self.controller.queue_command(cmd)
         started = time.monotonic()
         self.controller.process()
@@ -1749,6 +1750,15 @@ class TestQueueCompletionGate(BaseControllerTestCase):
         message, code = cb.on_failure.call_args[0][0], cb.on_failure.call_args[0][1]
         self.assertEqual(428, code)
         self.assertEqual("Completion could not be verified: {}".format(label), message)
+
+    def _assert_428_not_read_yet(self, cb, arr):
+        cb.on_success.assert_not_called()
+        cb.on_failure.assert_called_once()
+        message, code = cb.on_failure.call_args[0][0], cb.on_failure.call_args[0][1]
+        self.assertEqual(428, code)
+        self.assertEqual(
+            "Completion not verified yet: Still checking {}'s queue. Try again in a moment.".format(arr),
+            message)
 
     # ------------------------------------------------------- mocked verdicts
 
@@ -1858,6 +1868,7 @@ class TestQueueCompletionGate(BaseControllerTestCase):
         self.mock_completion_gate.verdict.side_effect = gate.verdict
         self.mock_completion_gate.invalidate.side_effect = gate.invalidate
         self.mock_completion_gate.label.side_effect = gate.label
+        self.mock_completion_gate.pending_label.side_effect = lambda code: gate.pending_label(code)
         return gate
 
     def _done_record(self):
@@ -1885,7 +1896,7 @@ class TestQueueCompletionGate(BaseControllerTestCase):
         # label names Radarr, whose pre-invalidation record is the evidence
         # waiting on its forced refresh.
         cb, elapsed = self._queue()
-        self._assert_428(cb, "Radarr unavailable")
+        self._assert_428_not_read_yet(cb, "Radarr")
         self.assertEqual({}, gate.holds, "the 3a hold is provisional")
         self.assertEqual(1, self.mock_lftp_manager.queue.call_count)
         self.assertLess(elapsed, 0.1)
@@ -1914,7 +1925,7 @@ class TestQueueCompletionGate(BaseControllerTestCase):
         self.fake_client.stalled = {"sonarr", "radarr"}
 
         cb, elapsed = self._queue()
-        self._assert_428(cb, "Sonarr unavailable")
+        self._assert_428_not_read_yet(cb, "Sonarr")
         self.assertLess(elapsed, 0.1)
         self.mock_lftp_manager.queue.assert_not_called()
         self.assertEqual({}, gate.holds, "provisional holds are not registered")
@@ -1944,6 +1955,54 @@ class TestQueueCompletionGate(BaseControllerTestCase):
         cb.on_success.assert_called_once()
         self.assertLess(elapsed, 0.1)
         self.assertEqual(2, self.mock_lftp_manager.queue.call_count)
+
+
+    def test_manual_release_while_fetch_pending_logs_the_not_read_yet_label(self):
+        self._real_gate()
+        self.fake_client.stalled = {"sonarr", "radarr"}
+        cb, _ = self._queue(release_unverified=True)
+        cb.on_success.assert_called_once()
+        self.mock_lftp_manager.queue.assert_called_once()
+        warnings = self._warnings_containing("Manual release of unverified")
+        self.assertEqual(1, len(warnings))
+        self.assertIn("Still checking Sonarr's queue", str(warnings[0]))
+        self.assertNotIn("Sonarr unavailable", str(warnings[0]))
+
+    def test_auto_queue_skip_while_fetch_pending_logs_the_not_read_yet_label(self):
+        self._real_gate()
+        self.fake_client.stalled = {"sonarr", "radarr"}
+        cb, _ = self._queue(origin=Controller.Command.Origin.AUTO)
+        cb.on_success.assert_called_once()
+        self.mock_lftp_manager.queue.assert_not_called()
+        lines = [c for c in self._processor_logger().info.call_args_list
+                 if "completion not verified (Still checking Sonarr's queue)" in str(c)]
+        self.assertEqual(1, len(lines))
+
+    def test_user_queue_refused_while_fetch_pending_carries_the_completion_pending_kind(self):
+        self._real_gate()
+        self.fake_client.stalled = {"sonarr", "radarr"}
+        cb, _ = self._queue()
+        self.assertEqual(428, cb.on_failure.call_args[0][1])
+        self.assertEqual("completion_pending", self.last_command.refusal_kind)
+
+        cb, _ = self._queue(origin=Controller.Command.Origin.AUTO)
+        cb.on_success.assert_called_once()
+        self.mock_lftp_manager.queue.assert_not_called()
+        self.assertIsNone(self.last_command.refusal_kind)
+
+        cb, _ = self._queue(release_unverified=True)
+        cb.on_success.assert_called_once()
+        self.mock_lftp_manager.queue.assert_called_once()
+        self.assertIsNone(self.last_command.refusal_kind)
+
+    def test_user_queue_refused_after_a_failed_fetch_carries_no_refusal_kind(self):
+        gate = self._real_gate()
+        self.fake_client.responses = {"sonarr": None, "radarr": None}
+        gate.evaluate({self.NAME: self.SIZE})
+        gate.evaluate({self.NAME: self.SIZE})
+        cb, _ = self._queue()
+        self._assert_428(cb, "Sonarr unavailable")
+        self.assertIsNone(self.last_command.refusal_kind)
 
 
 class TestResyncModelFiles(BaseControllerTestCase):

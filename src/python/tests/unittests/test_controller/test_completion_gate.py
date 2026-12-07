@@ -1,3 +1,4 @@
+import dataclasses
 import time
 import unittest
 from typing import Dict, List, Optional, Set
@@ -131,6 +132,11 @@ def _fmt(call) -> str:
 HOLD = Verdict.hold
 
 
+def _pending(verdict) -> object:
+    """The verdict's not-read-yet flag, or "absent" when the verdict has none."""
+    return getattr(verdict, "pending", "absent")
+
+
 class GateTestBase(unittest.TestCase):
     CODES = ("sonarr", "radarr")
 
@@ -180,6 +186,39 @@ class TestVerdictMatrix(GateTestBase):
         self.assertFalse(verdicts[ROOT].held)
         self.assertEqual({}, self.client.start_calls)
         self.assertEqual({}, self.gate.holds)
+
+    def test_other_verdicts_are_never_pending(self):
+        """Only a hold caused by an unanswered first or forced fetch is pending."""
+        self.client.responses = {"sonarr": [], "radarr": []}
+        verdict = _decide(self.gate, {ROOT: SIZE})[ROOT]
+        self.assertEqual(HOLD("no_queue_entry"), verdict)
+        self.assertIs(False, _pending(verdict))
+
+        self.setUp()
+        self.client.responses["radarr"] = [_downloading("ABC")]
+        verdict = _decide(self.gate, {ROOT: SIZE})[ROOT]
+        self.assertEqual(HOLD("still_downloading"), verdict)
+        self.assertIs(False, _pending(verdict))
+
+        self.setUp()
+        verdict = self.prove_root("radarr")
+        self.assertIs(False, _pending(verdict))
+
+        self.setUp()
+        self.client.targets = []
+        verdict = _decide(self.gate, {ROOT: SIZE})[ROOT]
+        self.assertEqual(Verdict.not_required(), verdict)
+        self.assertIs(False, _pending(verdict))
+
+        # The flag only chooses wording; it never changes what a verdict equals.
+        held = Verdict.hold("x")
+        self.assertEqual(held, dataclasses.replace(held, pending=True))
+
+    def test_pending_label(self):
+        self.assertEqual("Still checking Sonarr's queue", self.gate.pending_label("sonarr_unavailable"))
+        self.assertEqual("Still checking Radarr's queue", self.gate.pending_label("radarr_unavailable"))
+        self.assertEqual(self.gate.label("no_queue_entry"), self.gate.pending_label("no_queue_entry"))
+        self.assertEqual("Sonarr unavailable", self.gate.label("sonarr_unavailable"))
 
     def test_obsession_replay_downloading_holds_still_downloading(self):
         """
@@ -340,6 +379,30 @@ class TestNonBlockingScheduling(GateTestBase):
         self.assertEqual(Verdict.proven(), self.gate.verdict(ROOT, SIZE))
 
 
+    def test_first_fetch_in_flight_marks_the_hold_pending(self):
+        self.client.stalled = {"sonarr", "radarr"}
+        verdict = self.gate.evaluate({ROOT: SIZE})[ROOT]
+        self.assertEqual(HOLD("sonarr_unavailable"), verdict)
+        self.assertIs(True, _pending(verdict))
+        self.assertEqual({}, self.gate.holds)
+        self.at(1)
+        verdict = self.gate.verdict(ROOT, SIZE)
+        self.assertEqual(HOLD("sonarr_unavailable"), verdict)
+        self.assertIs(True, _pending(verdict))
+
+    def test_forced_refresh_in_flight_marks_the_hold_pending(self):
+        self.prove_root("radarr")
+        self.at(0.5)
+        self.gate.invalidate(ROOT, "transfer submitted")
+        self.at(1)
+        verdict = self.gate.verdict(ROOT, SIZE)
+        self.assertEqual(HOLD("radarr_unavailable"), verdict)
+        self.assertIs(True, _pending(verdict))
+        verdict = self.gate.verdict(ROOT, SIZE)
+        self.assertEqual(Verdict.proven(), verdict)
+        self.assertIs(False, _pending(verdict))
+
+
 class TestNonBlockingScheduling1Arr(SonarrOnlyBase):
     def test_overrun_pending_fetch_becomes_unavailable_hold_with_backoff(self):
         self.gate.evaluate({ROOT: SIZE})
@@ -386,6 +449,21 @@ class TestNonBlockingScheduling1Arr(SonarrOnlyBase):
         self.assertEqual(HOLD("sonarr_unavailable"), verdict)
         self.assertEqual({ROOT: "sonarr_unavailable"}, self.gate.holds)
         self.assertEqual(1, len(self.info()))
+
+    def test_failed_fetch_hold_is_not_pending(self):
+        self.client.responses["sonarr"] = None
+        verdict = _decide(self.gate, {ROOT: SIZE})[ROOT]
+        self.assertEqual(HOLD("sonarr_unavailable"), verdict)
+        self.assertIs(False, _pending(verdict))
+        self.assertEqual({ROOT: "sonarr_unavailable"}, self.gate.holds)
+        # A retry after the failure is in flight: still an outage, not "not read yet".
+        self.at(31)
+        self.client.stalled = {"sonarr"}
+        verdict = self.gate.evaluate({ROOT: SIZE})[ROOT]
+        self.assertEqual(2, self.client.start_calls["sonarr"])
+        self.assertEqual(HOLD("sonarr_unavailable"), verdict)
+        self.assertIs(False, _pending(verdict))
+        self.assertEqual({ROOT: "sonarr_unavailable"}, self.gate.holds)
 
     def test_periodic_refresh_in_flight_keeps_deciding_from_fresh_snapshot(self):
         self.prove_root("sonarr")

@@ -919,7 +919,8 @@ class TestRefusalKind(_TransferCase):
         return cmd, callback
 
     def test_refusal_kinds_fixed_set(self):
-        self.assertEqual(frozenset({"collision", "busy", "staging_unavailable"}), REFUSAL_KINDS)
+        self.assertEqual(frozenset({"collision", "busy", "staging_unavailable", "completion_pending"}),
+                         REFUSAL_KINDS)
 
     def test_new_command_has_no_refusal_kind(self):
         self.assertIsNone(Controller.Command(Action.QUEUE, MOVIE).refusal_kind)
