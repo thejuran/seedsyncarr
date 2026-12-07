@@ -791,6 +791,12 @@ class TestControllerHandlerBulkCommand(unittest.TestCase):
         self.assertEqual({"file": "file1", "success": False, "error": "paused",
                           "error_code": 503, "error_kind": "staging_unavailable"}, result)
 
+    def test_bulk_completion_pending_refusal_carries_error_kind(self):
+        error = "Completion not verified yet: Still checking Sonarr's queue. Try again in a moment."
+        result = self._refuse_with_kind("completion_pending", error, 428)
+        self.assertEqual({"file": "file1", "success": False, "error": error,
+                          "error_code": 428, "error_kind": "completion_pending"}, result)
+
     def test_bulk_refusal_without_kind_has_no_error_kind(self):
         result = self._refuse_with_kind(None, "conflict", 409)
         self.assertEqual({"file": "file1", "success": False, "error": "conflict",

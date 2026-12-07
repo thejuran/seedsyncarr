@@ -15,7 +15,11 @@ REFUSAL_BUSY = "busy"
 REFUSAL_STAGING_UNAVAILABLE = "staging_unavailable"
 STAGING_UNAVAILABLE_MESSAGE = ("New transfers are paused: the staging folder in the downloads folder is "
                                "unavailable. They resume automatically when it is back.")
-REFUSAL_KINDS = frozenset({REFUSAL_COLLISION, REFUSAL_BUSY, REFUSAL_STAGING_UNAVAILABLE})
+# Owner decision D-70: a USER queue refused with 428 only because a Sonarr or
+# Radarr queue fetch has not answered yet (not an outage).
+REFUSAL_COMPLETION_PENDING = "completion_pending"
+REFUSAL_KINDS = frozenset({REFUSAL_COLLISION, REFUSAL_BUSY, REFUSAL_STAGING_UNAVAILABLE,
+                           REFUSAL_COMPLETION_PENDING})
 
 
 class CommandProcessor:
@@ -33,8 +37,9 @@ class CommandProcessor:
       release_unverified, 503 new transfers paused (safe moves unavailable,
       or the staging folder missing while transfers are recorded in it,
       D-55), 500 lftp or internal error); a QUEUE refused with 409 also sets
-      command.refusal_kind (REFUSAL_COLLISION or REFUSAL_BUSY), and one
-      refused with 503 for D-55 sets REFUSAL_STAGING_UNAVAILABLE
+      command.refusal_kind (REFUSAL_COLLISION or REFUSAL_BUSY), one
+      refused with 503 for D-55 sets REFUSAL_STAGING_UNAVAILABLE, and one
+      refused with 428 for a pending hold sets REFUSAL_COMPLETION_PENDING
 
     Thread-safety: The _handle_* methods never take a Controller lock. They
     are called from Controller.__process_commands AFTER __model_lock is
@@ -310,10 +315,18 @@ class CommandProcessor:
             # reserved so no deletion can interleave between "proven" and
             # "submitted". verdict() never waits on an arr: while a fetch is in
             # flight it returns a hold at once, so a USER queue in that window
-            # gets 428 immediately and succeeds on a later attempt.
+            # gets 428 immediately and succeeds on a later attempt. Such a
+            # pending hold is worded as "not verified yet" and carries the
+            # refusal kind completion_pending, so it is not mistaken for an
+            # outage.
             verdict = self.__completion_gate.verdict(file.name, file.remote_size)
             if verdict.held:
-                label = self.__completion_gate.label(verdict.reason)
+                # "is True": tests may hand this class mock verdicts.
+                pending = getattr(verdict, "pending", False) is True
+                if pending:
+                    label = self.__completion_gate.pending_label(verdict.reason)
+                else:
+                    label = self.__completion_gate.label(verdict.reason)
                 if is_auto:
                     self.logger.info(
                         "Skipping auto-queue of '{}': completion not verified ({})".format(
@@ -322,6 +335,9 @@ class CommandProcessor:
                     )
                     return True, None, None
                 if not getattr(command, "release_unverified", False):
+                    if pending:
+                        command.refusal_kind = REFUSAL_COMPLETION_PENDING
+                        return False, "Completion not verified yet: {}. Try again in a moment.".format(label), 428
                     return False, "Completion could not be verified: {}".format(label), 428
                 self.logger.warning(
                     "Manual release of unverified '{}' ({}); source-completion check "

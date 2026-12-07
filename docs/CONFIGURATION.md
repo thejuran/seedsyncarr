@@ -162,6 +162,8 @@ Since 1.7.5, every transfer downloads to a temporary `.lftp` name and is renamed
 
 Held items are never transferred automatically. To release one deliberately, use the Queue action on it; SeedSyncarr asks "Completion could not be verified. Transfer and release this item anyway?" Confirming applies to that one transfer attempt only — the approval is not remembered, so a later re-queue of the same item is checked again.
 
+Right after SeedSyncarr starts, or right after a transfer of the same item was started, SeedSyncarr may not have read the Sonarr or Radarr queue yet. A Queue in that moment is answered with "Completion not verified yet: Still checking Sonarr's queue. Try again in a moment." (or Radarr's), and the app log names the same reason ("Still checking Sonarr's queue"). This is not an outage: the same Queue a moment later gets the real answer.
+
 **With both Sonarr and Radarr integrations disabled**, SeedSyncarr keeps the pre-1.7.5 stability-based syncing as a compatibility exception. This has a known limitation: stability-based syncing cannot prove the seedbox download is complete. Disabling the integration in SeedSyncarr also does not prove that no external app watches the download folder — it is not a guarantee that completion checking is unnecessary. If Sonarr or Radarr imports from your local download folder, enable the matching integration.
 
 ### [AutoDelete]
