@@ -104,6 +104,10 @@ once to the app log at the first start after the upgrade. (STAGE-06)
 - A manual Queue made before the Sonarr or Radarr queue had been read (for
   example right after a start) was refused as "Sonarr unavailable". It now
   says the queue is still being checked and to try again in a moment.
+- Sizes and speeds in the dashboard's transfer rows, and the speed card, were
+  rounded to a single leading digit (a 13.3 GB release showed as "10 GB",
+  523 MB as "500 MB"). They are now shown with three significant digits. The
+  storage cards are unchanged. (STAGE-05)
 
 ## [1.8.1] - 2026-11-22
 
