@@ -2440,6 +2440,194 @@ class TestVerifiedSourceGone(_CheckCase):
         self.assertTrue(os.path.isfile(self._staged(rid, self.PACK, "e1.mkv")))
         self.assertTrue(os.path.isfile(self._staged(rid, self.PACK, "Season 1", "e2.mkv")))
 
+    # A staged_invalid hold set by the two-scan gone path (D-72) against a
+    # staged_invalid hold set because the staged copy did not match (D-69).
+
+    def _with_leftover(self, rid, name):
+        with open(self._staged(rid, name + ".lftp"), "wb") as f:
+            f.write(b"t")
+
+    def _held_on_the_gone_path(self, name):
+        """Two different seedbox scans without the release: held as staged_invalid by the gone path."""
+        outcomes = [self.pub.try_publish(name, self._gone()) for _ in range(2)]
+        self.assertEqual([staged_publish.WAITING, staged_publish.HELD], outcomes)
+        self.assertEqual("staged_invalid", self.own.held_reason(name))
+
+    def _leftover_gone_path_hold(self, name):
+        """A checked release with an lftp leftover next to its staged copy, held by the gone path."""
+        rid = self._checked_but_held(name, False)
+        self._with_leftover(rid, name)
+        os.remove(self._dl(name))
+        self._held_on_the_gone_path(name)
+        return rid
+
+    @staticmethod
+    def _touch(path):
+        st = os.lstat(path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+    def test_a_gone_path_hold_is_cleared_when_the_seedbox_lists_the_release_again(self):
+        """D-72: a hold the gone path set ends on the first full check on which a fresh listing shows the release."""
+        def missing(rid, name):
+            os.remove(self._staged(rid, name))
+
+        def leftover(rid, name):
+            self._with_leftover(rid, name)
+
+        def unreadable(rid, name):
+            pass
+
+        def _listing_fails(*args, **kwargs):
+            return staged_publish.StagedTree(False, {}, "unreadable")
+
+        cases = (("ListedMissing.mkv", missing),
+                 ("ListedLeftover.mkv", leftover),
+                 ("ListedUnreadable.mkv", unreadable))
+        for name, change in cases:
+            with self.subTest(change.__name__):
+                rid = self._checked_but_held(name, False)
+                change(rid, name)
+                os.remove(self._dl(name))
+                capture = _listing_fails if change is unreadable else _REAL_CAPTURE
+                with patch.object(staged_publish, "capture_staged_tree", capture):
+                    self._held_on_the_gone_path(name)
+                    for _ in range(3):
+                        outcome = self.pub.try_publish(name, self._listing(name, False))
+                        self.assertEqual(staged_publish.WAITING, outcome)
+                        self.assertIsNone(self.own.held_reason(name))
+                        self.assertIsNone(self._saved_record(self.ordinary.saved[-1], name)["held_reason"])
+                        self.assertNotIn(name, self.renamed)
+                        self.assertFalse(os.path.lexists(self._dl(name)))
+                        self.assertTrue(self.own.has_verification(name))
+
+    def test_a_gone_path_hold_with_an_lftp_leftover_is_published_once_the_leftover_is_gone_and_the_listing_matches(
+            self):
+        """D-72: the leftover form waits once it is listed again and is then published by itself."""
+        name = "ListedThenPublished.mkv"
+        rid = self._leftover_gone_path_hold(name)
+        self.assertEqual(staged_publish.WAITING, self.pub.try_publish(name, self._listing(name, False)))
+        self.assertIsNone(self.own.held_reason(name))
+        os.remove(self._staged(rid, name + ".lftp"))
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(name, self._listing(name, False)))
+        with open(self._dl(name), "rb") as f:
+            self.assertEqual(b"m" * 10, f.read())
+
+    def test_a_gone_path_hold_confirmed_as_a_mismatch_keeps_its_reason_when_a_listing_shows_only_more(self):
+        """D-69: once a later full check finds the staged copy changed, the hold is a mismatch hold."""
+        name = "ConfirmedMismatch.mkv"
+        rid = self._leftover_gone_path_hold(name)
+        os.remove(self._staged(rid, name + ".lftp"))
+        self._touch(self._staged(rid, name))
+        self.assertEqual(staged_publish.HELD, self.pub.try_publish(name, self._gone()))
+        self.assertEqual("staged_invalid", self.own.held_reason(name))
+        for _ in range(3):
+            self.assertEqual(staged_publish.WAITING, self.pub.try_publish(name, self._evidence({name: 11})))
+            self.assertEqual("staged_invalid", self.own.held_reason(name))
+            self.assertNotIn(name, self.renamed)
+            self.assertFalse(os.path.lexists(self._dl(name)))
+
+    def test_a_mismatch_hold_met_by_the_gone_path_is_not_cleared_when_the_seedbox_lists_the_release_again(self):
+        """D-72 and D-69: only a hold the gone path set is cleared, not a mismatch hold it meets later."""
+        name = "MismatchThenGone.mkv"
+        rid = self._checked_but_held(name, False)
+        os.remove(self._dl(name))
+        self._touch(self._staged(rid, name))
+        self.assertEqual(staged_publish.HELD, self.pub.try_publish(name, self._gone()))
+        self.assertEqual("staged_invalid", self.own.held_reason(name))
+        os.remove(self._staged(rid, name))
+        self._held_on_the_gone_path(name)
+        for _ in range(3):
+            self.assertEqual(staged_publish.WAITING, self.pub.try_publish(name, self._listing(name, False)))
+            self.assertEqual("staged_invalid", self.own.held_reason(name))
+            self.assertNotIn(name, self.renamed)
+
+    def test_a_mismatch_hold_keeps_its_reason_when_its_staged_copy_goes_missing_while_listed(self):
+        """D-69: a mismatch hold is not cleared when its staged copy goes missing while the release is listed."""
+        name = "MismatchMissing.mkv"
+        rid = self._seed_file(name=name)
+        outcome = self._publish_twice(name, self._evidence({name: 9}))
+        self.assertEqual(staged_publish.HELD, outcome)
+        self.assertEqual("staged_invalid", self.own.held_reason(name))
+        os.remove(self._staged(rid, name))
+        for _ in range(3):
+            self.assertEqual(staged_publish.WAITING, self.pub.try_publish(name, self._evidence({name: 10})))
+            self.assertEqual("staged_invalid", self.own.held_reason(name))
+
+    def test_a_gone_path_hold_from_before_a_restart_keeps_its_reason_until_the_release_can_be_published(self):
+        """
+        D-73: the gone-path marker is not kept across a restart, so after a
+        restart (startup recovery run) the leftover form keeps its reason
+        while listed, and is published once the leftover is gone. The missing
+        form after a restart is decided by startup recovery and is not tested here.
+        """
+        name = "RestartedLeftover.mkv"
+        rid = self._leftover_gone_path_hold(name)
+        self._restart_from(self.ordinary.saved[-1])
+        self.assertNotIn(name, self.pub.recover_at_startup())
+        self.assertEqual("staged_invalid", self.own.held_reason(name))
+        # The first call after a restart waits on the idle count; the three
+        # calls after it are full checks.
+        for _ in range(4):
+            outcome = self.pub.try_publish(name, self._listing(name, False))
+            self.assertEqual(staged_publish.WAITING, outcome)
+            self.assertEqual("staged_invalid", self.own.held_reason(name))
+            self.assertEqual("staged_invalid", self._saved_record(self.persist.to_str(), name)["held_reason"])
+            if self.ordinary.saved:
+                self.assertEqual("staged_invalid",
+                                 self._saved_record(self.ordinary.saved[-1], name)["held_reason"])
+            self.assertNotIn(name, self.renamed)
+        os.remove(self._staged(rid, name + ".lftp"))
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(name, self._listing(name, False)))
+        with open(self._dl(name), "rb") as f:
+            self.assertEqual(b"m" * 10, f.read())
+
+    def test_a_gone_path_hold_found_to_be_a_mismatch_when_listed_again_is_held_and_stays_held(self):
+        """D-69: a mismatch found on the check that clears a gone-path hold is stored, saved and kept."""
+        def less(rid, name):
+            self._touch(self._staged(rid, name))
+            return {name: 9}
+
+        def mixed(rid, name):
+            return {name: 9, "extra.bin": 1}
+
+        for name, change in (("ListedLess.mkv", less), ("ListedMixed.mkv", mixed)):
+            with self.subTest(change.__name__):
+                rid = self._leftover_gone_path_hold(name)
+                os.remove(self._staged(rid, name + ".lftp"))
+                listing = change(rid, name)
+                self.assertEqual(staged_publish.HELD, self.pub.try_publish(name, self._evidence(listing)))
+                self.assertEqual("staged_invalid", self.own.held_reason(name))
+                self.assertEqual("staged_invalid", self._saved_record(self.ordinary.saved[-1], name)["held_reason"])
+                for _ in range(3):
+                    self.assertEqual(staged_publish.WAITING, self.pub.try_publish(name, self._evidence({name: 11})))
+                    self.assertEqual("staged_invalid", self.own.held_reason(name))
+                    self.assertEqual("staged_invalid",
+                                     self._saved_record(self.ordinary.saved[-1], name)["held_reason"])
+                    self.assertNotIn(name, self.renamed)
+                    self.assertFalse(os.path.lexists(self._dl(name)))
+
+    def test_the_gone_path_hold_marker_ends_with_the_hold_and_with_the_record(self):
+        """D-72: the marker of a gone-path hold ends when publication begins and when the record is no longer staged."""
+        marked = getattr(self.pub, "_gone_path_holds", None)
+        self.assertIsNotNone(marked, "the publisher keeps no gone-path holds")
+        # Publication begins and its durable save fails.
+        first = "MarkerPublication.mkv"
+        rid = self._leftover_gone_path_hold(first)
+        self.assertIn(rid, self.pub._gone_path_holds)
+        os.remove(self._staged(rid, first + ".lftp"))
+        self.strict.fail_on = {self.strict.n + 1}
+        self.assertEqual(staged_publish.WAITING, self.pub.try_publish(first, self._gone()))
+        self.assertIsNone(self.own.held_reason(first))
+        self.assertNotIn(first, self.renamed)
+        self.assertNotIn(rid, self.pub._gone_path_holds)
+        # The record is no longer staged.
+        second = "MarkerRetired.mkv"
+        rid = self._leftover_gone_path_hold(second)
+        self.assertIn(rid, self.pub._gone_path_holds)
+        self.assertTrue(self.own.retire(second, "test"))
+        self.assertEqual(staged_publish.WAITING, self.pub.try_publish(second, self._gone()))
+        self.assertNotIn(rid, self.pub._gone_path_holds)
+
 
 class TestCheckIsSavedDurably(_CheckCase):
     """
