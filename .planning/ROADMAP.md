@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 44/47 plans executed
+**Plans:** 45/47 plans executed
 
 Plans:
 **Wave 1**
@@ -306,7 +306,7 @@ Plans:
 
 **Wave 30** *(gap closure; blocked on Wave 29 completion)*
 
-- [ ] 131.1-45-PLAN.md — Size rounding: sizes and speeds in dashboard rows and the speed card use three significant digits (13.3 GB, not 10 GB; D-71); storage cards and the size formatter unchanged; e2e expected sizes updated
+- [x] 131.1-45-PLAN.md — Size rounding: sizes and speeds in dashboard rows and the speed card use three significant digits (13.3 GB, not 10 GB; D-71); storage cards and the size formatter unchanged; e2e expected sizes updated
 
 **Wave 31** *(gap closure; blocked on Wave 30 completion)*
 
