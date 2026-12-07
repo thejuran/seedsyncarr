@@ -13,6 +13,7 @@ import {Localization} from "../../../../common/localization";
 function makeStatus(opts: {
     up?: boolean;
     safePublishAvailable?: boolean;
+    stagingAvailable?: boolean;
     remoteScanFailed?: boolean;
     remoteScanError?: string;
 }): ServerStatus {
@@ -27,7 +28,8 @@ function makeStatus(opts: {
             latestRemoteScanTime: new Date(2000),
             latestRemoteScanFailed: opts.remoteScanFailed ?? false,
             latestRemoteScanError: opts.remoteScanError ?? "",
-            safePublishAvailable: opts.safePublishAvailable ?? true
+            safePublishAvailable: opts.safePublishAvailable ?? true,
+            stagingAvailable: opts.stagingAvailable ?? true
         },
         storage: {
             localTotal: null,
@@ -42,6 +44,12 @@ function safePublishCalls(spy: jasmine.Spy): Notification[] {
     return spy.calls.allArgs()
         .map(args => args[0] as Notification)
         .filter(n => n.text === Localization.Notification.SAFE_PUBLISH_UNAVAILABLE);
+}
+
+function stagingCalls(spy: jasmine.Spy): Notification[] {
+    return spy.calls.allArgs()
+        .map(args => args[0] as Notification)
+        .filter(n => n.text === Localization.Notification.STAGING_UNAVAILABLE);
 }
 
 
@@ -136,6 +144,79 @@ describe("HeaderComponent", () => {
             createComponent();
 
             expect(safePublishCalls(mockNotificationService.show).length).toBe(0);
+        });
+    });
+
+    describe("staging folder unavailable notice", () => {
+        it("shows one non-dismissible WARNING notice with the paused-transfers text while unavailable", () => {
+            statusSubject.next(makeStatus({stagingAvailable: false}));
+            createComponent();
+
+            const shown = stagingCalls(mockNotificationService.show);
+            expect(shown.length).toBe(1);
+            expect(shown[0].level).toBe(Notification.Level.WARNING);
+            expect(shown[0].dismissible).toBe(false);
+            expect(shown[0].text).toBe(Localization.Notification.STAGING_UNAVAILABLE);
+        });
+
+        it("does not show the notice a second time for the same status", () => {
+            statusSubject.next(makeStatus({stagingAvailable: false}));
+            createComponent();
+            statusSubject.next(makeStatus({stagingAvailable: false}));
+            statusSubject.next(makeStatus({stagingAvailable: false}));
+
+            expect(stagingCalls(mockNotificationService.show).length).toBe(1);
+            expect(stagingCalls(mockNotificationService.hide).length).toBe(0);
+        });
+
+        it("hides the same notice when the staging folder is available again", () => {
+            statusSubject.next(makeStatus({stagingAvailable: false}));
+            createComponent();
+            const shown = stagingCalls(mockNotificationService.show)[0];
+
+            statusSubject.next(makeStatus({stagingAvailable: true}));
+
+            const hidden = stagingCalls(mockNotificationService.hide);
+            expect(hidden.length).toBe(1);
+            expect(hidden[0]).toBe(shown);
+        });
+
+        it("hides the notice when the server goes down", () => {
+            statusSubject.next(makeStatus({stagingAvailable: false}));
+            createComponent();
+            const shown = stagingCalls(mockNotificationService.show)[0];
+
+            statusSubject.next(makeStatus({up: false, stagingAvailable: false}));
+
+            const hidden = stagingCalls(mockNotificationService.hide);
+            expect(hidden.length).toBe(1);
+            expect(hidden[0]).toBe(shown);
+        });
+
+        it("neither shows nor hides the notice when available from the start", () => {
+            createComponent();
+            statusSubject.next(makeStatus({stagingAvailable: true}));
+
+            expect(stagingCalls(mockNotificationService.show).length).toBe(0);
+            expect(stagingCalls(mockNotificationService.hide).length).toBe(0);
+        });
+
+        it("does not show the notice while the server is down", () => {
+            statusSubject.next(makeStatus({up: false, stagingAvailable: false}));
+            createComponent();
+
+            expect(stagingCalls(mockNotificationService.show).length).toBe(0);
+        });
+
+        it("shows it alongside the unsafe-move notice, each once and as separate notices", () => {
+            statusSubject.next(makeStatus({safePublishAvailable: false, stagingAvailable: false}));
+            createComponent();
+
+            const staging = stagingCalls(mockNotificationService.show);
+            const safePublish = safePublishCalls(mockNotificationService.show);
+            expect(staging.length).toBe(1);
+            expect(safePublish.length).toBe(1);
+            expect(staging[0]).not.toBe(safePublish[0]);
         });
     });
 

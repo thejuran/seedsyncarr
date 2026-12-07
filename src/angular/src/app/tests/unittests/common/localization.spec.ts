@@ -106,4 +106,12 @@ describe("Localization", () => {
                 "transfers are paused. Queued items and staged copies are kept. Check the server log for details.");
         });
     });
+
+    describe("Staging folder notification", () => {
+        it("says new transfers are paused until the staging folder is back", () => {
+            expect(Localization.Notification.STAGING_UNAVAILABLE).toBe(
+                "New transfers are paused because the staging folder in your downloads folder is unavailable. " +
+                "They resume automatically when it's back.");
+        });
+    });
 });
