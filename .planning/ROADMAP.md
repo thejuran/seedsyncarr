@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 43/47 plans executed
+**Plans:** 44/47 plans executed
 
 Plans:
 **Wave 1**
@@ -302,7 +302,7 @@ Plans:
 
 **Wave 29** *(gap closure; blocked on Wave 28 completion)*
 
-- [ ] 131.1-44-PLAN.md — Pause hint: the status stream reports when new transfers are paused for a missing staging folder (D-55) and the dashboard shows a notice at the top of the page while it lasts
+- [x] 131.1-44-PLAN.md — Pause hint: the status stream reports when new transfers are paused for a missing staging folder (D-55) and the dashboard shows a notice at the top of the page while it lasts
 
 **Wave 30** *(gap closure; blocked on Wave 29 completion)*
 
