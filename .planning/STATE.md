@@ -3,9 +3,9 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: executing
-stopped_at: "Phase 131.1 gap plans 48-49 executed (gate 131.1-49: M115-M121 caught, full local suite green; re-review 131.1-49 info only); re-verification in progress"
-last_updated: "2026-12-07T18:40:17.000Z"
-last_activity: 2026-12-07 -- Phase 131.1 gap plans 48-49 executed; re-verification running
+stopped_at: "Phase 131.1 gap plans 48-49 executed; re-verification human_needed 144/144 (no gaps); awaiting Linux PR CI at new head (UAT 14), then owner approval"
+last_updated: "2026-12-07T18:48:09.000Z"
+last_activity: 2026-12-07 -- Phase 131.1 re-verified human_needed 144/144 after gap plans 48-49
 progress:
   total_phases: 6
   completed_phases: 1
