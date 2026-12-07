@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 47/49 plans complete
+**Plans:** 48/49 plans executed
 
 Plans:
 **Wave 1**
@@ -318,7 +318,7 @@ Plans:
 
 **Wave 33** *(gap closure; blocked on Wave 32 completion)*
 
-- [ ] 131.1-48-PLAN.md — A checked release held by the two-scan gone path as "Staged copy didn't match the seedbox" leaves Held when the seedbox lists it again (D-72, UAT 17, review WR-01); a mismatch hold keeps its reason (D-69)
+- [x] 131.1-48-PLAN.md — A checked release held by the two-scan gone path as "Staged copy didn't match the seedbox" leaves Held when the seedbox lists it again (D-72, UAT 17, review WR-01); a mismatch hold keeps its reason (D-69)
 
 **Wave 34** *(gap closure; blocked on Wave 33 completion)*
 
