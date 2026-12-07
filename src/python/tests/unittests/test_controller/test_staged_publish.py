@@ -2000,25 +2000,112 @@ class TestVerifiedSourceGone(_CheckCase):
             os.remove(path)
             os.symlink(outside, path)
 
-        cases = (("ChangedReplaced.mkv", False, replaced, True),
-                 ("ChangedAppended.mkv", False, appended, True),
-                 ("ChangedTouched.mkv", False, touched, True),
-                 ("ChangedAdded", True, added, True),
-                 ("ChangedRemoved", True, removed, True),
-                 ("ChangedLinked", True, linked, False))
-        for name, is_dir, change, capture_ok in cases:
+        cases = (("ChangedReplaced.mkv", False, replaced),
+                 ("ChangedAppended.mkv", False, appended),
+                 ("ChangedTouched.mkv", False, touched),
+                 ("ChangedAdded", True, added),
+                 ("ChangedRemoved", True, removed),
+                 ("ChangedLinked", True, linked))
+        for name, is_dir, change in cases:
             with self.subTest(change.__name__):
                 rid = self._checked_but_held(name, is_dir)
                 change(rid, name)
                 os.remove(self._dl(name))
-                outcomes = [self.pub.try_publish(name, self._gone()) for _ in range(3)]
+                # One seedbox scan only: a checked copy that is known to differ
+                # is held at once, not after two scans missed it.
+                outcomes = [self.pub.try_publish(name, self._gone(scan_id=900.0)) for _ in range(3)]
                 self._assert_never_published(outcomes, name)
-                self.assertEqual(staged_publish.HELD, outcomes[-1])
-                self.assertEqual("source_gone", self.own.held_reason(name))
+                self.assertEqual([staged_publish.HELD] * 3, outcomes)
+                self.assertEqual("staged_invalid", self.own.held_reason(name))
+                self.assertTrue(self.own.has_verification(name))
                 self.assertTrue(os.path.lexists(self._staged(rid, name)))
-                if capture_ok:
-                    self.assertEqual(1, len(self._own_lines("warning", "is not the one that was checked", name)),
-                                     self._messages("warning"))
+                self.assertEqual(1, len(self._own_lines("warning", "is not the one that was checked", name)),
+                                 self._messages("warning"))
+
+    def test_checked_release_whose_staged_copy_cannot_be_read_yet_is_held_as_not_matching_after_two_scans(self):
+        def missing(rid, name):
+            os.remove(self._staged(rid, name))
+
+        def leftover(rid, name):
+            with open(self._staged(rid, name + ".lftp"), "wb") as f:
+                f.write(b"t")
+
+        def unreadable(rid, name):
+            pass
+
+        def _listing_fails(*args, **kwargs):
+            return staged_publish.StagedTree(False, {}, "unreadable")
+
+        cases = (("UnreadMissing.mkv", missing, None),
+                 ("UnreadLeftover.mkv", leftover, lambda rid, name: os.remove(self._staged(rid, name + ".lftp"))),
+                 ("UnreadListing.mkv", unreadable, lambda rid, name: None))
+        for name, change, restore in cases:
+            with self.subTest(change.__name__):
+                rid = self._checked_but_held(name, False)
+                change(rid, name)
+                os.remove(self._dl(name))
+                # A listing that fails inside the opened staging folder.
+                capture = _listing_fails if change is unreadable else _REAL_CAPTURE
+                with patch.object(staged_publish, "capture_staged_tree", capture):
+                    first = self.pub.try_publish(name, self._gone(scan_id=1001.0))
+                    self.assertEqual(staged_publish.WAITING, first)
+                    self.assertNotEqual("source_gone", self.own.held_reason(name))
+                    second = self.pub.try_publish(name, self._gone(scan_id=1001.0))
+                    self.assertEqual(staged_publish.WAITING, second)
+                    self.assertNotEqual("source_gone", self.own.held_reason(name))
+                    third = self.pub.try_publish(name, self._gone(scan_id=1002.0))
+                    self.assertNotEqual("source_gone", self.own.held_reason(name))
+                    self.assertEqual(staged_publish.HELD, third)
+                    self.assertEqual("staged_invalid", self.own.held_reason(name))
+                self.assertNotIn(name, self.renamed)
+                self.assertTrue(self.own.has_verification(name))
+                if restore is not None:
+                    restore(rid, name)
+                    self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(name, self._gone()))
+
+    def test_changed_copy_that_is_put_back_exactly_is_published(self):
+        rid = self._checked_but_held(self.FILE, False)
+        path = self._staged(rid, self.FILE)
+        st = os.lstat(path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        os.remove(self._dl(self.FILE))
+        self.assertNotEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._gone()))
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._gone()))
+
+    def test_checked_release_whose_staging_folder_cannot_be_opened_keeps_waiting(self):
+        self._checked_but_held(self.FILE, False)
+        os.remove(self._dl(self.FILE))
+
+        def refused(*args, **kwargs):
+            raise staged_publish.StagingTrustError("unreadable")
+        with patch.object(staged_publish, "open_record_dir", refused):
+            for scan_id in (2001.0, 2002.0, 2003.0):
+                self.assertEqual(staged_publish.WAITING, self.pub.try_publish(self.FILE, self._gone(scan_id=scan_id)))
+        self.assertNotIn(self.own.held_reason(self.FILE), ("staged_invalid", "source_gone"))
+        self.assertNotIn(self.FILE, self.renamed)
+        self.assertTrue(self.own.has_verification(self.FILE))
+        self.assertEqual(staged_publish.PUBLISHED, self.pub.try_publish(self.FILE, self._gone()))
+
+    def test_release_already_held_as_not_matching_keeps_its_reason_while_its_staging_folder_cannot_be_opened(self):
+        rid = self._checked_but_held(self.FILE, False)
+        os.remove(self._dl(self.FILE))
+        if not self.own.set_held(self.FILE, "staged_invalid"):
+            self.own.clear_held(self.FILE)
+            self.assertTrue(self.own.set_held(self.FILE, "staged_invalid"))
+        self.assertEqual("staged_invalid", self.own.held_reason(self.FILE))
+
+        def refused(*args, **kwargs):
+            raise staged_publish.StagingTrustError("unreadable")
+        with patch.object(staged_publish, "open_record_dir", refused):
+            for scan_id in (3001.0, 3002.0, 3003.0):
+                outcome = self.pub.try_publish(self.FILE, self._gone(scan_id=scan_id))
+                self.assertNotEqual(staged_publish.PUBLISHED, outcome)
+                self.assertNotIn(self.FILE, self.renamed)
+                self.assertEqual("staged_invalid", self.own.held_reason(self.FILE))
+                self.assertTrue(self.own.has_verification(self.FILE))
+                self.assertTrue(os.path.lexists(self._staged(rid, self.FILE)))
+                self.assertEqual(staged_publish.WAITING, outcome)
 
     def test_checked_release_with_a_collision_stays_held_as_collision(self):
         self._checked_but_held(self.FILE, False)
@@ -2137,7 +2224,7 @@ class TestVerifiedSourceGone(_CheckCase):
         with patch.object(staged_publish, "capture_staged_tree", renumbered):
             outcomes = [self.pub.try_publish(self.FILE, self._gone()) for _ in range(3)]
         self._assert_never_published(outcomes, self.FILE)
-        self.assertEqual("source_gone", self.own.held_reason(self.FILE))
+        self.assertEqual("staged_invalid", self.own.held_reason(self.FILE))
 
     def _assert_published_from_check(self, name):
         record = self._rec(name)
@@ -3591,7 +3678,7 @@ class TestStagedPublisherCrashRecovery(_PublisherCase):
         outcomes = [self.pub.try_publish(self.FILE, self._evidence(None)) for _ in range(3)]
         self.assertNotIn(staged_publish.PUBLISHED, outcomes)
         self.assertFalse(os.path.lexists(self._dl(self.FILE)))
-        self.assertEqual("source_gone", self.own.held_reason(self.FILE))
+        self.assertEqual("staged_invalid", self.own.held_reason(self.FILE))
 
     def test_crash_before_the_move_keeps_the_check(self):
         """Models a crash after the durable save and before the move, then a process restart."""

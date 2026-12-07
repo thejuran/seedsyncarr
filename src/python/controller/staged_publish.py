@@ -812,10 +812,13 @@ class StagedPublisher:
             held_changed = True
         return self._unsuccessful(record.id, HELD, held_changed, save_check=save_check)
 
-    def _source_gone(self, name: str, record, evidence: PublishEvidence, held_changed: bool) -> str:
+    def _source_gone(self, name: str, record, evidence: PublishEvidence, held_changed: bool,
+                     reason: str = _HELD_SOURCE_GONE) -> str:
         """
-        A release not in a fresh seedbox listing and not publishable from a
-        saved check: held as gone once two different seedbox scans missed it.
+        A release not in a fresh seedbox listing that cannot be published:
+        held once two different seedbox scans missed it. The reason is
+        source_gone for a release with no saved check, and staged_invalid
+        for a checked release whose staged copy cannot be read yet.
         """
         record_id = record.id
         count, last_scan = self._gone_counts.get(record_id, (0, None))
@@ -825,7 +828,7 @@ class StagedPublisher:
         count += 1
         self._gone_counts[record_id] = (count, scan_id)
         if count >= _SOURCE_GONE_CHECKS:
-            return self._hold(name, record, _HELD_SOURCE_GONE, held_changed)
+            return self._hold(name, record, reason, held_changed)
         return self._unsuccessful(record_id, WAITING, held_changed)
 
     @staticmethod
@@ -1000,12 +1003,17 @@ class StagedPublisher:
 
             tree = capture_staged_tree(rec_fd, name, record.is_dir, _NODE_LIMIT)
             if remote is None:
+                # A saved check exists here, so the release was checked: a copy
+                # that is no longer the checked one is a mismatch, not a removal
+                # before the check. Problems that can clear by themselves wait
+                # two seedbox scans first.
                 if not tree.ok or not self._ownership.verification_matches(name, tree.files):
-                    if tree.ok:
+                    if tree.ok or tree.problem not in _TREE_WAIT_PROBLEMS:
                         self._ownership.log_once(
                             name, "publish-verified", _VERIFIED_CHANGED_TEXT.format(sanitize_log_value(name)),
                             level="warning")
-                    return self._source_gone(name, record, evidence, held_changed)
+                        return self._hold(name, record, _HELD_STAGED_INVALID, held_changed)
+                    return self._source_gone(name, record, evidence, held_changed, reason=_HELD_STAGED_INVALID)
                 self._gone_counts.pop(record_id, None)
                 self._ownership.log_once(
                     name, "publish-verified", _VERIFIED_PUBLISH_TEXT.format(sanitize_log_value(name)))
