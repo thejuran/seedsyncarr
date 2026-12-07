@@ -91,9 +91,10 @@ once to the app log at the first start after the upgrade. (STAGE-06)
 - A finished release that matched the seedbox is still moved into the
   downloads folder when its seedbox copy has been removed in the meantime (for
   example while it waited for a free name), as long as its staged files are
-  unchanged. A release whose seedbox copy disappears before it was checked is
-  still held, and its Held label now reads "Removed from seedbox before it
-  could be checked". (STAGE-01, STAGE-03, STAGE-05)
+  unchanged. If they changed after the check, the release is held as "Staged
+  copy didn't match the seedbox". A release whose seedbox copy disappears
+  before it was checked is still held, and its Held label now reads "Removed
+  from seedbox before it could be checked". (STAGE-01, STAGE-03, STAGE-05)
 - Symbolic links inside a release in staging are never followed when the
   staging folder is read. (STAGE-05)
 - The staged scan now logs a warning when the staging folder changes identity
