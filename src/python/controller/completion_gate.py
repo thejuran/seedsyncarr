@@ -14,11 +14,12 @@ waiting on any arr. Queue fetches run on the client's worker threads; their
 results are applied by a later evaluate() call through client.poll. A hold
 caused only by a first (or forced, post-invalidation) fetch that is still in
 flight is provisional: it is returned to the caller but not registered in
-`holds` and not logged at INFO.
+`holds` and not logged at INFO. Such a hold is returned with `pending` set,
+so callers can word it as "not read yet" and not as an outage.
 """
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 from common import Context, sanitize_log_value
@@ -41,6 +42,13 @@ REASON_LABELS: Dict[str, str] = {
     "no_queue_entry": "No matching queue entry",
 }
 
+# Wording for a hold that exists only because the arr's queue has not been
+# read yet (Verdict.pending); an outage keeps REASON_LABELS.
+PENDING_LABELS: Dict[str, str] = {
+    "sonarr_unavailable": "Still checking Sonarr's queue",
+    "radarr_unavailable": "Still checking Radarr's queue",
+}
+
 _FRESH = "fresh"
 _STALE = "stale"
 _PENDING = "pending"
@@ -54,6 +62,9 @@ class Verdict:
     """
     required: the gate applies (at least one arr enabled).
     proven: completion is proven. held == required and not proven.
+    pending: True when the hold exists only because an arr's first or forced
+    queue fetch has not answered yet. It chooses wording only and is not part
+    of equality.
 
     Constructors: Verdict.not_required(), Verdict.proven(), Verdict.hold(code).
     The `proven` constructor shares its name with the field; it is attached
@@ -63,6 +74,7 @@ class Verdict:
     required: bool
     proven: bool
     reason: Optional[str]
+    pending: bool = field(default=False, compare=False)
 
     @property
     def held(self) -> bool:
@@ -151,6 +163,10 @@ class CompletionGate:
     def label(self, reason_code: str) -> str:
         return REASON_LABELS.get(reason_code, reason_code)
 
+    def pending_label(self, reason_code: str) -> str:
+        """Label for a hold whose arr queue has not been read yet (Verdict.pending)."""
+        return PENDING_LABELS.get(reason_code, self.label(reason_code))
+
     def evaluate(self, candidates: Mapping[str, Optional[int]]) -> Dict[str, Verdict]:
         """
         Decide every candidate (name -> remote size). Never blocks: applies
@@ -226,6 +242,8 @@ class CompletionGate:
         verdicts: Dict[str, Verdict] = {}
         for name, remote_size in candidates.items():
             verdict, provisional = self._decide(name, remote_size, targets, key)
+            if provisional and verdict.held:
+                verdict = replace(verdict, pending=True)
             self._maybe_lift_fence(name, targets)
             self._record(name, verdict, provisional, targets)
             verdicts[name] = verdict

@@ -245,7 +245,7 @@ class ControllerHandler(IHandler):
 
         "error_kind" is optional: present only on a failure whose command
         carries a refusal kind from the fixed REFUSAL_KINDS set ("collision",
-        "busy" or "staging_unavailable").
+        "busy", "staging_unavailable" or "completion_pending").
         """
         # Parse JSON body
         try:
