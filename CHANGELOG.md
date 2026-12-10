@@ -87,7 +87,8 @@ once to the app log at the first start after the upgrade. (STAGE-06)
   retry wait of automatic queueing. If the folder was removed on purpose, see
   the configuration reference (docs/CONFIGURATION.md, transfer staging) for how
   to end the pause. While they are paused,
-  a notice at the top of the page says so. (STAGE-03)
+  a notice in the Notifications menu (the bell icon in the header) says so.
+  (STAGE-03)
 - Stop and resume continue from the staged data. (STAGE-02)
 - A finished release that matched the seedbox is still moved into the
   downloads folder when its seedbox copy has been removed in the meantime (for
