@@ -4226,3 +4226,62 @@ class TestSupportCheckWhileStagingUnavailable(_PublisherCase):
             self._recheck()
             self.assertEqual(2, check.call_count)
             self.assertEqual("available", self.own.safe_publish_status)
+
+    # An owed check of a downloads folder that cannot be opened (IN-01 of the plan 50 review)
+
+    _NOT_AVAILABLE_LINE = (
+        "Safe move into the downloads folder is not available; new transfers are refused and staged copies are kept")
+    _AVAILABLE_AGAIN_LINE = "Safe move into the downloads folder is available again"
+
+    def _ownership_lines(self, level, text):
+        """The calls of the ownership logger at a level whose first positional argument is text."""
+        return [c for c in getattr(self.logger, level).call_args_list if c.args and c.args[0] == text]
+
+    def test_an_owed_check_of_a_downloads_folder_that_cannot_be_opened_keeps_the_recheck_interval(self):
+        """IN-01, D-75, D-55: an owed check of a downloads folder that does not open keeps its interval."""
+        self._clock()
+        self._postponed()
+        self._root_back()
+        listing = sorted(os.listdir(self.tmp))
+        errors = len(self._ownership_lines("error", self._NOT_AVAILABLE_LINE))
+        infos = len(self._ownership_lines("info", self._AVAILABLE_AGAIN_LINE))
+
+        def unopenable(downloads_dir):
+            raise staged_publish.StagingTrustError("unreadable")
+        check = MagicMock(wraps=staged_publish.probe_no_replace)
+        with patch.object(staged_publish, "probe_no_replace", check):
+            unopened = patch.object(staged_publish, "open_downloads_dir", unopenable)
+            unopened.start()
+            try:
+                self.assertTrue(os.path.isdir(self.tmp))
+                self._recheck()
+                self.assertEqual(1, check.call_count)
+                self.assertIs(False, check.call_args.kwargs.get("create_root"))
+                self.assertEqual("unavailable", self.own.safe_publish_status)
+                self.assertEqual(errors + 1, len(self._ownership_lines("error", self._NOT_AVAILABLE_LINE)))
+                self.now += 29.0
+                self._recheck()
+                self.assertEqual(1, check.call_count, "no check before the interval is over")
+                self.now += 1.0
+                self._recheck()
+                self.assertEqual(2, check.call_count)
+                self.assertIs(False, check.call_args.kwargs.get("create_root"))
+                self.assertEqual("unavailable", self.own.safe_publish_status)
+                self.assertEqual(errors + 1, len(self._ownership_lines("error", self._NOT_AVAILABLE_LINE)),
+                                 "a second failed check writes no ERROR line")
+                self.assertEqual(infos, len(self._ownership_lines("info", self._AVAILABLE_AGAIN_LINE)))
+            finally:
+                unopened.stop()
+            self.assertEqual(listing, sorted(os.listdir(self.tmp)))
+            self.now += 29.0
+            self._recheck()
+            self.assertEqual(2, check.call_count)
+            self.now += 1.0
+            self._recheck()
+            self.assertEqual(3, check.call_count)
+            self.assertIs(False, check.call_args.kwargs.get("create_root"))
+            self.assertEqual("available", self.own.safe_publish_status)
+        self.assertEqual(errors + 1, len(self._ownership_lines("error", self._NOT_AVAILABLE_LINE)))
+        self.assertEqual(infos + 1, len(self._ownership_lines("info", self._AVAILABLE_AGAIN_LINE)),
+                         "the recovery line is written once at INFO")
+        self.assertEqual(listing, sorted(os.listdir(self.tmp)))

@@ -887,6 +887,53 @@ class TestStagingUnavailablePause(_UnmountedFolderHelpers, StagedScenarioBase):
             os.rename(self._staging_root() + "-away", self._staging_root())
         self._safe_move_status_recovers(away, back)
 
+    _CHECK_NOT_RUN_AT_START = (
+        "The safe-move check of the downloads folder was not run because the folder is missing or "
+        "is not a folder; new transfers do not start until a check passes. A check can run when a "
+        "transfer is queued, when a finished transfer is ready to be moved, and at the next start "
+        "if the folder is there then; no check is scheduled on a timer")
+    _NOT_AVAILABLE = "Safe move into the downloads folder is not available"
+
+    def test_a_start_without_the_downloads_folder_says_the_check_was_not_run_and_owes_none(self):
+        """D-76 as amended: the startup line says the check was not run; nothing is owed to the cycle."""
+        self._remote(PARTIAL, 10)
+        self._seed(PARTIAL, is_dir=False)
+        self._stage_partial(PARTIAL, PARTIAL, 4)
+        self.persist.stopped_file_names.add(PARTIAL)
+        self._save_state()
+        record = copy.deepcopy(self._record(PARTIAL))
+        away = self.dl + "-away"
+        self.addCleanup(shutil.rmtree, away, True)
+        os.rename(self.dl, away)
+        self._restart()
+        self.assertEqual(1, self._messages("info").count(self._CHECK_NOT_RUN_AT_START),
+                         "the startup line has the new text once")
+        self.assertEqual([], [m for m in self._messages("info") if "postponed" in m])
+        self.assertIs(False, self._safe_publish_available())
+        self.assertEqual("unknown", self._own().safe_publish_status)
+        publisher = self.controller._Controller__publisher
+        check = MagicMock(wraps=staged_publish.probe_no_replace)
+        with patch.object(staged_publish, "probe_no_replace", check):
+            for _ in range(3):
+                self._mono += 31.0
+                self._cycle(local_scan=False, staged_scan=False)
+                self.assertIs(False, self._safe_publish_available())
+            self.assertIs(False, publisher._probe_postponed, "nothing is owed while the folder is missing")
+            self.assertEqual(0, check.call_count)
+            self.assertFalse(os.path.lexists(self.dl))
+            os.rename(away, self.dl)
+            for _ in range(3):
+                self._mono += 31.0
+                self._cycle()
+                self.assertIs(False, self._safe_publish_available())
+            self.assertIs(False, publisher._probe_postponed)
+            self.assertEqual(0, check.call_count)
+        self.assertEqual("unknown", self._own().safe_publish_status)
+        self.assertEqual([], [m for m in self._messages("error") + self._child_messages("error")
+                              if self._NOT_AVAILABLE in m])
+        self.mock_lftp_manager.queue.assert_not_called()
+        self.assertEqual(record, self._record(PARTIAL))
+
     # Delete staged copy as the way out
 
     def test_delete_staged_copy_of_a_kept_partial_ends_the_pause(self):
