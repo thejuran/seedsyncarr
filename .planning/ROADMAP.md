@@ -334,11 +334,11 @@ Plans:
 
 **Wave 37** *(gap closure; blocked on Wave 36 completion)*
 
-- [ ] 131.1-52-PLAN.md — A safe-move check skipped at startup because the downloads folder was not there is owed and runs by itself once the folder is there, so the red "can't safely move" notice clears without a Queue (D-76, review SA-01); no check and no error line while the folder is missing; the 30-second spacing, D-50 and D-55 are kept; a test for an owed check with a downloads folder that cannot be opened (review IN-01)
+- [ ] 131.1-52-PLAN.md — The startup log line for a downloads folder that is missing or not a folder says the safe-move check was not run and when one is run, in place of "postponed until the folder is available" (D-76 as amended, review SA-01: the cycle fix is withdrawn, no behaviour change); a test that pins the line and that nothing is owed; a test for an owed check with a downloads folder that cannot be opened (review IN-01, existing behaviour of plan 131.1-50)
 
 **Wave 38** *(gap closure; blocked on Wave 37 completion)*
 
-- [ ] 131.1-53-PLAN.md — Gate for plan 131.1-52: mutation checks M133 to M140, the suites on the result, the validation record, the fix note on the D-76 ruling, and UAT items 19 and 20 extended to the head with plans 131.1-50 to 131.1-53
+- [ ] 131.1-53-PLAN.md — Gate for plan 131.1-52: mutation checks M133 to M137, the suites on the result, the validation record with the withdrawal of the cycle fix, the D-76 ruling as amended in the UAT file, and UAT item 19 extended to the head with plans 131.1-50 to 131.1-53
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
@@ -519,6 +519,10 @@ Plans:
 ### 999.12: Hold a name clash as a Held row instead of stopping the controller
 
 **Captured:** 2026-12-07 (Phase 131.1 plan 40 review SA-01/SA-02, `131.1-40-REVIEW.md`; UAT item 13). Two rare clashes stop the controller every cycle (the app restarts itself and running transfers are interrupted) until the clash clears: (a) a seedbox listing and an lftp job that disagree on whether a release is a folder or a file, until lftp lets go of the job; (b) a same-named item of the other type in the downloads folder, until it is removed. No files are at risk; both predate the Phase 131.1 gap plans. **Scope:** mark the clashing release Held with a clear reason and keep the rest of the controller running; tests for both cases. **Owner ruling 2026-12-07:** backlog, not in 1.8.2.
+
+### 999.13: Keep the controller running when the downloads folder is missing at start
+
+**Captured:** 2026-12-09 (Phase 131.1 gap planning, plan check of plans 131.1-52/53; owner decision D-76 as amended in `131.1-CONTEXT.md`; review SA-01 of `131.1-50-REVIEW.md`). When SeedSyncarr starts and the downloads folder path is missing or is not a folder (for example a start before the downloads share is mounted), the first downloads-folder scan raises a non-recoverable scan error (`system/scanner.py`, `controller/scan/local_scanner.py`, `controller/scan/scanner_process.py`), `Controller.process()` passes it on and the controller stops. It is restarted automatically at most `RESTART_CAP` (3) times in a row (`seedsyncarr.py`) and then stays down with an error on the dashboard, also after the share is mounted: the user has to restart SeedSyncarr. No files are at risk; the behaviour predates Phase 131.1. **Scope:** keep the controller running while the downloads folder is missing or not a folder (treat the scan as failed for now, start no transfer, show a clear reason) and carry on by itself once the folder is there, including the safe-move check that was not run at start (the cycle fix withdrawn under D-76 belongs here); tests for a start before the folder exists and for a folder that goes away while running. **Owner ruling 2026-12-09:** backlog, not in 1.8.2; for 1.8.2 only the startup log line is corrected (plan 131.1-52).
 
 ## Following milestone: Performance and Usability (conditional)
 
