@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 52/53 plans executed
+**Plans:** 53/53 plans executed
 
 Plans:
 **Wave 1**
@@ -338,7 +338,7 @@ Plans:
 
 **Wave 38** *(gap closure; blocked on Wave 37 completion)*
 
-- [ ] 131.1-53-PLAN.md — Gate for plan 131.1-52: mutation checks M133 to M137, the suites on the result, the validation record with the withdrawal of the cycle fix, the D-76 ruling as amended in the UAT file, and UAT item 19 extended to the head with plans 131.1-50 to 131.1-53
+- [x] 131.1-53-PLAN.md — Gate for plan 131.1-52: mutation checks M133 to M137, the suites on the result, the validation record with the withdrawal of the cycle fix, the D-76 ruling as amended in the UAT file, and UAT item 19 extended to the head with plans 131.1-50 to 131.1-53
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 

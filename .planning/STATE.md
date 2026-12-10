@@ -3,15 +3,15 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: executing
-stopped_at: "Phase 131.1 plan 131.1-52 executed (startup log line reworded, L1 and P1 added); next: plan 131.1-53 (mutation gate M133-M137, suites, VALIDATION, UAT)"
-last_updated: "2026-12-10T05:25:00.897Z"
-last_activity: 2026-12-10 -- Phase 131.1 plan 52 executed (D-76 amended)
+stopped_at: "Phase 131.1 plan 131.1-53 executed (gate for plan 52: mutations M133-M137 all caught, full local suite and ruff pass, VALIDATION and UAT updated); next: phase re-verification and Linux PR CI at the new head (UAT item 19)"
+last_updated: "2026-12-10T05:34:48.560Z"
+last_activity: 2026-12-10 -- Phase 131.1 plan 53 executed (gate for plan 52)
 progress:
   total_phases: 6
-  completed_phases: 1
+  completed_phases: 2
   total_plans: 74
-  completed_plans: 73
-  percent: 17
+  completed_plans: 74
+  percent: 33
 ---
 
 # Project State
@@ -26,9 +26,9 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 131.1 (staging-based-transfer-ownership) — EXECUTING
-Plan: 52 of 53 (plan 52 executed; plan 53 next)
+Plan: 53 of 53 (all plans executed; re-verification next)
 Status: Executing Phase 131.1
-Last activity: 2026-12-10 -- Phase 131.1 plan 52 executed (D-76 amended)
+Last activity: 2026-12-10 -- Phase 131.1 plan 53 executed (gate for plan 52)
 
 ## Accumulated Context
 
@@ -196,6 +196,7 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 131.1]: 131.1-40: staged root compared with seedbox listing, else lftp job type, else record type; dropped as local source on mismatch (WR-01); no Held reason changed
 - [Phase 131.1]: 131.1-41: mutation gate for the WR-01 guard: M86-M92 each broke every listed test (counts match prototype; M87 and M89 identical); full local suite failed only in load-sensitive test_app_process.py; Linux PR CI (UAT item 10) decides
 - [Phase 131.1]: 131.1-52: D-76 as amended carried out, only the startup log line and its comment changed; no owed-check mark at startup
+- [Phase 131.1]: 131.1-53: gate for plan 52 passed (M133-M137 each fail exactly the expected tests at the aimed-at assertion; full local suite passes, test_app_process fallback route (i); ruff clean); D-76 as amended recorded in UAT, item 19 covers plans 131.1-50 to 131.1-53
 
 ### Phase 110 Decisions (2026-06-02)
 
@@ -262,9 +263,9 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 
 ## Session Continuity
 
-Last session: 2026-12-10T05:24:55.840Z
-Stopped at: Phase 131.1 plan 131.1-52 executed (startup log line reworded, L1 and P1 added); next: plan 131.1-53 (mutation gate M133-M137, suites, VALIDATION, UAT)
-Next action: /bm:execute-phase 131.1 --gaps-only (plan 131.1-53); then re-verification (bm-verifier) and Linux PR CI at the new head (UAT item 19).
+Last session: 2026-12-10T05:34:23.370Z
+Stopped at: Phase 131.1 plan 131.1-53 executed (gate for plan 52: mutations M133-M137 all caught, full local suite and ruff pass, VALIDATION and UAT updated); next: phase re-verification and Linux PR CI at the new head (UAT item 19)
+Next action: re-verification of phase 131.1 (bm-verifier), then Linux PR CI at the head with plans 131.1-50 to 131.1-53 (UAT item 19) and the D-75 look (UAT item 20).
 
 **Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
 
