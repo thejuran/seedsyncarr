@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 51/53 plans complete
+**Plans:** 52/53 plans executed
 
 Plans:
 **Wave 1**
@@ -334,7 +334,7 @@ Plans:
 
 **Wave 37** *(gap closure; blocked on Wave 36 completion)*
 
-- [ ] 131.1-52-PLAN.md — The startup log line for a downloads folder that is missing or not a folder says the safe-move check was not run and when one is run, in place of "postponed until the folder is available" (D-76 as amended, review SA-01: the cycle fix is withdrawn, no behaviour change); a test that pins the line and that nothing is owed; a test for an owed check with a downloads folder that cannot be opened (review IN-01, existing behaviour of plan 131.1-50)
+- [x] 131.1-52-PLAN.md — The startup log line for a downloads folder that is missing or not a folder says the safe-move check was not run and when one is run, in place of "postponed until the folder is available" (D-76 as amended, review SA-01: the cycle fix is withdrawn, no behaviour change); a test that pins the line and that nothing is owed; a test for an owed check with a downloads folder that cannot be opened (review IN-01, existing behaviour of plan 131.1-50)
 
 **Wave 38** *(gap closure; blocked on Wave 37 completion)*
 

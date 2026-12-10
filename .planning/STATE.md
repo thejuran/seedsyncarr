@@ -3,14 +3,14 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: executing
-stopped_at: "Phase 131.1 gap plans 131.1-52 and 131.1-53 planned for D-76 as amended (startup log line only; cycle fix withdrawn, backlog 999.13); next: /bm:execute-phase 131.1 --gaps-only"
-last_updated: "2026-12-10T12:00:00.000Z"
-last_activity: 2026-12-10 -- Phase 131.1 gap plans 52-53 planned (D-76 amended)
+stopped_at: "Phase 131.1 plan 131.1-52 executed (startup log line reworded, L1 and P1 added); next: plan 131.1-53 (mutation gate M133-M137, suites, VALIDATION, UAT)"
+last_updated: "2026-12-10T05:25:00.897Z"
+last_activity: 2026-12-10 -- Phase 131.1 plan 52 executed (D-76 amended)
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 74
-  completed_plans: 72
+  completed_plans: 73
   percent: 17
 ---
 
@@ -26,9 +26,9 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 131.1 (staging-based-transfer-ownership) — EXECUTING
-Plan: 51 of 53 (plans 52-53 planned for D-76 as amended)
+Plan: 52 of 53 (plan 52 executed; plan 53 next)
 Status: Executing Phase 131.1
-Last activity: 2026-12-10 -- Phase 131.1 gap plans 52-53 planned (D-76 amended)
+Last activity: 2026-12-10 -- Phase 131.1 plan 52 executed (D-76 amended)
 
 ## Accumulated Context
 
@@ -195,6 +195,7 @@ Decisions are logged in PROJECT.md Key Decisions table.
 - [Phase 130]: Owner declined @isaacs/nonrecursive-glob-match 1.1.0 (no provenance attestation); minimatch alert #110 stays open, dev-only medium
 - [Phase 131.1]: 131.1-40: staged root compared with seedbox listing, else lftp job type, else record type; dropped as local source on mismatch (WR-01); no Held reason changed
 - [Phase 131.1]: 131.1-41: mutation gate for the WR-01 guard: M86-M92 each broke every listed test (counts match prototype; M87 and M89 identical); full local suite failed only in load-sensitive test_app_process.py; Linux PR CI (UAT item 10) decides
+- [Phase 131.1]: 131.1-52: D-76 as amended carried out, only the startup log line and its comment changed; no owed-check mark at startup
 
 ### Phase 110 Decisions (2026-06-02)
 
@@ -261,9 +262,9 @@ Credential rotations remain operator follow-ups; one-time Done-group cleanup was
 
 ## Session Continuity
 
-Last session: 2026-12-06T22:11:51.292Z
-Stopped at: Phase 131.1 gap plans 42-47 planned and reviewed (plan checker PASSED after 3 revisions + confirmation; Codex round 4 no concerns); next: /bm:execute-phase 131.1 --gaps-only
-Next action: /bm:execute-phase 131.1 --gaps-only (plans 42-47); then re-verification (bm-verifier), Linux PR CI at the new head (UAT 14) and the dashboard look (UAT 15). Phase 131 still needs Linux PR CI at HEAD and owner rulings on WR-01 routing and wall-clock stamps.
+Last session: 2026-12-10T05:24:55.840Z
+Stopped at: Phase 131.1 plan 131.1-52 executed (startup log line reworded, L1 and P1 added); next: plan 131.1-53 (mutation gate M133-M137, suites, VALIDATION, UAT)
+Next action: /bm:execute-phase 131.1 --gaps-only (plan 131.1-53); then re-verification (bm-verifier) and Linux PR CI at the new head (UAT item 19).
 
 **Prior session (2026-11-29):** v1.8.1 milestone completed and archived; v1.8.2 started and its 16 requirements defined.
 
