@@ -170,7 +170,7 @@ Plans:
   8. Held items (STAGE-05): staged data that cannot be published shows as one Held state with a plain-language reason and its size; "Delete staged copy" removes only that staged data and never touches an existing item in the downloads folder
   9. Upgrade (STAGE-06): partial downloads left in the downloads folder from before the upgrade are never adopted, resumed or deleted and show as collisions; the draft release notes and the upgrade log advise finishing transfers before upgrading
 
-**Plans:** 51/51 plans complete
+**Plans:** 51/53 plans complete
 
 Plans:
 **Wave 1**
@@ -331,6 +331,14 @@ Plans:
 **Wave 36** *(gap closure; blocked on Wave 35 completion)*
 
 - [x] 131.1-51-PLAN.md — Gate for plan 131.1-50: mutation checks M122 to M132, the suites on the result, the validation record; the configuration notes, release notes and UI contract say the pause notice is in the Notifications menu (D-74); UAT items for the Linux PR CI run at the new head and a look at the red notice
+
+**Wave 37** *(gap closure; blocked on Wave 36 completion)*
+
+- [ ] 131.1-52-PLAN.md — A safe-move check skipped at startup because the downloads folder was not there is owed and runs by itself once the folder is there, so the red "can't safely move" notice clears without a Queue (D-76, review SA-01); no check and no error line while the folder is missing; the 30-second spacing, D-50 and D-55 are kept; a test for an owed check with a downloads folder that cannot be opened (review IN-01)
+
+**Wave 38** *(gap closure; blocked on Wave 37 completion)*
+
+- [ ] 131.1-53-PLAN.md — Gate for plan 131.1-52: mutation checks M133 to M140, the suites on the result, the validation record, the fix note on the D-76 ruling, and UAT items 19 and 20 extended to the head with plans 131.1-50 to 131.1-53
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
