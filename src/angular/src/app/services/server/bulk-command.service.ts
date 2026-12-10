@@ -8,7 +8,8 @@ import {LoggerService} from "../utils/logger.service";
 /**
  * Bulk action types supported by the API.
  */
-export type BulkAction = "queue" | "stop" | "extract" | "delete_local" | "delete_remote";
+export type BulkAction =
+    "queue" | "stop" | "extract" | "delete_local" | "delete_remote" | "delete_staged" | "dismiss_notice";
 
 /**
  * Optional flags for a bulk action request.
@@ -30,6 +31,8 @@ export interface BulkFileResult {
     success: boolean;
     error?: string;
     error_code?: number;
+    // Queue refusals only: "collision", "busy", "staging_unavailable" or "completion_pending".
+    error_kind?: string;
 }
 
 /**

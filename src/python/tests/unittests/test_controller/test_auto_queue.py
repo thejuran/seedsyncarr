@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import MagicMock, ANY
+from unittest.mock import MagicMock, ANY, patch
 import logging
 import sys
 import json
@@ -1537,6 +1537,316 @@ class TestAutoQueue(unittest.TestCase):
         auto_queue.process()
         self.controller.queue_command.assert_not_called()
 
+    # --- a refused automatic extraction is retried -----------------------------
+
+    def _extract_commands(self):
+        """The EXTRACT commands queued so far, in order."""
+        return [c[0][0] for c in self.controller.queue_command.call_args_list
+                if c[0][0].action == Controller.Command.Action.EXTRACT]
+
+    @staticmethod
+    def _refuse(command, code):
+        for callback in command.callbacks:
+            callback.on_failure("refused", code)
+
+    @staticmethod
+    def _accept(command):
+        for callback in command.callbacks:
+            callback.on_success()
+
+    def _zero_extract_retry_wait(self):
+        patcher = patch.object(AutoQueue, "EXTRACT_RETRY_INTERVAL_SECONDS", 0, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _retry_clock(self, start):
+        """Patch the clock AutoQueue reads; returns the mock whose monotonic value the test drives."""
+        for name, value in (("EXTRACT_RETRY_INTERVAL_SECONDS", 5), ("EXTRACT_RETRY_MAX_INTERVAL_SECONDS", 300)):
+            patcher = patch.object(AutoQueue, name, value, create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch("controller.auto_queue.time", create=True)
+        mock_time = patcher.start()
+        self.addCleanup(patcher.stop)
+        mock_time.monotonic.return_value = start
+        return mock_time
+
+    @staticmethod
+    def _extract_refused_file(name="File.One", state=ModelFile.State.DOWNLOADED):
+        f = ModelFile(name, True)
+        f.state = state
+        f.local_size = 100
+        f.is_extractable = True
+        return f
+
+    def _extract_refused_start(self, name="File.One", patterns_only=True):
+        """AutoQueue with a pattern for File.One; the item is added DOWNLOADED and processed once."""
+        self.context.config.autoqueue.patterns_only = patterns_only
+        persist = AutoQueuePersist()
+        persist.add_pattern(AutoQueuePattern(pattern="File.One"))
+        auto_queue = AutoQueue(self.context, persist, self.controller)
+        self.model_listener.file_added(self._extract_refused_file(name))
+        auto_queue.process()
+        return persist, auto_queue
+
+    def _capture_auto_queue_log(self):
+        records = []
+
+        class _Collect(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        handler = _Collect(level=logging.DEBUG)
+        aq_logger = self.logger.getChild("AutoQueue")
+        aq_logger.addHandler(handler)
+        self.addCleanup(aq_logger.removeHandler, handler)
+        return records
+
+    def test_extract_refused_first_command_carries_callback(self):
+        """A refused automatic extraction was sent once and never again, because
+        the command carried no callback that could report the refusal."""
+        self._zero_extract_retry_wait()
+        self._extract_refused_start()
+        commands = self._extract_commands()
+        self.assertEqual(1, len(commands))
+        self.assertEqual("File.One", commands[0].filename)
+        self.assertEqual(1, len(commands[0].callbacks))
+
+    def test_extract_refused_409_is_retried(self):
+        self._zero_extract_retry_wait()
+        _, auto_queue = self._extract_refused_start()
+        self._refuse(self._extract_commands()[-1], 409)
+        auto_queue.process()
+        commands = self._extract_commands()
+        self.assertEqual(2, len(commands))
+        self.assertEqual("File.One", commands[1].filename)
+
+    def test_extract_refused_503_is_retried(self):
+        self._zero_extract_retry_wait()
+        _, auto_queue = self._extract_refused_start()
+        self._refuse(self._extract_commands()[-1], 503)
+        auto_queue.process()
+        commands = self._extract_commands()
+        self.assertEqual(2, len(commands))
+        self.assertEqual("File.One", commands[1].filename)
+
+    def test_extract_refused_repeatedly_is_never_given_up(self):
+        self._zero_extract_retry_wait()
+        _, auto_queue = self._extract_refused_start()
+        for _ in range(3):
+            self._refuse(self._extract_commands()[-1], 409)
+            auto_queue.process()
+        self.assertEqual(4, len(self._extract_commands()))
+
+    def test_extract_refused_only_repeats_are_quiet(self):
+        self._zero_extract_retry_wait()
+        _, auto_queue = self._extract_refused_start()
+        for _ in range(2):
+            self._refuse(self._extract_commands()[-1], 409)
+            auto_queue.process()
+        commands = self._extract_commands()
+        self.assertEqual(3, len(commands))
+        self.assertFalse(getattr(commands[0], "quiet", False))
+        for command in commands[1:]:
+            self.assertTrue(getattr(command, "quiet", False))
+
+    def test_extract_refused_retry_accepted_stops_retries(self):
+        self._zero_extract_retry_wait()
+        _, auto_queue = self._extract_refused_start()
+        self._refuse(self._extract_commands()[-1], 409)
+        auto_queue.process()
+        self.assertEqual(2, len(self._extract_commands()))
+        self._accept(self._extract_commands()[-1])
+        auto_queue.process()
+        auto_queue.process()
+        self.assertEqual(2, len(self._extract_commands()))
+
+    def _assert_extract_refused_code_not_retried(self, code):
+        self._zero_extract_retry_wait()
+        _, auto_queue = self._extract_refused_start()
+        self._refuse(self._extract_commands()[-1], code)
+        auto_queue.process()
+        auto_queue.process()
+        self.assertEqual(1, len(self._extract_commands()))
+
+    def test_extract_refused_404_is_not_retried(self):
+        self._assert_extract_refused_code_not_retried(404)
+
+    def test_extract_refused_400_is_not_retried(self):
+        self._assert_extract_refused_code_not_retried(400)
+
+    def test_extract_refused_500_is_not_retried(self):
+        self._assert_extract_refused_code_not_retried(500)
+
+    def test_extract_refused_never_sent_again_after_acceptance(self):
+        self._zero_extract_retry_wait()
+        _, auto_queue = self._extract_refused_start()
+        self._accept(self._extract_commands()[-1])
+        auto_queue.process()
+        self.assertEqual(1, len(self._extract_commands()))
+
+    def test_extract_refused_then_extracting_then_failed_is_not_retried(self):
+        self._zero_extract_retry_wait()
+        _, auto_queue = self._extract_refused_start()
+        self._refuse(self._extract_commands()[-1], 409)
+        downloaded = self.initial_model[-1]
+        extracting = self._extract_refused_file(state=ModelFile.State.EXTRACTING)
+        self.model_listener.file_updated(downloaded, extracting)
+        auto_queue.process()
+        self.assertEqual(1, len(self._extract_commands()))
+        failed = self._extract_refused_file()
+        self.model_listener.file_updated(extracting, failed)
+        auto_queue.process()
+        auto_queue.process()
+        self.assertEqual(1, len(self._extract_commands()))
+
+    def test_extract_refused_removed_item_is_forgotten(self):
+        self._zero_extract_retry_wait()
+        _, auto_queue = self._extract_refused_start()
+        self._refuse(self._extract_commands()[-1], 409)
+        self.model_listener.file_removed(self.initial_model[-1])
+        auto_queue.process()
+        self.assertEqual(1, len(self._extract_commands()))
+        self.model_listener.file_added(self._extract_refused_file())
+        auto_queue.process()
+        auto_queue.process()
+        commands = self._extract_commands()
+        self.assertEqual(2, len(commands))
+        self.assertFalse(getattr(commands[1], "quiet", False))
+
+    def test_extract_refused_pattern_removed_is_not_retried(self):
+        self._zero_extract_retry_wait()
+        persist, auto_queue = self._extract_refused_start()
+        self._refuse(self._extract_commands()[-1], 409)
+        persist.remove_pattern(AutoQueuePattern(pattern="File.One"))
+        auto_queue.process()
+        auto_queue.process()
+        self.assertEqual(1, len(self._extract_commands()))
+
+    def test_extract_refused_retry_waits_the_interval(self):
+        clock = self._retry_clock(100)
+        _, auto_queue = self._extract_refused_start()
+        self._refuse(self._extract_commands()[-1], 409)
+        clock.monotonic.return_value = 101
+        auto_queue.process()
+        self.assertEqual(1, len(self._extract_commands()))
+        clock.monotonic.return_value = 105
+        auto_queue.process()
+        self.assertEqual(2, len(self._extract_commands()))
+
+    def test_extract_refused_wait_grows(self):
+        clock = self._retry_clock(100)
+        _, auto_queue = self._extract_refused_start()
+        self._refuse(self._extract_commands()[-1], 409)
+        clock.monotonic.return_value = 105
+        auto_queue.process()
+        self.assertEqual(2, len(self._extract_commands()))
+        self._refuse(self._extract_commands()[-1], 409)
+        clock.monotonic.return_value = 110
+        auto_queue.process()
+        self.assertEqual(2, len(self._extract_commands()))
+        clock.monotonic.return_value = 115
+        auto_queue.process()
+        self.assertEqual(3, len(self._extract_commands()))
+        self._refuse(self._extract_commands()[-1], 409)
+        clock.monotonic.return_value = 134
+        auto_queue.process()
+        self.assertEqual(3, len(self._extract_commands()))
+        clock.monotonic.return_value = 135
+        auto_queue.process()
+        self.assertEqual(4, len(self._extract_commands()))
+
+    def test_extract_refused_wait_is_capped(self):
+        clock = self._retry_clock(0)
+        _, auto_queue = self._extract_refused_start()
+        now = 0
+        for sent in range(2, 11):
+            self._refuse(self._extract_commands()[-1], 409)
+            now += 1000
+            clock.monotonic.return_value = now
+            auto_queue.process()
+            self.assertEqual(sent, len(self._extract_commands()))
+        # Tenth consecutive refusal: the wait is the cap, 300 s
+        self._refuse(self._extract_commands()[-1], 409)
+        clock.monotonic.return_value = now + 299
+        auto_queue.process()
+        self.assertEqual(10, len(self._extract_commands()))
+        clock.monotonic.return_value = now + 300
+        auto_queue.process()
+        self.assertEqual(11, len(self._extract_commands()))
+
+    def test_extract_refused_acceptance_resets_the_wait(self):
+        clock = self._retry_clock(100)
+        _, auto_queue = self._extract_refused_start()
+        self._refuse(self._extract_commands()[-1], 409)
+        clock.monotonic.return_value = 105
+        auto_queue.process()
+        self.assertEqual(2, len(self._extract_commands()))
+        self._accept(self._extract_commands()[-1])
+        # The item is sent again later through the normal path and refused once
+        self.model_listener.file_removed(self.initial_model[-1])
+        clock.monotonic.return_value = 200
+        auto_queue.process()
+        self.model_listener.file_added(self._extract_refused_file())
+        auto_queue.process()
+        self.assertEqual(3, len(self._extract_commands()))
+        self._refuse(self._extract_commands()[-1], 409)
+        clock.monotonic.return_value = 204
+        auto_queue.process()
+        self.assertEqual(3, len(self._extract_commands()))
+        clock.monotonic.return_value = 205
+        auto_queue.process()
+        self.assertEqual(4, len(self._extract_commands()))
+
+    def test_extract_refused_logs_once_at_start_and_once_on_acceptance(self):
+        self._zero_extract_retry_wait()
+        records = self._capture_auto_queue_log()
+        _, auto_queue = self._extract_refused_start()
+        del records[:]
+
+        def loud():
+            return [r for r in records if r.levelno >= logging.INFO]
+
+        self._refuse(self._extract_commands()[-1], 409)
+        self.assertEqual(1, len(loud()))
+        self.assertEqual(logging.INFO, loud()[0].levelno)
+        self.assertIn("File.One", loud()[0].getMessage())
+        self.assertIn("will be retried", loud()[0].getMessage())
+
+        for _ in range(3):
+            auto_queue.process()
+            self._refuse(self._extract_commands()[-1], 409)
+        self.assertEqual(4, len(self._extract_commands()))
+        self.assertEqual(1, len(loud()))
+
+        auto_queue.process()
+        self._accept(self._extract_commands()[-1])
+        self.assertEqual(2, len(loud()))
+        self.assertEqual(logging.INFO, loud()[1].levelno)
+        self.assertIn("File.One", loud()[1].getMessage())
+        self.assertIn("accepted", loud()[1].getMessage())
+
+    def test_extract_refused_log_line_has_no_raw_crlf(self):
+        self._zero_extract_retry_wait()
+        records = self._capture_auto_queue_log()
+        _, auto_queue = self._extract_refused_start(name="File.One\r\nFORGED")
+        del records[:]
+        self._refuse(self._extract_commands()[-1], 409)
+        infos = [r for r in records if r.levelno == logging.INFO]
+        self.assertEqual(1, len(infos))
+        auto_queue.process()
+        self._refuse(self._extract_commands()[-1], 409)
+        for record in records:
+            self.assertNotIn("\r", record.getMessage())
+            self.assertNotIn("\n", record.getMessage())
+
+    def test_extract_refused_auto_extract_disabled_sends_nothing(self):
+        self._zero_extract_retry_wait()
+        self.context.config.autoqueue.auto_extract = False
+        _, auto_queue = self._extract_refused_start()
+        auto_queue.process()
+        self.assertEqual([], self._extract_commands())
+
     def test_stopped_file_not_queued_when_remote_discovered_via_update(self):
         """
         Test that STOPPED files are NOT re-queued when remote scan discovers them
@@ -2709,3 +3019,167 @@ class TestAutoQueueCompletionGate(unittest.TestCase):
         self._set_verdict(Verdict.proven())
         auto_queue.process()
         self.assertEqual([self.OBSESSION], self._queued_names())
+
+
+class TestAutoQueueStagingPause(unittest.TestCase):
+    """
+    D-55: while the staging folder is missing from the downloads folder and
+    transfers are recorded in it, the sweep sends no queue command and logs
+    one WARNING for the whole pause, then one INFO line when it resumes. The
+    pause itself starts no retry wait; an item whose command was sent just
+    before the pause keeps the retry wait it already had.
+    """
+
+    FILE = "File.One"
+    PAUSE_LINE = ("Auto-queue is paused: the staging folder is missing from the downloads "
+                  "folder while transfers are recorded in it. Nothing is started until it is back.")
+    RESUME_LINE = "Auto-queue resumed: the staging folder is back."
+
+    def setUp(self):
+        self.logger = logging.getLogger(TestAutoQueueStagingPause.__name__)
+        self.logger.setLevel(logging.DEBUG)
+
+        self.context = MagicMock()
+        self.context.config = Config()
+        self.context.config.autoqueue.enabled = True
+        self.context.config.autoqueue.patterns_only = False
+        self.context.config.autoqueue.auto_extract = False
+        self.context.config.autoqueue.remote_stability_seconds = 0
+        self.context.config.autoqueue.local_stability_seconds = 0
+        self.context.logger = self.logger
+
+        class _ControllerStatus:
+            pass
+
+        self.context.status.controller = _ControllerStatus()
+        self.context.status.controller.latest_remote_scan_time = None
+        self.context.status.controller.latest_local_scan_time = None
+        self.context.status.controller.latest_successful_remote_scan_time = None
+        self.context.status.controller.latest_successful_local_scan_time = None
+
+        self.controller = MagicMock()
+        self.controller.evaluate_completion = MagicMock(side_effect=lambda c: {n: Verdict.proven() for n in c})
+        self.controller.queue_command = MagicMock()
+        f = ModelFile(self.FILE, False)
+        f.remote_size = 200
+        f.local_size = 100
+        self.model_files = [f]
+        self.controller.get_model_files.side_effect = lambda: list(self.model_files)
+        self.controller.get_model_files_and_add_listener.side_effect = lambda listener: list(self.model_files)
+        self.controller.is_file_stopped.side_effect = lambda n: False
+        self.controller.is_file_downloaded.side_effect = lambda n: False
+
+        self.records = []
+        records = self.records
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        self.handler = _Capture(level=logging.DEBUG)
+        self.logger.addHandler(self.handler)
+
+    def tearDown(self):
+        self.logger.removeHandler(self.handler)
+
+    def _set_scan(self, scan_time):
+        self.context.status.controller.latest_remote_scan_time = scan_time
+        self.context.status.controller.latest_successful_remote_scan_time = scan_time
+
+    def _lines(self, message, level):
+        return [r for r in self.records if r.getMessage() == message and r.levelno == level]
+
+    def _queued_names(self):
+        return [c[0][0].filename for c in self.controller.queue_command.call_args_list
+                if c[0][0].action == Controller.Command.Action.QUEUE]
+
+    def test_sweep_sends_nothing_while_staging_unavailable(self):
+        self.controller.is_staging_unavailable.return_value = True
+        auto_queue = AutoQueue(self.context, AutoQueuePersist(), self.controller)
+        for _ in range(3):
+            auto_queue.process()
+        self.controller.queue_command.assert_not_called()
+        self.assertEqual(1, len(self._lines(self.PAUSE_LINE, logging.WARNING)))
+        self.assertEqual(0, len(self._lines(self.RESUME_LINE, logging.INFO)))
+
+    def test_sweep_resumes_without_a_new_retry_wait(self):
+        self._set_scan(1000)
+        self.controller.is_staging_unavailable.return_value = True
+        auto_queue = AutoQueue(self.context, AutoQueuePersist(), self.controller)
+        for _ in range(3):
+            auto_queue.process()
+        self.controller.queue_command.assert_not_called()
+
+        # Folder back, remote scan clock unchanged: queued in this very call
+        self.controller.is_staging_unavailable.return_value = False
+        auto_queue.process()
+        self.assertEqual([self.FILE], self._queued_names())
+        self.assertEqual(1, len(self._lines(self.RESUME_LINE, logging.INFO)))
+
+        auto_queue.process()
+        self.assertEqual(1, len(self._lines(self.PAUSE_LINE, logging.WARNING)))
+        self.assertEqual(1, len(self._lines(self.RESUME_LINE, logging.INFO)))
+
+    def test_item_queued_just_before_the_pause_waits_out_its_retry_wait(self):
+        t = 1000
+        self._set_scan(t)
+        self.controller.is_staging_unavailable.return_value = False
+        auto_queue = AutoQueue(self.context, AutoQueuePersist(), self.controller)
+        auto_queue.process()
+        self.assertEqual([self.FILE], self._queued_names())
+
+        # The command was skipped (folder gone); the file stays DEFAULT
+        self.controller.is_staging_unavailable.return_value = True
+        auto_queue.process()
+        auto_queue.process()
+        self.assertEqual([self.FILE], self._queued_names())
+
+        # Folder back, one second later: the earlier retry wait still applies
+        self.controller.is_staging_unavailable.return_value = False
+        self._set_scan(t + 1)
+        auto_queue.process()
+        self.assertEqual([self.FILE], self._queued_names())
+
+        self._set_scan(t + AutoQueue.REQUEUE_COOLDOWN_SECONDS)
+        auto_queue.process()
+        self.assertEqual([self.FILE, self.FILE], self._queued_names())
+        self.assertEqual(1, len(self._lines(self.RESUME_LINE, logging.INFO)))
+        self.assertEqual(1, len(self._lines(self.PAUSE_LINE, logging.WARNING)))
+
+    def test_sweep_unaffected_by_an_unconfigured_mock(self):
+        auto_queue = AutoQueue(self.context, AutoQueuePersist(), self.controller)
+        auto_queue.process()
+        self.assertEqual([self.FILE], self._queued_names())
+        self.assertEqual(0, len(self._lines(self.PAUSE_LINE, logging.WARNING)))
+        self.assertEqual(0, len(self._lines(self.RESUME_LINE, logging.INFO)))
+
+    # Review WR-01: a transfer recorded in staging waits for a fresh staged listing
+
+    def test_sweep_leaves_out_a_name_whose_staged_listing_is_not_fresh(self):
+        files = []
+        for name in ("a", "b"):
+            f = ModelFile(name, False)
+            f.remote_size = 200
+            f.local_size = 100
+            files.append(f)
+        self.model_files = files
+        self._set_scan(1000)
+        self.controller.is_staging_unavailable.return_value = False
+        fresh = {"a": False, "b": True}
+        self.controller.is_staged_listing_fresh.side_effect = lambda n: fresh[n]
+        auto_queue = AutoQueue(self.context, AutoQueuePersist(), self.controller)
+        auto_queue.process()
+        auto_queue.process()
+        self.assertEqual(["b"], self._queued_names())
+
+        # Fresh now, remote scan clock unchanged: no retry wait was stamped while it waited
+        fresh["a"] = True
+        auto_queue.process()
+        self.assertEqual(["b", "a"], self._queued_names())
+
+    def test_sweep_asks_about_the_staged_listing_after_the_pause_check(self):
+        self.controller.is_staging_unavailable.return_value = True
+        auto_queue = AutoQueue(self.context, AutoQueuePersist(), self.controller)
+        auto_queue.process()
+        self.controller.is_staged_listing_fresh.assert_not_called()
+        self.controller.queue_command.assert_not_called()

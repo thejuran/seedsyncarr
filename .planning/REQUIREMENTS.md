@@ -1,83 +1,104 @@
-# Requirements: SeedSyncarr — v1.8.1 Configuration and Shutdown Correctness
+# Requirements: SeedSyncarr
 
-**Defined:** 2026-11-18
+**Defined:** 2026-11-29
 **Core Value:** Reliable file sync from seedbox to local with automated media library integration
 
-## v1.8.1 Requirements
+## v1.8.2 Requirements
 
-Scope agreed 2026-11-18 (ROADMAP "Next milestone"). Research skipped: small, code-confirmed fixes plus documentation. Check current code before planning each fix.
+Milestone v1.8.2 Pruning and Webhook Trust. Order of work: pruning, then webhook authentication, then startup-failure logging, then release. Each requirement maps to one roadmap phase.
 
-### Documentation (DOC)
+### Pruning Eligibility (backlog 999.9)
 
-Absorbs backlog item 999.6. README.md only; no application behavior changes.
+- [x] **PRUNE-01**: When SeedSyncarr finishes transferring an item, it keeps a durable record of that transfer, and the record survives restarts.
+- [ ] **PRUNE-02**: An item is pruned only when it has that transfer record. A local file whose name and size match a seedbox item, but which was placed by hand or by another tool, is never pruned, even after a legitimate import webhook.
+- [x] **PRUNE-03**: Every deletion requires both independent transfer provenance (PRUNE-01) and a matching import. An import webhook alone never authorizes deletion. When webhook authentication is enabled, a forged webhook (one that fails authentication) is rejected before it is processed. When authentication is disabled, the app cannot reliably tell a forged webhook from a real one, so the transfer-record requirement is what protects files.
+- [x] **PRUNE-04**: After the upgrade, the legacy name/size "downloaded" list never grants pruning eligibility. Items already in the downloads folder before the upgrade are left untouched.
+- [ ] **PRUNE-05**: The upgrade explains the change. The release notes, and an app-log message at first startup after the upgrade, say that pre-upgrade files need a one-time manual cleanup and why.
+- [x] **PRUNE-06**: When an imported item is not pruned because it has no transfer record, the app log says so with that reason, so a skipped cleanup is never silent.
+- [x] **PRUNE-07**: Items SeedSyncarr transferred after the upgrade are still pruned as before, after import confirmation and the safety delay, with pruning enabled. This is a regression guard.
 
-- [x] **DOC-01**: User can reach all six repository guides (`docs/GETTING-STARTED.md`, `docs/CONFIGURATION.md`, `SECURITY.md`, `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, `docs/TESTING.md`) from a prominent README Documentation section; the installation section links repository guides instead of website-only docs; every relative link resolves.
-- [x] **DOC-02**: User reading the README sees accurate default security posture, replacing "Security by default": API authentication off when `api_token` is empty, webhook verification off when `webhook_secret` is empty, `webhook_require_secret` defaults to `False`, encryption at rest off by default (stored secrets plaintext). Defaults rechecked against current code and SECURITY.md at implementation time.
-- [x] **DOC-03**: User reading the README sees HMAC and cleanup claims stated with their conditions: absolute "never deletes" promises replaced by an explanation of import confirmation, optional pruning (off by default) and the safety delay; the whole README reviewed for remaining unconditional claims.
-- [x] **DOC-04**: User following Quick Start is told that the Docker examples publish port 8800 on all host interfaces, that untrusted access needs an authenticating reverse proxy and restricted network access, and that the API token does not protect the UI (which contains that token).
+### Staging-based Transfer Ownership (Phase 131.1, owner decisions D-29/D-30; IDs set at discuss-phase 2026-11-30)
 
-### Arr key handling (ARR)
+- [ ] **STAGE-01**: Every transfer writes only into its own private staging folder. A release reaches the downloads folder only through one atomic move of the release folder or single file, which never copies, overwrites or merges.
+- [ ] **STAGE-02**: A transfer that is stopped, fails or is killed resumes from staging where lftp can resume, and nothing partial is ever published into the downloads folder.
+- [ ] **STAGE-03**: Ownership and staging state survive a restart or crash at any point, including mid-publication. A published file's identity is recorded durably as part of publication, so a half-published release is either completed or left unowned, never recorded from unverified files.
+- [ ] **STAGE-04**: A same-named item already in the downloads folder, or one that appears mid-transfer, is never replaced or merged into. The release is held and the collision reported. Once the existing item is gone, the held copy is published automatically after re-checks.
+- [x] **STAGE-05**: Staged data that cannot be published shows in the UI as one Held state with a plain-language reason and its size, and can be removed with "Delete staged copy", which touches only that staged data.
+- [ ] **STAGE-06**: Partial downloads left in the downloads folder from before the upgrade are left untouched and treated as collisions. The release notes and the upgrade log advise finishing active transfers before upgrading and explain how to handle partials left behind.
 
-Code-confirmed mismatch: Test Connection strips the key (`src/python/web/handler/config.py`), queue requests use the stored value as-is. Recurrence in production unknown.
+### Webhook Authentication (backlog 999.8)
 
-- [x] **ARR-01**: A Sonarr/Radarr API key entered with leading/trailing whitespace is saved normalized, using the same rule as Test Connection.
-- [x] **ARR-02**: A previously saved whitespace-padded key works for queue requests without the user resaving it (normalized on read); save, Test Connection and queue completion checks use one consistent normalization rule.
-- [x] **ARR-03**: An empty or invalid key still fails safely in queue completion checks (no unsafe import or deletion decision), and no key value appears in logs.
+- [ ] **HOOK-06**: The user can secure import webhooks with credentials entered in Sonarr's and Radarr's own webhook connection settings, without a body signature.
+- [ ] **HOOK-07**: Existing body-HMAC (`X-Webhook-Signature`) verification keeps working unchanged for existing setups. When authentication is required, either supported method on its own satisfies it: a valid HMAC signature, or valid *arr-sendable credentials. Sonarr and Radarr never also need a signature they cannot send.
+- [ ] **HOOK-08**: When webhook authentication is required, a webhook that passes neither supported method is rejected. Credentials are compared in constant time. The new credential is treated like the other secrets: it is redacted in config responses, can be encrypted at rest, and is never logged or echoed.
+- [ ] **HOOK-09**: A rejected webhook writes a clear, secret-free reason to the app log (missing credentials, wrong credentials, or authentication required but not configured). Sonarr's and Radarr's webhook Test button shows a failure.
+- [ ] **HOOK-10**: Settings and the docs (README, SECURITY.md, docs/CONFIGURATION.md) tell the user exactly what to enter in Sonarr and Radarr, and now recommend enabling webhook authentication for the *arrs.
 
-### Web-service shutdown (WEB)
+### Startup Failure Visibility (backlog 999.10)
 
-Confirmed 2026-11-18: an injected `app.stop` failure in `WebAppJob.cleanup` (`src/python/web/web_app_job.py`) skips `server.stop` and `thread.join`.
+- [ ] **WEB-03**: If the web server cannot start, for example because port 8800 is already in use, the app log records a clear "web server could not start" error naming the port and the likely cause.
+- [ ] **WEB-04**: After a web-server startup failure, the app shuts down in an orderly way through its existing shutdown/restart path: the other components stop cleanly, and it does not keep syncing with an unreachable UI.
 
-- [x] **WEB-01**: When any one web-service cleanup step (`app.stop`, `server.stop`, `thread.join`) fails, the remaining steps still run and the failure is logged.
-- [x] **WEB-02**: Cleanup after a partial startup (server never created, or thread never started) completes without raising; after any failure, cleanup attempts every applicable step and terminates cleanly, with tests showing it.
+### Release (1.8.2)
 
-### Release (REL)
-
-- [ ] **REL-07**: Release 1.8.1 passes its gates: fail-before/pass-after regressions for ARR and WEB, full test suite, whole-tree `ruff check src/python/`, release CI; dependency work limited to triage and justified fixes: open Dependabot alerts and PRs triaged and surfaced to the owner before the tag, only justified fixes rolled in.
-- [ ] **REL-08**: The 1.8.1 release image is smoke-tested by digest (setup, queue completion check with a whitespace-padded key, stop/restart), then deployed to NAS production using that exact smoke-tested image digest (`:1.8.1@sha256:…`), followed by a successful scan and queue check and owner confirmation.
+- [ ] **REL-09**: The release gate passes on the sandbox against the exact release image digest, showing all of the following:
+  - Hand-placed files survive a legitimate import webhook.
+  - Hand-placed files survive a forged import webhook.
+  - An item SeedSyncarr transferred is still pruned after import.
+  - Webhook authentication works end to end with real Sonarr and real Radarr.
+  - A port-in-use startup failure appears in the app log and the app shuts down in an orderly way.
+- [ ] **REL-10**: 1.8.2 is published to GHCR, GitHub and PyPI, with release notes that include the upgrade notice, and NAS production is deployed by that digest with a successful post-deploy scan. Before the tag, open Dependabot alerts get the routine release triage with the owner; that triage does not widen this milestone into unrelated fixes. The version stays 1.8.2 unless a fix must break compatibility, in which case it becomes 1.9.0.
 
 ## Future Requirements
 
-Conditional milestones in ROADMAP.md, activated only on evidence:
+None committed. These stay in the ROADMAP Backlog or as conditional milestones:
 
-- Performance and Usability: bounded scanner investigation; measured UI/webhook efficiency improvements.
-- Pipeline Visibility: explain import and cleanup progress from existing status data.
+- Cleanup backlog: the SIGINT shutdown grace, model-stream resync comment and tests, the extract-staging items (max-deferrals config key, helper module split, log sanitization, test gaps), and 999.7 (CI Docker build speedup).
+- The conditional milestones: Performance and Usability, and Pipeline Visibility.
+- 999.5: Sonarr API v5.
 
 ## Out of Scope
 
 | Feature | Reason |
 |---------|--------|
-| Transfer-architecture replacement | Corrective milestone; boundaries agreed 2026-11-18 |
-| Runtime auto-restart expansion | Not a demonstrated gap |
-| URL normalization beyond API keys | Only the key mismatch is code-confirmed |
-| Blanket test project | Targeted regressions only |
-| UI redesign / UI changes | Deferred; UI-REDESIGN brief is not an approved scope |
-| Speculative optimization | Performance work requires baseline evidence first |
-| Changes to completion/import/deletion safeguards | Must remain intact |
+| Trusting the legacy downloaded list for pruning | Owner ruling 2026-11-29 (strict): the list was built from name/size matching and is not proof of a transfer |
+| Automatic cleanup of pre-upgrade files | Follows from the strict rule. The user cleans them up by hand once, guided by the upgrade notice |
+| Removing body-HMAC verification | Backward compatibility; existing setups keep working |
+| Keeping the app running without a UI after a web-server startup failure | Owner ruling 2026-11-20 (999.10): failures go through the existing shutdown/restart path |
+| Cleanup backlog items and conditional milestones | Owner scope decision 2026-11-29: keep this release focused |
 
 ## Traceability
 
-Which phases cover which requirements. Updated during roadmap creation.
-
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| DOC-01 | Phase 127 | Complete |
-| DOC-02 | Phase 127 | Complete |
-| DOC-03 | Phase 127 | Complete |
-| DOC-04 | Phase 127 | Complete |
-| ARR-01 | Phase 128 | Complete |
-| ARR-02 | Phase 128 | Complete |
-| ARR-03 | Phase 128 | Complete |
-| WEB-01 | Phase 129 | Complete |
-| WEB-02 | Phase 129 | Complete |
-| REL-07 | Phase 130 | Pending |
-| REL-08 | Phase 130 | Pending |
+| PRUNE-01 | Phase 131 | Complete |
+| PRUNE-02 | Phase 131 / 131.1 | Open: folder form of SA-01 closed 2026-11-30 (plan 131-18); completion-authority gap (D-29) carried by Phase 131.1 |
+| PRUNE-03 | Phase 131 | Complete |
+| PRUNE-04 | Phase 131 | Complete |
+| PRUNE-05 | Phase 131 | Pending |
+| PRUNE-06 | Phase 131 | Complete |
+| PRUNE-07 | Phase 131 | Complete |
+| STAGE-01 | Phase 131.1 | Pending |
+| STAGE-02 | Phase 131.1 | Pending |
+| STAGE-03 | Phase 131.1 | Pending |
+| STAGE-04 | Phase 131.1 | Pending |
+| STAGE-05 | Phase 131.1 | Complete |
+| STAGE-06 | Phase 131.1 | Pending |
+| HOOK-06 | Phase 132 | Pending |
+| HOOK-07 | Phase 132 | Pending |
+| HOOK-08 | Phase 132 | Pending |
+| HOOK-09 | Phase 132 | Pending |
+| HOOK-10 | Phase 132 | Pending |
+| WEB-03 | Phase 133 | Pending |
+| WEB-04 | Phase 133 | Pending |
+| REL-09 | Phase 134 | Pending |
+| REL-10 | Phase 134 | Pending |
 
 **Coverage:**
-- v1.8.1 requirements: 11 total
-- Mapped to phases: 11
-- Unmapped: 0 ✓
+- v1.8.2 requirements: 22 total
+- Mapped to phases: 22 (Phase 131: 7, Phase 131.1: 6 plus PRUNE-02 completion, Phase 132: 5, Phase 133: 2, Phase 134: 2)
+- Unmapped: 0
 
 ---
-*Requirements defined: 2026-11-18*
-*Last updated: 2026-11-18 after roadmap creation (Phases 127–130; 11/11 requirements mapped)*
+*Requirements defined: 2026-11-29*
+*Last updated: 2026-11-30 after Phase 131.1 discuss-phase (STAGE-01..06 added; PRUNE-02 completion carried by 131.1)*

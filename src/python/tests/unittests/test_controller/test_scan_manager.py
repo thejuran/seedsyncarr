@@ -16,6 +16,14 @@ class _FakeClock:
         return self.now
 
 
+def _staged_process_stub():
+    """A healthy staged scan process, constructed fourth by ScanManager."""
+    process = MagicMock()
+    process.is_alive.return_value = True
+    process.exitcode = None
+    return process
+
+
 class TestScanManager(unittest.TestCase):
     """Unit tests for ScanManager."""
 
@@ -62,8 +70,8 @@ class TestScanManager(unittest.TestCase):
         )
         mock_remote_scanner.assert_called_once()
 
-        # Verify scanner processes were created (3 total)
-        self.assertEqual(mock_scanner_process.call_count, 3)
+        # Verify scanner processes were created (4 total)
+        self.assertEqual(mock_scanner_process.call_count, 4)
 
     @patch('controller.scan_manager.ScannerProcess')
     @patch('controller.scan_manager.ActiveScanner')
@@ -94,8 +102,8 @@ class TestScanManager(unittest.TestCase):
         manager = ScanManager(self.mock_context, self.mock_mp_logger)
         manager.start()
 
-        # Verify start was called on each process (3 times)
-        self.assertEqual(mock_process.start.call_count, 3)
+        # Verify start was called on each process (4 times)
+        self.assertEqual(mock_process.start.call_count, 4)
 
     @patch('controller.scan_manager.ScannerProcess')
     @patch('controller.scan_manager.ActiveScanner')
@@ -113,9 +121,9 @@ class TestScanManager(unittest.TestCase):
         manager.start()
         manager.stop()
 
-        # Verify terminate and join were called on each process (3 times each)
-        self.assertEqual(mock_process.terminate.call_count, 3)
-        self.assertEqual(mock_process.join.call_count, 3)
+        # Verify terminate and join were called on each process (4 times each)
+        self.assertEqual(mock_process.terminate.call_count, 4)
+        self.assertEqual(mock_process.join.call_count, 4)
 
     @patch('controller.scan_manager.ScannerProcess')
     @patch('controller.scan_manager.ActiveScanner')
@@ -159,7 +167,8 @@ class TestScanManager(unittest.TestCase):
 
         # Make ScannerProcess return different mocks for each call
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
 
         manager = ScanManager(self.mock_context, self.mock_mp_logger)
@@ -200,8 +209,8 @@ class TestScanManager(unittest.TestCase):
         manager = ScanManager(self.mock_context, self.mock_mp_logger)
         manager.propagate_exceptions()
 
-        # Verify propagate_exception was called on each process (3 times)
-        self.assertEqual(mock_process.propagate_exception.call_count, 3)
+        # Verify propagate_exception was called on each process (4 times)
+        self.assertEqual(mock_process.propagate_exception.call_count, 4)
 
     @patch('controller.scan_manager.ScannerProcess')
     @patch('controller.scan_manager.ActiveScanner')
@@ -217,7 +226,8 @@ class TestScanManager(unittest.TestCase):
         mock_remote_process = MagicMock()
 
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
 
         manager = ScanManager(self.mock_context, self.mock_mp_logger)
@@ -242,7 +252,8 @@ class TestScanManager(unittest.TestCase):
         mock_remote_process = MagicMock()
 
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
 
         manager = ScanManager(self.mock_context, self.mock_mp_logger)
@@ -283,7 +294,8 @@ class TestScanManager(unittest.TestCase):
         mock_remote_process = MagicMock()
 
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
 
         manager = ScanManager(self.mock_context, self.mock_mp_logger)
@@ -314,7 +326,8 @@ class TestScanManager(unittest.TestCase):
         mock_remote_process.is_alive.return_value = True
 
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
 
         manager = ScanManager(self.mock_context, self.mock_mp_logger)
@@ -362,7 +375,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
 
         error = RuntimeError("remote start failed")
@@ -402,7 +416,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
 
         error = RuntimeError("local start failed")
@@ -435,7 +450,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
 
         error = RuntimeError("active start failed")
@@ -464,7 +480,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
 
         original_error = RuntimeError("remote start failed")
@@ -495,7 +512,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         mock_active_process.terminate.side_effect = RuntimeError("terminate failed")
 
@@ -525,7 +543,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         mock_local_process.join.side_effect = RuntimeError("join failed")
 
@@ -557,7 +576,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         for process in (mock_active_process, mock_local_process, mock_remote_process):
             process.is_alive.return_value = False
@@ -605,7 +625,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         mock_active_process.is_alive.return_value = True
         mock_local_process.is_alive.return_value = True
@@ -642,7 +663,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         for process in (mock_active_process, mock_local_process, mock_remote_process):
             process.is_alive.return_value = False
@@ -682,7 +704,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         for process in (mock_active_process, mock_local_process, mock_remote_process):
             process.is_alive.return_value = False
@@ -727,7 +750,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         for process in (mock_active_process, mock_local_process, mock_remote_process):
             process.is_alive.return_value = False
@@ -772,7 +796,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         for process in (mock_active_process, mock_local_process, mock_remote_process):
             process.is_alive.return_value = False
@@ -829,7 +854,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         mock_active_process.is_alive.return_value = True
         mock_local_process.is_alive.return_value = True
@@ -870,7 +896,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         mock_active_process.is_alive.return_value = True
         mock_local_process.is_alive.return_value = True
@@ -903,7 +930,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         mock_active_process.is_alive.return_value = True
         mock_local_process.is_alive.return_value = True
@@ -931,7 +959,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         for process in (mock_active_process, mock_local_process, mock_remote_process):
             process.is_alive.return_value = False
@@ -965,7 +994,8 @@ class TestScanManager(unittest.TestCase):
         mock_local_process = MagicMock()
         mock_remote_process = MagicMock()
         mock_scanner_process.side_effect = [
-            mock_active_process, mock_local_process, mock_remote_process
+            mock_active_process, mock_local_process, mock_remote_process,
+            _staged_process_stub()
         ]
         mock_active_process.is_alive.return_value = True
         mock_local_process.is_alive.return_value = False
@@ -1016,3 +1046,125 @@ class TestScanManagerActiveScannerTempFile(unittest.TestCase):
         mock_active_scanner.assert_called_once_with(
             "/local/path", use_temp_file=True
         )
+
+
+@patch('controller.scan_manager.ScannerProcess')
+@patch('controller.scan_manager.StagedScanner')
+@patch('controller.scan_manager.ActiveScanner')
+@patch('controller.scan_manager.LocalScanner')
+@patch('controller.scan_manager.RemoteScanner')
+class TestScanManagerStagedScan(unittest.TestCase):
+    """The staged scan process shares the lifecycle of the local one and
+    exposes its result through its own accessor, so staged data never mixes
+    with the three-value scanner results."""
+
+    def setUp(self):
+        self.mock_context = MagicMock()
+        self.mock_context.logger = MagicMock()
+        self.mock_context.config.lftp.local_path = "/local/path"
+        self.mock_context.config.lftp.use_ssh_key = False
+        self.mock_context.config.controller.interval_ms_downloading_scan = 500
+        self.mock_context.config.controller.interval_ms_local_scan = 30000
+        self.mock_context.config.controller.interval_ms_remote_scan = 45000
+        self.mock_mp_logger = MagicMock()
+        self.active = MagicMock(name="active_process")
+        self.local = MagicMock(name="local_process")
+        self.remote = MagicMock(name="remote_process")
+        self.staged = MagicMock(name="staged_process")
+        for process in (self.active, self.local, self.remote, self.staged):
+            process.is_alive.return_value = True
+            process.exitcode = None
+
+    def _manager(self, mock_scanner_process):
+        mock_scanner_process.side_effect = [self.active, self.local, self.remote, self.staged]
+        return ScanManager(self.mock_context, self.mock_mp_logger)
+
+    def test_staged_scanner_constructed_with_local_path(self, _r, _l, _a, mock_staged, mock_sp):
+        self._manager(mock_sp)
+        mock_staged.assert_called_once_with(local_path="/local/path")
+
+    def test_staged_process_uses_local_scan_interval(self, _r, _l, _a, mock_staged, mock_sp):
+        self._manager(mock_sp)
+        staged_calls = [c for c in mock_sp.call_args_list
+                        if c.kwargs.get("scanner") is mock_staged.return_value]
+        self.assertEqual(1, len(staged_calls))
+        self.assertEqual(30000, staged_calls[0].kwargs["interval_in_ms"])
+
+    def test_staged_process_gets_multiprocessing_logger(self, _r, _l, _a, _s, mock_sp):
+        self._manager(mock_sp)
+        self.staged.set_multiprocessing_logger.assert_called_once_with(self.mock_mp_logger)
+
+    def test_start_starts_staged_process(self, _r, _l, _a, _s, mock_sp):
+        manager = self._manager(mock_sp)
+        manager.start()
+        self.staged.start.assert_called_once()
+
+    def test_stop_terminates_and_joins_staged_process(self, _r, _l, _a, _s, mock_sp):
+        manager = self._manager(mock_sp)
+        manager.start()
+        manager.stop()
+        self.staged.terminate.assert_called_once()
+        self.staged.join.assert_called_once()
+
+    def test_failed_staged_start_stops_started_processes(self, _r, _l, _a, _s, mock_sp):
+        error = RuntimeError("staged start failed")
+        self.staged.start.side_effect = error
+        manager = self._manager(mock_sp)
+        with self.assertRaises(RuntimeError) as ctx:
+            manager.start()
+        self.assertIs(error, ctx.exception)
+        for process in (self.active, self.local, self.remote):
+            process.terminate.assert_called_once()
+        self.staged.terminate.assert_not_called()
+
+    def test_pop_latest_staged_result_returns_process_result(self, _r, _l, _a, _s, mock_sp):
+        manager = self._manager(mock_sp)
+        result = MagicMock()
+        self.staged.pop_latest_result.return_value = result
+        self.assertIs(result, manager.pop_latest_staged_result())
+
+    def test_pop_latest_staged_result_returns_none_when_no_result(self, _r, _l, _a, _s, mock_sp):
+        manager = self._manager(mock_sp)
+        self.staged.pop_latest_result.return_value = None
+        self.assertIsNone(manager.pop_latest_staged_result())
+
+    def test_pop_latest_results_still_three_values(self, _r, _l, _a, _s, mock_sp):
+        manager = self._manager(mock_sp)
+        result = manager.pop_latest_results()
+        self.assertEqual(3, len(result))
+        self.staged.pop_latest_result.assert_not_called()
+
+    def test_force_local_scan_also_forces_staged_scan(self, _r, _l, _a, _s, mock_sp):
+        manager = self._manager(mock_sp)
+        manager.force_local_scan()
+        self.local.force_scan.assert_called_once()
+        self.staged.force_scan.assert_called_once()
+        self.remote.force_scan.assert_not_called()
+
+    def test_force_remote_scan_does_not_force_staged_scan(self, _r, _l, _a, _s, mock_sp):
+        manager = self._manager(mock_sp)
+        manager.force_remote_scan()
+        self.staged.force_scan.assert_not_called()
+
+    def test_propagate_exceptions_covers_staged_process(self, _r, _l, _a, _s, mock_sp):
+        manager = self._manager(mock_sp)
+        error = RuntimeError("staged scan failed")
+        self.staged.propagate_exception.side_effect = error
+        with self.assertRaises(RuntimeError) as ctx:
+            manager.propagate_exceptions()
+        self.assertIs(error, ctx.exception)
+
+    def test_health_check_covers_staged_process(self, _r, _l, _a, _s, mock_sp):
+        manager = self._manager(mock_sp)
+        manager.start()
+        self.staged.is_alive.return_value = False
+        self.staged.exitcode = 1
+        with self.assertRaises(ScannerProcessDiedError):
+            manager.propagate_exceptions()
+        self.staged.terminate.assert_called()
+
+    def test_update_active_files_passes_pairs_through(self, _r, _l, mock_active_scanner, _s, mock_sp):
+        manager = self._manager(mock_sp)
+        entries = ["a", ("b", "0" * 32)]
+        manager.update_active_files(entries)
+        mock_active_scanner.return_value.set_active_files.assert_called_once_with(entries)

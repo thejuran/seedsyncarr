@@ -93,3 +93,32 @@ class TestRootReservations(unittest.TestCase):
             self.assertEqual(1, len(winners))
             winners[0].release()
             self.assertIsNone(self.reservations.holder_of("r"))
+
+    # --- any_held ------------------------------------------------------------
+
+    def test_any_held_nothing_held(self):
+        self.assertFalse(self.reservations.any_held())
+        self.assertFalse(self.reservations.any_held(exclude="a"))
+
+    def test_any_held_one_held_excluded(self):
+        a = self.reservations.acquire("a", "queue")
+        try:
+            self.assertTrue(self.reservations.any_held())
+            self.assertFalse(self.reservations.any_held(exclude="a"))
+            self.assertTrue(self.reservations.any_held(exclude="b"))
+        finally:
+            a.release()
+
+    def test_any_held_two_held_one_excluded(self):
+        a = self.reservations.acquire("a", "extract")
+        b = self.reservations.acquire("b", "delete")
+        try:
+            self.assertTrue(self.reservations.any_held(exclude="a"))
+        finally:
+            a.release()
+            b.release()
+
+    def test_any_held_false_after_release(self):
+        a = self.reservations.acquire("a", "auto-delete")
+        a.release()
+        self.assertFalse(self.reservations.any_held())

@@ -9,7 +9,7 @@ from urllib.parse import unquote
 from bottle import HTTPResponse, request
 
 from common import Context, overrides
-from controller import Controller
+from controller import Controller, REFUSAL_KINDS
 from ..web_app import IHandler, WebApp
 from ..rate_limit import rate_limit
 
@@ -66,6 +66,8 @@ class ControllerHandler(IHandler):
         web_app.add_post_handler("/server/command/extract/<file_name>", self.__handle_action_extract)
         web_app.add_delete_handler("/server/command/delete_local/<file_name>", self.__handle_action_delete_local)
         web_app.add_delete_handler("/server/command/delete_remote/<file_name>", self.__handle_action_delete_remote)
+        web_app.add_delete_handler("/server/command/delete_staged/<file_name>", self.__handle_action_delete_staged)
+        web_app.add_post_handler("/server/command/dismiss_notice/<file_name>", self.__handle_action_dismiss_notice)
         web_app.add_post_handler(
             "/server/command/bulk",
             rate_limit(max_requests=10, window_seconds=60.0, logger=self.logger)(self.__handle_bulk_command)
@@ -149,6 +151,24 @@ class ControllerHandler(IHandler):
             "Requested remote delete for file '{}'", guard=True,
         )
 
+    def __handle_action_delete_staged(self, file_name: str) -> HTTPResponse:
+        """
+        Request a DELETE STAGED action (delete the item's staged copy)
+        """
+        return self._dispatch_command(
+            Controller.Command.Action.DELETE_STAGED, file_name,
+            "Requested staged-copy delete for file '{}'", guard=True,
+        )
+
+    def __handle_action_dismiss_notice(self, file_name: str) -> HTTPResponse:
+        """
+        Request a DISMISS NOTICE action (remove an unverified-ownership notice)
+        """
+        return self._dispatch_command(
+            Controller.Command.Action.DISMISS_NOTICE, file_name,
+            "Dismissed notice for file '{}'", guard=True,
+        )
+
     # Timeout for individual action endpoints in seconds
     _ACTION_TIMEOUT = 30.0
 
@@ -159,6 +179,8 @@ class ControllerHandler(IHandler):
         "extract": Controller.Command.Action.EXTRACT,
         "delete_local": Controller.Command.Action.DELETE_LOCAL,
         "delete_remote": Controller.Command.Action.DELETE_REMOTE,
+        "delete_staged": Controller.Command.Action.DELETE_STAGED,
+        "dismiss_notice": Controller.Command.Action.DISMISS_NOTICE,
     }
 
     # Path-destructive actions that require traversal guarding
@@ -166,6 +188,7 @@ class ControllerHandler(IHandler):
         Controller.Command.Action.DELETE_LOCAL,
         Controller.Command.Action.DELETE_REMOTE,
         Controller.Command.Action.EXTRACT,
+        Controller.Command.Action.DELETE_STAGED,
     }
 
     # Timeout per file in seconds for bulk operations
@@ -209,14 +232,20 @@ class ControllerHandler(IHandler):
         {
             "results": [
                 {"file": "file1", "success": true},
-                {"file": "file2", "success": false, "error": "error message", "error_code": 404}
+                {"file": "file2", "success": false, "error": "error message", "error_code": 404},
+                {"file": "file3", "success": false, "error": "error message", "error_code": 409,
+                 "error_kind": "collision"}
             ],
             "summary": {
-                "total": 2,
+                "total": 3,
                 "succeeded": 1,
-                "failed": 1
+                "failed": 2
             }
         }
+
+        "error_kind" is optional: present only on a failure whose command
+        carries a refusal kind from the fixed REFUSAL_KINDS set ("collision",
+        "busy", "staging_unavailable" or "completion_pending").
         """
         # Parse JSON body
         try:
@@ -358,7 +387,7 @@ class ControllerHandler(IHandler):
         )
 
         # Queue all commands (parallel queuing)
-        commands_with_callbacks: list[tuple[str, WebResponseActionCallback]] = []
+        commands_with_callbacks: list[tuple[str, Controller.Command, WebResponseActionCallback]] = []
         results = []
         succeeded = 0
         failed = 0
@@ -380,7 +409,7 @@ class ControllerHandler(IHandler):
             callback = WebResponseActionCallback()
             command.add_callback(callback)
             self.__controller.queue_command(command)
-            commands_with_callbacks.append((file_name, callback))
+            commands_with_callbacks.append((file_name, command, callback))
 
         queue_time = time.time()
         self.logger.debug("Bulk {}: queued {} commands in {:.3f}s".format(
@@ -392,7 +421,7 @@ class ControllerHandler(IHandler):
         # so waiting for all at once is much faster than waiting one-by-one.
         timed_out = 0
 
-        for file_name, callback in commands_with_callbacks:
+        for file_name, command, callback in commands_with_callbacks:
             remaining_timeout = max(0.1, timeout - (time.time() - start_time))
             completed = callback.wait(timeout=remaining_timeout)
 
@@ -413,12 +442,20 @@ class ControllerHandler(IHandler):
                 })
                 succeeded += 1
             else:
-                results.append({
+                result = {
                     "file": file_name,
                     "success": False,
                     "error": callback.error,
                     "error_code": callback.error_code
-                })
+                }
+                # refusal_kind is written on the controller thread before the
+                # callback's event is set and read here only after wait()
+                # returned, so no lock is needed. Only a value from the fixed
+                # REFUSAL_KINDS set is passed on to the client.
+                refusal_kind = getattr(command, "refusal_kind", None)
+                if isinstance(refusal_kind, str) and refusal_kind in REFUSAL_KINDS:
+                    result["error_kind"] = refusal_kind
+                results.append(result)
                 failed += 1
 
         total_time = time.time() - start_time

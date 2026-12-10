@@ -3,6 +3,7 @@ import {ComponentFixture, TestBed} from "@angular/core/testing";
 import {TransferRowComponent} from "../../../../pages/files/transfer-row.component";
 import {ViewFile} from "../../../../services/files/view-file";
 import {FileSelectionService} from "../../../../services/files/file-selection.service";
+import {Localization} from "../../../../common/localization";
 
 
 // Simplified template for unit testing — mirrors key structural elements
@@ -140,7 +141,7 @@ describe("TransferRowComponent", () => {
 
         it("shows 'Waiting' with a secondary badge for DEFAULT with a hold reason", () => {
             setFile(ViewFile.Status.DEFAULT, {holdReason: "still_downloading"});
-            expect(component.isHeld).toBe(true);
+            expect(component.isWaiting).toBe(true);
             expect(component.badgeLabel).toBe("Waiting");
             expect(component.badgeClass).toBe("badge bg-secondary");
             expect(component.holdReasonLabel).toBe("Still downloading");
@@ -148,14 +149,14 @@ describe("TransferRowComponent", () => {
 
         it("keeps the plain dash for DEFAULT without a hold reason", () => {
             setFile(ViewFile.Status.DEFAULT, {holdReason: null});
-            expect(component.isHeld).toBe(false);
+            expect(component.isWaiting).toBe(false);
             expect(component.badgeLabel).toBe("\u2014");
             expect(component.badgeClass).toBe("badge bg-dark");
         });
 
         it("ignores a stale hold reason outside DEFAULT", () => {
             setFile(ViewFile.Status.DOWNLOADING, {holdReason: "still_downloading"});
-            expect(component.isHeld).toBe(false);
+            expect(component.isWaiting).toBe(false);
             expect(component.badgeLabel).toBe("Syncing");
         });
 
@@ -164,6 +165,17 @@ describe("TransferRowComponent", () => {
                 setFile(ViewFile.Status.DEFAULT, {holdReason: code});
                 expect(component.holdReasonLabel).toBe(label);
             });
+        });
+
+        it("is not Waiting for a Held row", () => {
+            setFile(ViewFile.Status.HELD, {stagedReason: "collision"});
+            expect(component.isWaiting).toBe(false);
+            expect(component.isHeldState).toBe(true);
+        });
+
+        it("is not Held for a Waiting row", () => {
+            setFile(ViewFile.Status.DEFAULT, {holdReason: "still_downloading"});
+            expect(component.isHeldState).toBe(false);
         });
 
         it("shows an unknown hold code as the code itself", () => {
@@ -349,5 +361,145 @@ describe("TransferRowComponent (production template)", () => {
 
         expect(el.querySelector(".hold-reason")).toBeNull();
         expect(el.querySelector(".status-badge")!.hasAttribute("title")).toBe(false);
+    });
+});
+
+// A finished or stopped transfer that was not moved into the downloads folder.
+describe("TransferRowComponent Held state (production template)", () => {
+    const REASONS = ["collision", "source_gone", "publish_failed", "staged_invalid",
+        "safe_publish_unavailable", "unverified"];
+
+    function render(status: ViewFile.Status, opts: Partial<ViewFile> = {}): ComponentFixture<TransferRowComponent> {
+        const fixture = TestBed.createComponent(TransferRowComponent);
+        fixture.componentInstance.file = new ViewFile({
+            name: "Pack",
+            fullPath: "/Pack",
+            status,
+            remoteSize: 5000,
+            localSize: 5000,
+            percentDownloaded: 100,
+            downloadingSpeed: 0,
+            eta: 0,
+            ...opts
+        });
+        fixture.detectChanges();
+        return fixture;
+    }
+
+    beforeEach(async () => {
+        await TestBed.configureTestingModule({
+            imports: [TransferRowComponent]
+        }).compileComponents();
+    });
+
+    it("shows a Held badge with the warning class and no icon", () => {
+        const fixture = render(ViewFile.Status.HELD, {stagedReason: "collision"});
+        const badge: HTMLElement = fixture.nativeElement.querySelector(".status-badge");
+        expect(badge.textContent!.trim()).toBe("Held");
+        expect(fixture.componentInstance.badgeClass).toBe("badge bg-warning text-dark");
+        expect(badge.className).toBe("status-badge badge bg-warning text-dark");
+        expect(badge.querySelector("i")).toBeNull();
+    });
+
+    REASONS.forEach(code => {
+        it(`shows the '${code}' reason as the badge title and inline`, () => {
+            const fixture = render(ViewFile.Status.HELD, {stagedReason: code});
+            const el: HTMLElement = fixture.nativeElement;
+            const label = Localization.Held.label(code);
+            expect(el.querySelector(".status-badge")!.getAttribute("title")).toBe(label);
+            expect(el.querySelector(".held-reason")!.textContent!.trim()).toBe(label);
+        });
+    });
+
+    it("shows the staged size after the reason", () => {
+        const fixture = render(ViewFile.Status.HELD, {stagedReason: "collision", stagedSize: 1514000000});
+        const el: HTMLElement = fixture.nativeElement;
+        const staged = el.querySelector(".staged-size")!;
+        expect(staged.textContent!.trim()).toBe("Staged 1.41 GB");
+        expect(staged.previousElementSibling!.classList.contains("file-meta-dot")).toBe(true);
+    });
+
+    it("shows no staged segment when nothing is staged", () => {
+        for (const size of [null, 0]) {
+            const fixture = render(ViewFile.Status.HELD, {stagedReason: "unverified", stagedSize: size});
+            expect(fixture.nativeElement.querySelector(".staged-size")).toBeNull();
+        }
+    });
+
+    it("orders the meta line path, size, reason, staged size", () => {
+        const fixture = render(ViewFile.Status.HELD, {stagedReason: "source_gone", stagedSize: 4000});
+        const meta: HTMLElement = fixture.nativeElement.querySelector(".file-meta");
+        const classes = Array.from(meta.children).map(c => c.className);
+        expect(classes).toEqual(["file-path", "file-meta-dot", "", "file-meta-dot", "held-reason",
+            "file-meta-dot", "staged-size"]);
+    });
+
+    it("shows no progress bar, speed or ETA, never Done", () => {
+        const fixture = render(ViewFile.Status.HELD, {stagedReason: "collision", percentDownloaded: 100});
+        const el: HTMLElement = fixture.nativeElement;
+        const progress = el.querySelector(".cell-progress")!;
+        expect(progress.querySelector(".progress-track")).toBeNull();
+        expect(progress.querySelector("span.text-muted-soft")).not.toBeNull();
+        expect(el.querySelector(".cell-speed")!.textContent!.trim()).toBe("-");
+        expect(el.querySelector(".cell-eta")!.textContent!.trim()).toBe("-");
+        expect(el.querySelector(".cell-eta")!.textContent).not.toContain("Done");
+    });
+
+    it("labels the host for assistive technology", () => {
+        const fixture = render(ViewFile.Status.HELD, {stagedReason: "collision"});
+        expect(fixture.nativeElement.getAttribute("aria-label")).toBe("Pack, held");
+    });
+
+    it("renders Failed and Pending rows with staged data exactly as without", () => {
+        for (const status of [ViewFile.Status.STOPPED, ViewFile.Status.DEFAULT]) {
+            const opts = {localSize: 2000, percentDownloaded: 40};
+            const plain = render(status, opts).nativeElement.innerHTML;
+            const staged = render(status, {...opts, stagedSize: 2000, hasStagedCopy: true}).nativeElement.innerHTML;
+            expect(staged).toBe(plain);
+        }
+    });
+});
+
+// Sizes and speed are shown with three significant digits (13.3 GB, not 10 GB).
+describe("TransferRowComponent sizes and speed (production template)", () => {
+    function render(status: ViewFile.Status, opts: Partial<ViewFile> = {}): ComponentFixture<TransferRowComponent> {
+        const fixture = TestBed.createComponent(TransferRowComponent);
+        fixture.componentInstance.file = new ViewFile({
+            name: "Pack",
+            fullPath: "/Pack",
+            status,
+            remoteSize: 5000,
+            localSize: 5000,
+            percentDownloaded: 100,
+            downloadingSpeed: 0,
+            eta: 0,
+            ...opts
+        });
+        fixture.detectChanges();
+        return fixture;
+    }
+
+    beforeEach(async () => {
+        await TestBed.configureTestingModule({
+            imports: [TransferRowComponent]
+        }).compileComponents();
+    });
+
+    it("shows the size with three significant digits in the Size cell and in the meta line", () => {
+        const fixture = render(ViewFile.Status.DEFAULT, {remoteSize: 14231064617});
+        const el: HTMLElement = fixture.nativeElement;
+        expect(el.querySelector("td.cell-size")!.textContent!.trim()).toBe("13.3 GB");
+        expect(el.querySelector(".file-meta")!.textContent).toContain("13.3 GB");
+    });
+
+    it("shows the downloaded size and the speed with three significant digits", () => {
+        const fixture = render(ViewFile.Status.DOWNLOADING, {
+            localSize: 548405248,
+            percentDownloaded: 4,
+            downloadingSpeed: 5000
+        });
+        const el: HTMLElement = fixture.nativeElement;
+        expect(el.querySelector(".progress-labels span")!.textContent!.trim()).toBe("523 MB");
+        expect(el.querySelector(".speed-value")!.textContent!.trim()).toBe("4.88 KB/s");
     });
 });

@@ -18,6 +18,9 @@ Lftp.__run_command over a scripted pexpect process: malformed text, or a
 scripted pexpect timeout. None is never injected at the LftpManager.
 """
 import logging
+import os
+import shutil
+import tempfile
 import threading
 import unittest
 from datetime import datetime
@@ -121,6 +124,12 @@ def _make_lftp_with_scripted_process(script: list, sent_commands: Optional[List[
     return lftp
 
 
+# The downloads folder of the real LftpManager built below, and the staging
+# folder an accepted queue hands to lftp: <downloads>/.seedsyncarr-transferring/<record id>.
+_LFTP_LOCAL_PATH = "/tmp/t/local"
+_STAGING_TARGET = os.path.join(_LFTP_LOCAL_PATH, ".seedsyncarr-transferring", "0123456789abcdef0123456789abcdef")
+
+
 def _make_real_lftp_manager(script: list, sent_commands: Optional[List[str]] = None) -> LftpManager:
     """Build a real LftpManager around a real Lftp over the scripted process."""
     real_lftp = _make_lftp_with_scripted_process(script, sent_commands)
@@ -132,7 +141,7 @@ def _make_real_lftp_manager(script: list, sent_commands: Optional[List[str]] = N
     context.config.lftp.remote_password = "testpass"  # Test-only credential, mocked process
     context.config.lftp.use_ssh_key = False
     context.config.lftp.remote_path = "/tmp/t/remote"
-    context.config.lftp.local_path = "/tmp/t/local"
+    context.config.lftp.local_path = _LFTP_LOCAL_PATH
     context.config.lftp.num_max_parallel_downloads = 2
     context.config.lftp.num_max_parallel_files_per_download = 3
     context.config.lftp.num_max_connections_per_root_file = 4
@@ -212,9 +221,10 @@ class TestStatusUnavailableKeepsTransferProtection(unittest.TestCase):
         self.controller.evaluate_completion = MagicMock(side_effect=lambda c: {n: Verdict.proven() for n in c})
 
         def _queue_command(cmd):
-            # What CommandProcessor._handle_queue does for an accepted QUEUE
+            # What CommandProcessor._handle_queue does for an accepted QUEUE:
+            # lftp writes into the release's own staging folder
             if cmd.action == Controller.Command.Action.QUEUE:
-                self.real_lftp_manager.queue(cmd.filename, False)
+                self.real_lftp_manager.queue(cmd.filename, False, _STAGING_TARGET)
 
         self.controller.queue_command = MagicMock(side_effect=_queue_command)
         self.controller.is_file_stopped.side_effect = lambda name: False
@@ -443,11 +453,19 @@ class TestSameCycleCommandOrderingProtectsSubmittedTransfers(unittest.TestCase):
         # so these tests exercise command ordering only.
         mock_context.config.sonarr.enabled = False
         mock_context.config.radarr.enabled = False
+        # A real downloads folder, so the startup safe-move check passes and a
+        # queue is claimed and staged; the rows added below have nothing on
+        # disk, so no destination collision refuses it.
+        downloads_dir = tempfile.mkdtemp(prefix="same-cycle-downloads-")
+        self.addCleanup(shutil.rmtree, downloads_dir, True)
+        mock_context.config.lftp.local_path = downloads_dir
         self.persist = ControllerPersist(max_tracked_files=100)
         self.controller = Controller(
             context=mock_context,
             persist=self.persist,
             webhook_manager=MagicMock(process=MagicMock(return_value=[])),
+            persist_callback=MagicMock(),
+            strict_persist_callback=MagicMock(),
         )
 
         self.controller._Controller__started = True

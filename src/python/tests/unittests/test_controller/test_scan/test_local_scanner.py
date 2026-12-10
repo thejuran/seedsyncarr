@@ -138,13 +138,25 @@ class TestLocalScannerExcludesExtractStaging(unittest.TestCase):
         self.assertEqual(["Release.2026"], [f.name for f in files])
         self.assertEqual(16, files[0].size)
 
+    def test_transfer_staging_dir_is_not_modelled(self):
+        # Staged transfer data must never be modelled as a local file: it is
+        # not Downloaded, not importable and not prunable until published.
+        self._touch(Constants.TRANSFER_STAGING_DIR_NAME, "0123456789abcdef0123456789abcdef",
+                    "Pack", "e1.mkv", size=4096)
+        self._touch("Other.mkv")
+
+        scanner = LocalScanner(local_path=self.temp_dir, use_temp_file=False)
+        files, _, _ = scanner.scan()
+
+        self.assertEqual(["Other.mkv"], [f.name for f in files])
+
     @patch("controller.scan.local_scanner.SystemScanner")
     def test_exclude_prefix_is_wired_from_constants(self, mock_scanner_cls):
         LocalScanner(local_path="/mock/local/path", use_temp_file=True)
 
-        mock_scanner_cls.return_value.add_exclude_prefix.assert_called_once_with(
-            Constants.EXTRACT_STAGING_DIR_NAME
-        )
+        add_exclude_prefix = mock_scanner_cls.return_value.add_exclude_prefix
+        add_exclude_prefix.assert_any_call(Constants.EXTRACT_STAGING_DIR_NAME)
+        add_exclude_prefix.assert_any_call(Constants.TRANSFER_STAGING_DIR_NAME)
 
 
 if __name__ == "__main__":

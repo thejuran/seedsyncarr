@@ -221,6 +221,47 @@ class TestStatus(unittest.TestCase):
         status.storage.remote_used = 2
         listener.notify.assert_called_once_with()
 
+    def test_safe_publish_available_default_true(self):
+        status = Status()
+        self.assertIs(True, status.controller.safe_publish_available)
+
+    def test_safe_publish_available_notifies_listeners(self):
+        listener = DummyStatusListener()
+        listener.notify = MagicMock()
+        status = Status()
+        status.add_listener(listener)
+        status.controller.safe_publish_available = False
+        listener.notify.assert_called_once_with()
+        self.assertIs(False, status.controller.safe_publish_available)
+        copy = status.copy()
+        self.assertIs(False, copy.controller.safe_publish_available)
+
+    def test_staging_available_default_true(self):
+        status = Status()
+        self.assertIs(True, status.controller.staging_available)
+
+    def test_staging_available_notifies_listeners(self):
+        listener = DummyStatusListener()
+        listener.notify = MagicMock()
+        status = Status()
+        status.add_listener(listener)
+        status.controller.staging_available = False
+        listener.notify.assert_called_once_with()
+        self.assertIs(False, status.controller.staging_available)
+        copy = status.copy()
+        self.assertIs(False, copy.controller.staging_available)
+
+    def test_controller_command_action_values(self):
+        from controller import Controller
+        action = Controller.Command.Action
+        self.assertEqual(0, action.QUEUE.value)
+        self.assertEqual(1, action.STOP.value)
+        self.assertEqual(2, action.EXTRACT.value)
+        self.assertEqual(3, action.DELETE_LOCAL.value)
+        self.assertEqual(4, action.DELETE_REMOTE.value)
+        self.assertEqual(5, action.DELETE_STAGED.value)
+        self.assertEqual(6, action.DISMISS_NOTICE.value)
+
     def test_storage_cannot_replace_component(self):
         status = Status()
         new_storage = Status.StorageStatus()

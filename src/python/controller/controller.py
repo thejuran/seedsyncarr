@@ -1,8 +1,9 @@
 from abc import ABC, abstractmethod
 import collections
+import os
 import threading
 import time
-from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
 from threading import Lock
 from queue import Queue
 from enum import Enum
@@ -14,8 +15,10 @@ from .command_processor import CommandProcessor
 from .root_reservation import RootReservations
 from .arr_queue import ArrQueueClient
 from .completion_gate import CompletionGate, Verdict
+from .transfer_ownership import TRANSIENT_REASONS, TransferOwnership
 from .auto_delete_manager import AutoDeleteManager
 from .model_pipeline import ModelPipeline
+from .staged_publish import StagedPublisher
 from .webhook_manager import WebhookManager
 from .extract import ExtractStatusResult, ExtractCompletedResult
 from .model_builder import ModelBuilder
@@ -29,12 +32,40 @@ from .webhook_manager import _format_capped
 
 # Upper bound on consecutive re-arms of one root's auto-delete Timer after a
 # retriable skip (root or a child still mid-lifecycle, pack not fully imported
-# yet). At the default 300 s delay this waits ~2 h for an extraction or the
+# yet). At the default 60 s delay this waits ~24 min for an extraction or the
 # rest of a pack's imports before giving up with a WARNING. Terminal skips
 # never re-arm. Incident 2026-09-16: the Timer fired once while the root was
 # EXTRACTING, was skipped, and nothing ever re-armed it -- a 77 GB local copy
 # was stranded for good.
 _AUTO_DELETE_MAX_REARMS = 24
+
+# Bound on the roots kept for rescheduling after their re-arm budget ran out
+# while an extraction that can write into their folder held them back; beyond
+# it a root is given up as before.
+_AUTO_DELETE_MAX_EXTRACTION_WAITERS = 1000
+
+# The text the extraction guard of the auto-delete Timer reports; nothing
+# compares against it.
+_AUTO_DELETE_REASON_EXTRACTION = "extraction submitted or in progress"
+
+# One-time notice on the first start after upgrading a state file that
+# predates ownership records (D-08/D-09). The same text is in the CHANGELOG.
+_PRUNING_UPGRADE_NOTICE = (
+    "Pruning safety upgrade: existing files without a SeedSyncarr ownership record will no longer be automatically deleted"
+    ", including partial downloads started before this upgrade."
+    " Review and clean up these files manually when appropriate."
+    " New transfers recorded by SeedSyncarr remain eligible for pruning after import."
+)
+
+# D-45: logged with the D-09 notice above on the same first start after an
+# upgrade of existing state; the D-09 wording is the owner's and must not
+# change.
+_STAGING_UPGRADE_NOTICE = (
+    "Transfer staging upgrade: downloads are now written to a hidden staging folder and moved into the downloads"
+    " folder when complete. Finish active transfers before upgrading. A partial download left in the downloads"
+    " folder by an earlier version is not resumed, adopted or deleted: inspect it, move it aside or delete it, then"
+    " queue the download again."
+)
 
 # Human-readable deferral reasons for AutoDeleteManager's retriable skip codes
 # (its own log line already carries the child name / missing basenames).
@@ -103,6 +134,8 @@ class Controller:
             EXTRACT = 2
             DELETE_LOCAL = 3
             DELETE_REMOTE = 4
+            DELETE_STAGED = 5  # delete an item's staged copy
+            DISMISS_NOTICE = 6  # dismiss an unverified-ownership notice
 
         class Origin(Enum):
             """Who requested the command. AUTO commands re-check the
@@ -137,7 +170,8 @@ class Controller:
 
         def __init__(self, action: Action, filename: str,
                      origin: "Controller.Command.Origin" = None,
-                     release_unverified: bool = False):
+                     release_unverified: bool = False,
+                     quiet: bool = False):
             self.action = action
             self.filename = filename
             self.origin = origin if origin is not None else Controller.Command.Origin.USER
@@ -146,6 +180,16 @@ class Controller:
             # persisted, so the approval is never remembered (D-08). Honored
             # for USER queue commands only.
             self.release_unverified = bool(release_unverified)
+            # Set by AutoQueue on a repeat of an automatic extraction that was
+            # refused. The controller then logs the receipt and a refusal of
+            # this command at DEBUG, so a retry that stays refused does not
+            # fill the log. It changes log levels only.
+            self.quiet = bool(quiet)
+            # Set by the command processor when it refuses the command for a
+            # reason the UI must tell apart (see command_processor
+            # REFUSAL_KINDS). Never persisted; read by the web handler after
+            # the callbacks fired.
+            self.refusal_kind = None
             self.callbacks = []
 
         def add_callback(self, callback: ICallback):
@@ -155,7 +199,8 @@ class Controller:
                  context: Context,
                  persist: ControllerPersist,
                  webhook_manager: WebhookManager,
-                 persist_callback: Optional[Callable[[], None]] = None):
+                 persist_callback: Optional[Callable[[], None]] = None,
+                 strict_persist_callback: Optional[Callable[[], None]] = None):
         self.__context = context
         self.__persist = persist
         self.__webhook_manager = webhook_manager
@@ -163,6 +208,10 @@ class Controller:
         # early import credit so a crash before the periodic save cannot lose
         # it. Invoked on the controller thread with no controller lock held.
         self.__persist_callback = persist_callback
+        # Writes the controller persist with a required sync of the state
+        # folder. Only the ownership object calls it, for the two saves that
+        # gate a publication; without it nothing is ever published.
+        self.__strict_persist_callback = strict_persist_callback
         # Pending webhook import notices keyed (root_name, matched_name);
         # controller thread only.
         self.__pending_child_notices: "collections.OrderedDict[Tuple[str, str], _PendingNotice]" = \
@@ -174,9 +223,29 @@ class Controller:
         # Monotonic time of the last cycle that saw the root DOWNLOADING or
         # QUEUED with a remote copy; controller thread only.
         self.__last_transferring_at: Dict[str, float] = {}
+        # Monotonic time of the latest fresh ownership claim per root; passed
+        # to the webhook pass so import events queued before the claim are
+        # rejected, and bounded by the model there.
+        self.__fresh_claim_at: Dict[str, float] = {}
         self.logger = context.logger.getChild("Controller")
         # Set logger for persist to enable eviction logging
         self.__persist.set_base_logger(self.logger)
+        # The saved state file now carries the ownership section, which is the
+        # marker (D-08); if this save fails the notice may appear once more on
+        # the next start, which is harmless. A fresh install and a state file
+        # reset after corruption never set the flag: the notice describes an
+        # upgrade of existing state, and a reset is announced by the existing
+        # corruption log and backup.
+        if self.__persist.legacy_upgrade:
+            self.logger.warning(_PRUNING_UPGRADE_NOTICE)
+            self.logger.warning(_STAGING_UPGRADE_NOTICE)
+            self.__persist.legacy_upgrade = False
+            if self.__persist_callback is not None:
+                try:
+                    self.__persist_callback()
+                except Exception as e:
+                    self.logger.warning(
+                        "Saving the pruning-upgrade marker failed: {}".format(type(e).__name__))
 
         # The command queue
         self.__command_queue = Queue()
@@ -273,6 +342,21 @@ class Controller:
         # Consecutive deferrals per root (see __defer_auto_delete); guarded by
         # __auto_delete_lock like the Timer dict it shadows.
         self.__auto_delete_rearms: Dict[str, int] = {}
+        # Roots whose re-arm budget ran out while an extraction that can
+        # write into their folder was open (or held them back earlier in that
+        # budget), each with its auto-delete epoch at that moment; re-armed
+        # by __resume_extraction_blocked_auto_deletes once no open extraction
+        # marks them. Guarded by __auto_delete_lock; in memory only (no
+        # extraction survives a restart, and after a restart the next import
+        # arms the root as it always has).
+        self.__auto_delete_extraction_waiters: Dict[str, int] = {}
+        # Roots that an open extraction held back at a deferral of the
+        # current re-arm budget (seen by the Timer's guards or in the request
+        # table when the deferral was recorded). Guarded by
+        # __auto_delete_lock; always a subset of the keys of
+        # __auto_delete_rearms and emptied for a root wherever its counter
+        # is, so it is bounded by that table and never outlives the budget.
+        self.__auto_delete_extraction_seen: Set[str] = set()
         # Per-root auto-delete epoch, guarded by __auto_delete_lock. Every
         # Timer is stamped with the epoch current when it was armed; a USER
         # requeue or a lifecycle reset bumps it (see _cancel_auto_delete), so
@@ -294,7 +378,52 @@ class Controller:
         # Per-root reservation shared by queue submission (CommandProcessor) and
         # both deletion paths (auto-delete Timer, manual Delete Local) so a
         # deletion and a submission for the same root can never overlap.
+        # Ownership collaborator (D-05 style): constructed once here and
+        # injected; the same instance goes to CommandProcessor now and to the
+        # model pipeline and the auto-delete path. It is the only writer of
+        # ownership records.
+        self.__ownership = TransferOwnership(
+            context=self.__context,
+            persist=self.__persist,
+            logger=self.logger,
+            persist_callback=self.__persist_callback,
+            strict_persist_callback=self.__strict_persist_callback,
+        )
         self.__root_reservations = RootReservations()
+        # Publishes finished staged transfers into the downloads folder
+        # (D-05: constructed here so tests can patch it in this module).
+        self.__publisher = StagedPublisher(
+            context=self.__context,
+            ownership=self.__ownership,
+            persist=self.__persist,
+            root_reservations=self.__root_reservations,
+            logger=self.logger,
+        )
+        # Before any command: check that the downloads folder's filesystem
+        # can move without replacing (only when the folder is there; safe
+        # publication is never assumed, so without it the status stays
+        # unknown, nothing is owed and nothing is scheduled, and a check can
+        # run on demand (a Queue, or a finished transfer ready to be moved)
+        # or at the next start if the folder is there then), then resolve
+        # publications a crash interrupted and retire incomplete records from
+        # before transfer staging (with or without the downloads folder).
+        # Recovery saves its own changes.
+        recovered: List[str] = []
+        try:
+            downloads = self.__ownership.downloads_dir()
+            if isinstance(downloads, str) and os.path.isdir(downloads):
+                self.__publisher.probe()
+            else:
+                self.logger.info(
+                    "The safe-move check of the downloads folder was not run because the folder is missing or "
+                    "is not a folder; new transfers do not start until a check passes. A check can run when a "
+                    "transfer is queued, when a finished transfer is ready to be moved, and at the next start "
+                    "if the folder is there then; no check is scheduled on a timer")
+            recovered = self.__publisher.recover_at_startup()
+        except Exception:
+            self.logger.exception("Startup check of staged transfers failed")
+            self.__ownership.set_safe_publish_available(False)
+        self.__context.status.controller.safe_publish_available = self.__ownership.safe_publish_available
         self.__command_processor = CommandProcessor(
             lftp_manager=self.__lftp_manager,
             file_op_manager=self.__file_op_manager,
@@ -302,6 +431,8 @@ class Controller:
             logger=self.logger,
             root_reservations=self.__root_reservations,
             completion_gate=self.__completion_gate,
+            ownership=self.__ownership,
+            publisher=self.__publisher,
         )
 
         # Auto-delete BFS+coverage collaborator — receives already-constructed instances
@@ -333,7 +464,20 @@ class Controller:
             logger=self.logger,
             completion_gate=self.__completion_gate,
             on_lifecycle_reset=self._on_root_lifecycle_reset,
+            ownership=self.__ownership,
+            publisher=self.__publisher,
+            root_reservations=self.__root_reservations,
         )
+        # A publication completed by startup recovery is as fresh as one
+        # made in a cycle: its record must not be retired before the first
+        # downloads scan of this run lists the copy.
+        for name in recovered:
+            record = self.__persist.ownership_get(name) if self.__ownership.is_complete(name) else None
+            if record is not None:
+                self.__model_pipeline.note_published(name, record["is_dir"])
+        # An actual submission to lftp restarts the wait for scans that
+        # started after the transfer ended before its record can be sealed.
+        self.__command_processor.set_transfer_submitted_listener(self.__model_pipeline.note_transfer_submitted)
 
         self.__started = False
 
@@ -397,8 +541,17 @@ class Controller:
             raise ControllerError("Cannot process, controller is not started")
         self.__propagate_exceptions()
         self.__file_op_manager.cleanup_completed_processes()
+        # Finished deletions have just released their reservations;
+        # extractions that were held back because they can write into other
+        # release folders are sent now if nothing is reserved.
+        self.__file_op_manager.submit_parked_extractions(self.__root_reservations.any_held)
         self.__process_commands()
         self.__update_model()
+        # The model update is where finished extraction requests are closed
+        # (results applied in the pipeline, closed numbers read in
+        # _update_active_file_tracking), so this is the first point at which
+        # a parked root can be free.
+        self.__resume_extraction_blocked_auto_deletes()
         # Periodically log memory statistics
         self.__memory_monitor.log_stats_if_due()
         # Process webhook imports
@@ -426,6 +579,8 @@ class Controller:
                     self.logger.debug("Canceled pending auto-delete for '{}'".format(sanitize_log_value(file_name)))
                 self.__pending_auto_deletes.clear()
                 self.__auto_delete_rearms.clear()
+                self.__auto_delete_extraction_seen.clear()
+                self.__auto_delete_extraction_waiters.clear()
 
             # Each cleanup runs independently: a failure in one (e.g. lftp's
             # graceful exit failing on an unsynchronized command stream) must
@@ -458,6 +613,37 @@ class Controller:
         :return: True if the file is in the stopped files set
         """
         return filename in self.__persist.stopped_file_names
+
+    def is_staging_unavailable(self) -> bool:
+        """
+        Check whether new transfers must not start because the staging folder is missing.
+
+        Owner decision D-55: True while at least one transfer is recorded in
+        the staging folder (phase transferring or publishing) and that folder
+        is missing from an existing downloads folder, as with an unmounted or
+        locked share. The AutoQueue uses it to send nothing while the staging
+        folder is unavailable.
+
+        :return: True exactly when the D-55 condition holds
+        """
+        return self.__ownership.staging_unavailable() is True
+
+    def is_staged_listing_fresh(self, filename: str) -> bool:
+        """
+        Check whether the staged listing is fresh enough to queue a transfer recorded in staging.
+
+        Review WR-01: a transfer recorded in the staging folder is resumed or
+        queued again only on a staged scan that is newer than the last
+        outage of the staging folder and the last lftp job of that name, and
+        that could read its staging folder. The AutoQueue uses it to wait for
+        such a scan, so a finished release waiting to be moved is never
+        submitted to lftp again on a missing, old or incomplete listing.
+
+        :param filename: Name of the file to check
+        :return: True when the name has no transfer recorded in staging, or
+                 when the staged listing qualifies for it
+        """
+        return self.__model_pipeline.staged_listing_fresh(filename)
 
     def is_file_downloaded(self, filename: str) -> bool:
         """
@@ -596,9 +782,20 @@ class Controller:
             extract_statuses: Current extract statuses, or None.
         """
         if lftp_statuses is not None:
-            self.__active_downloading_file_names = [
-                s.name for s in lftp_statuses if s.state == LftpJobStatus.State.RUNNING
-            ]
+            # A running transfer with a staging record is followed inside its
+            # staging folder, as a (name, record id) pair; everything else,
+            # extractions included, is followed in the downloads folder.
+            staged = self.__ownership.staged_view()
+            entries: List = []
+            for s in lftp_statuses:
+                if s.state != LftpJobStatus.State.RUNNING:
+                    continue
+                record = staged.get(s.name)
+                if record is not None and record.phase == "transferring":
+                    entries.append((s.name, record.id))
+                else:
+                    entries.append(s.name)
+            self.__active_downloading_file_names = entries
 
         # Update the file operation manager's tracking of active extractions
         self.__file_op_manager.update_active_extracting_files(extract_statuses)
@@ -633,9 +830,14 @@ class Controller:
         """Forwarding wrapper — logic lives in ModelPipeline.apply_model_diff (D-06/109-03)."""
         return self.__model_pipeline.apply_model_diff(diffs)
 
-    def _build_and_apply_model(self, latest_remote_scan: Optional[ScannerResult]) -> None:
+    def _build_and_apply_model(self,
+                               latest_remote_scan: Optional[ScannerResult],
+                               latest_local_scan: Optional[ScannerResult] = None,
+                               lftp_statuses: Optional[List[LftpJobStatus]] = None,
+                               latest_active_scan: Optional[ScannerResult] = None) -> None:
         """Forwarding wrapper — logic lives in ModelPipeline.build_and_apply_model (D-06/109-03)."""
-        return self.__model_pipeline.build_and_apply_model(latest_remote_scan)
+        return self.__model_pipeline.build_and_apply_model(
+            latest_remote_scan, latest_local_scan, lftp_statuses, latest_active_scan)
 
     @staticmethod
     def _should_update_capacity(old: Optional[int], new: Optional[int]) -> bool:
@@ -714,6 +916,21 @@ class Controller:
 
         # Retained coordinator stage: calls Controller._should_update_capacity (circular-import guard)
         self._update_controller_status(latest_remote_scan, latest_local_scan)
+
+        # True only after a support check passed (D-50); written every cycle,
+        # next to the scan status, because a failed move or a later re-check
+        # can change it. A check that was postponed while the staging folder
+        # was missing is repeated here once the folder is back, so the status
+        # clears without a Queue (D-75).
+        self.__publisher.recheck_postponed()
+        self.__context.status.controller.safe_publish_available = self.__ownership.safe_publish_available
+
+        # The D-55 pause: False while a transfer is recorded in staging and the
+        # staging folder is missing from the downloads folder. Written every
+        # cycle like the line above, because the folder can go away and come
+        # back at any time; the check reads the disk only while a transfer is
+        # recorded in staging.
+        self.__context.status.controller.staging_available = not self.is_staging_unavailable()
 
     def __check_webhook_imports(self):
         """
@@ -794,6 +1011,9 @@ class Controller:
             model_names_now = set(self.__model.get_file_names())
             for stale_root in set(self.__last_transferring_at) - model_names_now:
                 del self.__last_transferring_at[stale_root]
+            # The fresh-claim times are bounded the same way.
+            for stale_root in set(self.__fresh_claim_at) - model_names_now:
+                del self.__fresh_claim_at[stale_root]
 
         # Revalidate every pending notice against the CURRENT lookup before it
         # can reach either acceptance path below. A replayed notice must pass
@@ -804,8 +1024,14 @@ class Controller:
             if self._revalidate_pending_notice(notice, name_to_paths, now) is not None:
                 self.__pending_child_notices.pop(key, None)
 
-        # Process outside lock -- webhook_manager only touches its own thread-safe Queue
-        fresh = self.__webhook_manager.process(name_to_paths)
+        # Process outside lock -- webhook_manager only touches its own thread-safe Queue.
+        # Commands run before this pass in process(), so an import queued
+        # before a re-grab command would otherwise be credited to the new
+        # transfer (D-16). The stored time is the moment the claim was
+        # created (claim() reads it, not a clock read after the command), so
+        # an import that arrives during the lftp submission is newer than it
+        # and passes.
+        fresh = self.__webhook_manager.process(name_to_paths, not_before=dict(self.__fresh_claim_at))
 
         # Pending notices first, then fresh events; one entry per
         # (root, matched) key. Value = the resolved model path, or None when
@@ -841,11 +1067,17 @@ class Controller:
                         root_file = self.__model.get_file(root_name)
                     except ModelError:
                         root_file = None
+                    # A staged or unverified item is not downloaded whatever
+                    # its sizes say: a staged size is not a copy in the
+                    # downloads folder, and an unverified copy was not
+                    # confirmed as SeedSyncarr's. Committing it here would
+                    # stop auto-queue from resuming the genuine partial.
                     has_evidence = (
                         root_file is not None and
                         root_file.remote_size is not None and
                         root_file.local_size is not None and
-                        root_file.local_size >= root_file.remote_size
+                        root_file.local_size >= root_file.remote_size and
+                        self.__ownership.phase(root_name) not in ("transferring", "publishing", "unverified")
                     )
                     if not has_evidence:
                         # The root may still be transferring (incident
@@ -1032,8 +1264,17 @@ class Controller:
         # Only roots that passed the evidence gate are scheduled; the set
         # also de-duplicates roots (two child webhooks in one cycle would
         # otherwise re-arm the same root's timer -- benign but wasteful).
+        # An import alone never arms deletion (PRUNE-03): the root must also
+        # have SeedSyncarr's own ownership record (PRUNE-02, PRUNE-04). The
+        # evidence gate and the import-evidence commit above only record
+        # imports and feed the downloaded list; they never write ownership.
+        # The content check runs when the Timer fires.
         if accepted_roots and self.__context.config.autodelete.enabled:
             for root_name in accepted_roots:
+                reason = self.__ownership.record_reason(root_name)
+                if reason is not None:
+                    self.__ownership.log_skip(root_name, reason)
+                    continue
                 self.__schedule_auto_delete(root_name)
 
     @staticmethod
@@ -1191,6 +1432,9 @@ class Controller:
             if timer is not None:
                 timer.cancel()
             self.__auto_delete_rearms.pop(root_name, None)
+            self.__auto_delete_extraction_seen.discard(root_name)
+            # The lifecycle a parked attempt belonged to is over.
+            self.__auto_delete_extraction_waiters.pop(root_name, None)
         if timer is not None:
             self.logger.info(
                 "Cancelled pending auto-delete of '{}': {}".format(
@@ -1244,6 +1488,9 @@ class Controller:
         """
         with self.__auto_delete_lock:
             self.__auto_delete_rearms.pop(file_name, None)
+            self.__auto_delete_extraction_seen.discard(file_name)
+            # A fresh arm from a new import supersedes a parked attempt.
+            self.__auto_delete_extraction_waiters.pop(file_name, None)
             delay = self.__arm_auto_delete_timer(file_name)
             self.logger.info(
                 "Scheduled auto-delete of '{}' in {} seconds".format(sanitize_log_value(file_name), delay)
@@ -1267,24 +1514,57 @@ class Controller:
         timer.start()
         return delay
 
-    def __defer_auto_delete(self, file_name: str, reason: str, epoch: Optional[int] = None):
+    def __defer_auto_delete(self, file_name: str, reason: str, epoch: Optional[int] = None,
+                            extraction_seen: bool = False):
         """Re-arm the auto-delete Timer after a retriable skip.
 
-        Bounded by _AUTO_DELETE_MAX_REARMS consecutive deferrals per root; on
-        exhaustion logs one WARNING and drops the root (a later webhook import
-        arms it afresh). Called OUTSIDE __model_lock, same pattern as the
-        webhook path. Runs under __auto_delete_lock so it is ordered against
-        exit(): once the shutdown event is set no new Timer is ever armed
-        (BUG-03 criterion #1 holds for re-armed timers too).
+        Bounded by _AUTO_DELETE_MAX_REARMS consecutive deferrals per root. On
+        exhaustion the root is dropped with one WARNING (a later webhook
+        import arms it afresh), unless an extraction that can write into its
+        folder is open at that moment (its own or another root's), whatever
+        reason the last deferral gave, or such an extraction held the root
+        back at an earlier deferral of this budget. Then it is parked in
+        __auto_delete_extraction_waiters and rescheduled once no open
+        extraction marks it, because an extraction or a backlog of them can
+        legitimately outlast the budget and the arm-on-commit loop never arms
+        an already imported root again.
+
+        extraction_seen is the Timer guards' own reading that an open
+        extraction held this firing back; it is passed because the request
+        can close between that reading and the re-read below.
+
+        Called OUTSIDE __model_lock, same pattern as the webhook path. Runs
+        under __auto_delete_lock so it is ordered against exit(): once the
+        shutdown event is set no new Timer is ever armed (BUG-03 criterion #1
+        holds for re-armed timers too).
         """
+        # The manager's request table says whether an extraction that can
+        # write into this root's folder is open; it takes only its own leaf
+        # lock. `is True` so a bare mock never counts as an open extraction.
+        extraction_open = self.__file_op_manager.is_extraction_pending(file_name) is True
         with self.__auto_delete_lock:
             if self.__shutdown_event.is_set():
                 return
             if self.__auto_delete_stale(file_name, epoch):
                 return  # lifecycle cancelled while this Timer ran: never re-arm
+            if extraction_open or extraction_seen is True:
+                self.__auto_delete_extraction_seen.add(file_name)
             attempt = self.__auto_delete_rearms.get(file_name, 0) + 1
             if attempt > _AUTO_DELETE_MAX_REARMS:
                 self.__auto_delete_rearms.pop(file_name, None)
+                seen = file_name in self.__auto_delete_extraction_seen
+                self.__auto_delete_extraction_seen.discard(file_name)
+                blocked = extraction_open or seen
+                waiters = self.__auto_delete_extraction_waiters
+                if blocked and (file_name in waiters or len(waiters) < _AUTO_DELETE_MAX_EXTRACTION_WAITERS):
+                    waiters[file_name] = self.__auto_delete_epochs[file_name]
+                    self.logger.info(
+                        "Auto-delete of '{}' paused after {} deferrals: {}; "
+                        "it will be rescheduled when the extraction ends".format(
+                            sanitize_log_value(file_name), _AUTO_DELETE_MAX_REARMS, reason
+                        )
+                    )
+                    return
                 self.logger.warning(
                     "Auto-delete given up for '{}' after {} deferrals; last reason: {}. "
                     "Local copy left in place".format(
@@ -1317,6 +1597,62 @@ class Controller:
         """
         with self.__auto_delete_lock:
             self.__auto_delete_rearms.pop(file_name, None)
+            self.__auto_delete_extraction_seen.discard(file_name)
+
+    def __resume_extraction_blocked_auto_deletes(self) -> None:
+        """Re-arm parked roots that no open extraction marks any more.
+
+        Controller thread, called with no lock held. This arms an ordinary
+        Timer and decides nothing about deletion. When it fires after the
+        safety delay, __execute_auto_delete runs every gate again from the
+        top: feature enabled, epoch, reservation, the item still in the
+        model, the ownership record, dry-run, the state guard, the
+        submitted-unobserved guard, the extraction guard, the pack and
+        import-coverage guard, and the ownership content check. A
+        root that became ineligible while it was parked is skipped or deferred
+        there exactly as if a new import had armed it. No import webhook is
+        needed and none is simulated: the import this root already has is
+        still on record, which is checked here before re-arming.
+
+        Lock order is kept: __model_lock and __auto_delete_lock are taken one
+        after the other, never nested here, and no reservation is taken.
+        """
+        with self.__auto_delete_lock:
+            if self.__shutdown_event.is_set() or not self.__auto_delete_extraction_waiters:
+                return
+            parked = list(self.__auto_delete_extraction_waiters.items())
+        for name, epoch in parked:
+            if self.__file_op_manager.is_extraction_pending(name) is not False:
+                continue  # still blocked: stays parked
+            with self.__model_lock:
+                still_imported = name in self.__persist.imported_file_names
+            with self.__auto_delete_lock:
+                if self.__shutdown_event.is_set():
+                    return
+                if self.__auto_delete_extraction_waiters.get(name) != epoch:
+                    continue  # removed or replaced meanwhile
+                del self.__auto_delete_extraction_waiters[name]
+                if epoch != self.__auto_delete_epochs[name]:
+                    why = "its auto-delete lifecycle was cancelled"
+                elif not still_imported:
+                    why = "it is no longer recorded as imported"
+                elif name in self.__pending_auto_deletes:
+                    why = "a newer auto-delete is already scheduled"
+                else:
+                    why = None
+                if why is None:
+                    self.__auto_delete_rearms.pop(name, None)
+                    self.__auto_delete_extraction_seen.discard(name)
+                    delay = self.__arm_auto_delete_timer(name)
+            if why is not None:
+                self.logger.debug("Parked auto-delete of '{}' dropped: {}".format(
+                    sanitize_log_value(name), why
+                ))
+            else:
+                self.logger.info(
+                    "Auto-delete of '{}' rescheduled in {} seconds: "
+                    "the extraction that held it back has ended".format(sanitize_log_value(name), delay)
+                )
 
     def __execute_auto_delete(self, file_name: str, epoch: Optional[int] = None):
         """Execute auto-delete of local file (called by Timer after delay).
@@ -1330,11 +1666,14 @@ class Controller:
         the `file` reference is safe to use after releasing the lock.
 
         Skip semantics: a skip for a retriable reason (root or a child still
-        mid-lifecycle, pack not fully imported yet) re-arms the Timer through
-        __defer_auto_delete, bounded by _AUTO_DELETE_MAX_REARMS. Terminal skips
-        (feature disabled, dry-run, file gone from the model, no download
-        evidence, BFS node limit, duplicate video basenames) never re-arm and
-        clear the deferral counter.
+        mid-lifecycle, pack not fully imported yet, extraction pending,
+        completion not verified yet, folder briefly unreadable) re-arms the
+        Timer through __defer_auto_delete, bounded by _AUTO_DELETE_MAX_REARMS.
+        Terminal skips (feature disabled, dry-run, file gone from the model,
+        no ownership record, content not owned or changed since the
+        transfer, BFS node limit, duplicate video basenames) never re-arm and
+        clear the deferral counter. Dry-run is evaluated after the record
+        gate and always runs the content check before it reports.
 
         epoch is the root's auto-delete epoch when the Timer was armed; a
         Timer whose lifecycle was cancelled (_cancel_auto_delete) is a no-op.
@@ -1355,14 +1694,6 @@ class Controller:
         if not self.__context.config.autodelete.enabled:
             self.logger.info(
                 "Auto-delete skipped for '{}': feature was disabled".format(sanitize_log_value(file_name))
-            )
-            self.__clear_auto_delete_rearms(file_name)
-            return
-
-        # Check dry-run mode
-        if self.__context.config.autodelete.dry_run:
-            self.logger.info(
-                "DRY-RUN: Would delete local file '{}'".format(sanitize_log_value(file_name))
             )
             self.__clear_auto_delete_rearms(file_name)
             return
@@ -1395,6 +1726,9 @@ class Controller:
             # Set to a human-readable reason when the delete must be retried later;
             # the re-arm itself happens after __model_lock is released.
             defer_reason = None
+            # True when an open extraction held this firing back, as the
+            # guards saw it (passed on to __defer_auto_delete, D-25).
+            extraction_seen = False
             with self.__model_lock:
                 try:
                     file = self.__model.get_file(file_name)
@@ -1405,17 +1739,36 @@ class Controller:
                     self.__clear_auto_delete_rearms(file_name)
                     return
 
-                # Evidence gate: refuse to delete anything SeedSyncarr never
-                # downloaded. Membership in downloaded_file_names is the required
-                # evidence — without it a webhook child-match under a foreign
-                # directory (incident 2026-08-21: 'iplayer') would arm deletion of
-                # data this app does not own.
-                if file_name not in self.__persist.downloaded_file_names:
-                    self.logger.warning(
-                        "Auto-delete refused for '{}': not downloaded by SeedSyncarr".format(
-                            sanitize_log_value(file_name)
+                # Record gate: deletion needs SeedSyncarr's own ownership
+                # record, created only when a transfer starts into an empty
+                # destination. Membership in the downloaded list is not
+                # evidence of a transfer (it is also filled by name/size
+                # matching and by import webhooks) and is no longer consulted
+                # here (PRUNE-04). Terminal: logged once per reason, the import
+                # credits are kept.
+                reason = self.__ownership.record_reason(file_name)
+                if reason is not None:
+                    self.__ownership.log_skip(file_name, reason)
+                    self.__clear_auto_delete_rearms(file_name)
+                    return
+
+                # Dry-run: a final answer for this firing that never defers on
+                # lifecycle state, coverage or a transient ownership reason,
+                # and that reports ownership truthfully. The content check
+                # therefore always runs, whatever the state, so dry-run never
+                # says "would delete" for an item the ownership rule would
+                # refuse. Because this sits below the reservation, a dry-run
+                # firing is deferred like a real one while another operation
+                # holds the item: the content check must not read a folder a
+                # queue submission or a deletion is working on.
+                if self.__context.config.autodelete.dry_run:
+                    content = self.__ownership.content_reason(file_name)
+                    if content is not None:
+                        self.__ownership.log_skip(file_name, content)
+                    else:
+                        self.logger.info(
+                            "DRY-RUN: Would delete local file '{}'".format(sanitize_log_value(file_name))
                         )
-                    )
                     self.__clear_auto_delete_rearms(file_name)
                     return
 
@@ -1428,6 +1781,10 @@ class Controller:
                 # the root was EXTRACTING; the one-shot skip stranded the copy).
                 if file.state not in deletable_states:
                     defer_reason = "file is in state {}".format(str(file.state))
+                    # The root's own extraction is running and its request is
+                    # open: this deferral was held back by an extraction.
+                    extraction_seen = file.state == ModelFile.State.EXTRACTING and \
+                        self.__file_op_manager.is_extraction_pending(file_name) is True
 
                 # Submitted-but-unobserved guard (DEL-01): lftp accepted a
                 # QUEUE for this root but no successful status has observed
@@ -1440,6 +1797,25 @@ class Controller:
                 # a submitted directory root defers without walking children.
                 elif file_name in self.__lftp_manager.submitted_unobserved_file_names():
                     defer_reason = "transfer submitted, awaiting lftp status"
+
+                # Extraction guard: the model shows EXTRACTING only after a
+                # status from the extract process has been built into it, and
+                # stops showing it before the outputs are on record. The
+                # manager's request table is the synchronous evidence, filled
+                # inside a root reservation when an EXTRACT is accepted and
+                # cleared only when the request's outcome has been applied, so
+                # pruning is kept away from every folder an open extraction is
+                # set up to write to, and this method never judges a folder
+                # whose extraction outputs are still on their way to the
+                # ownership record. The mark is true for every item while an
+                # extraction that can publish outside its own folder is open.
+                # What a symbolic link swapped in during an extraction, or
+                # mounts invisible on the configured paths, can still do is the
+                # accepted remainder T-131-84 (D-26). Retriable through
+                # __defer_auto_delete like the guard above it.
+                elif self.__file_op_manager.is_extraction_pending(file_name):
+                    defer_reason = _AUTO_DELETE_REASON_EXTRACTION
+                    extraction_seen = True
 
                 # Pack guard + coverage-basename collection: delegated to AutoDeleteManager.
                 # run_bfs_and_coverage performs BFS over descendants in a single pass:
@@ -1464,6 +1840,38 @@ class Controller:
                             self.__clear_auto_delete_rearms(file_name)
                             return
                         defer_reason = _AUTO_DELETE_DEFER_REASONS.get(reason, reason)
+
+                # Content gate: every file on disk under the root must be one
+                # SeedSyncarr transferred or extracted, unchanged since. It
+                # runs after the retriable guards on purpose, so a release
+                # that is still extracting defers instead of being skipped for
+                # outputs not on record yet. A reason that can clear by itself
+                # (completion not verified yet, folder briefly unreadable)
+                # defers within the bounded re-arm budget; giving up at once
+                # would strand SeedSyncarr's own transfer until another import
+                # arrives. Every other reason is a terminal skip that
+                # deliberately leaves imported_children alone: an ownership
+                # skip is not a reason to discard import credits.
+                # The check reads the disk under the root reservation, which
+                # excludes SeedSyncarr's own writers (lftp through the
+                # reservation and the submitted-unobserved guard, the
+                # extractor through the extraction-pending guard above, for
+                # every folder it is set up to write to; the remainder is
+                # T-131-84, D-26), immediately before the decision is
+                # committed. A writer outside SeedSyncarr is not excluded and
+                # the time until the deletion child removes the folder is not
+                # bounded; that is an accepted, documented residual. The check
+                # only compares: what is deleted is still local_path/root
+                # through delete_local, never a path built from the record.
+                if defer_reason is None:
+                    content = self.__ownership.content_reason(file_name)
+                    if content is not None:
+                        if content in TRANSIENT_REASONS:
+                            defer_reason = "ownership not verifiable yet: " + content
+                        else:
+                            self.__ownership.log_skip(file_name, content)
+                            self.__clear_auto_delete_rearms(file_name)
+                            return
 
                 # Final commit: serialize BOTH against exit()'s shutdown signal AND the
                 # webhook path's add_imported_child. Lock order is __model_lock THEN
@@ -1492,11 +1900,12 @@ class Controller:
                         self.__persist.imported_children.pop(file_name, None)
                         # Success: forget any deferrals from earlier firings.
                         self.__auto_delete_rearms.pop(file_name, None)
+                        self.__auto_delete_extraction_seen.discard(file_name)
 
             if defer_reason is not None:
                 # Retriable skip: re-arm OUTSIDE __model_lock (Timer operations only,
                 # same pattern as the webhook path) so a later firing can retry.
-                self.__defer_auto_delete(file_name, defer_reason, epoch)
+                self.__defer_auto_delete(file_name, defer_reason, epoch, extraction_seen=extraction_seen)
                 return
 
             # delete_local is safe outside lock -- it spawns a subprocess; holding
@@ -1508,6 +1917,11 @@ class Controller:
             handed_off = True
             self.__file_op_manager.delete_local(file, reservation=reservation)
             self.logger.info("Auto-deleted local file '{}'".format(sanitize_log_value(file_name)))
+            # D-14: the pruned item's record is retired. Not saved here (this
+            # is the Timer thread); the periodic save covers it, and a record
+            # left over by a stop before that save is revoked by the next
+            # local scan (D-18) or replaced by the next fresh claim.
+            self.__ownership.retire(file_name, "pruned")
         finally:
             if not handed_off:
                 reservation.release()
@@ -1516,13 +1930,15 @@ class Controller:
         def _notify_failure(_command: Controller.Command, _msg: str, _code: int = 400):
             # Sanitize _msg for log output only — _msg is built from command.filename
             # (user-supplied via URL path / bulk JSON) and could otherwise forge log entries.
-            self.logger.warning("Command failed. {}".format(sanitize_log_value(_msg)))
+            _log = self.logger.debug if getattr(_command, "quiet", False) is True else self.logger.warning
+            _log("Command failed. {}".format(sanitize_log_value(_msg)))
             for _callback in _command.callbacks:
                 _callback.on_failure(_msg, _code)
 
         while not self.__command_queue.empty():
             command = self.__command_queue.get()
-            self.logger.info("Received command {} for file {}".format(str(command.action), sanitize_log_value(command.filename)))
+            log = self.logger.debug if getattr(command, "quiet", False) is True else self.logger.info
+            log("Received command {} for file {}".format(str(command.action), sanitize_log_value(command.filename)))
             with self.__model_lock:
                 try:
                     file = self.__model.get_file(command.filename)
@@ -1534,6 +1950,15 @@ class Controller:
             # delete_local (DELETE_LOCAL/DELETE_REMOTE) spawns a subprocess; it MUST run
             # outside the lock to avoid starving model updates.
             success, error_msg, error_code = self.__command_processor.handle(file, command)
+            # claim() read the clock when it created the claim, before the save
+            # and before lftp.queue. A time taken here, after handle() has
+            # returned, would be later than a legitimate import that arrived
+            # while a small transfer was being submitted, and that import would
+            # be discarded as belonging to the previous transfer. A withdrawn
+            # claim is not in the result (rollback_claim removed it).
+            fresh = self.__ownership.pop_fresh_claims()
+            for claimed_name, claimed_at in fresh.items():
+                self.__fresh_claim_at[claimed_name] = claimed_at
 
             if not success:
                 _notify_failure(command, error_msg, error_code)
@@ -1545,14 +1970,19 @@ class Controller:
             # outlive that reset, or a scan-lag notice could credit the
             # replacement copy without a new import webhook. Same thread, and
             # __check_webhook_imports runs later in this process() call, so
-            # nothing can replay a notice in between. AUTO queues (resume or
-            # retry of the same attempt) keep their notices.
-            if command.action == Controller.Command.Action.QUEUE and \
-                    (getattr(command, "origin", None) is None or command.origin.name != 'AUTO'):
-                self._discard_pending_notices(command.filename, "user requeue")
-                # The previous lifecycle's auto-delete Timer must not fire
-                # against the re-queued copy (its tracking was just cleared).
-                self._cancel_auto_delete(command.filename, "user requeue")
+            # nothing can replay a notice in between. A fresh ownership claim
+            # means the destination was empty, so it is a new transfer
+            # lifecycle whatever the origin; a resumed AUTO queue (resume or
+            # retry of the same attempt) keeps its notices.
+            if command.action == Controller.Command.Action.QUEUE:
+                if getattr(command, "origin", None) is None or command.origin.name != 'AUTO':
+                    self._discard_pending_notices(command.filename, "user requeue")
+                    # The previous lifecycle's auto-delete Timer must not fire
+                    # against the re-queued copy (its tracking was just cleared).
+                    self._cancel_auto_delete(command.filename, "user requeue")
+                elif command.filename in fresh:
+                    self._discard_pending_notices(command.filename, "new transfer claimed")
+                    self._cancel_auto_delete(command.filename, "new transfer claimed")
 
             # A stopped transfer or a deleted local copy ends the attempt, so
             # a notice kept for it must not be credited later (122-13,

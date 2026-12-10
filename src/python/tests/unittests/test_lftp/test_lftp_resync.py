@@ -157,7 +157,7 @@ class TestLftpResync(unittest.TestCase):
         self.assertEqual(0, lftp._Lftp__consecutive_status_errors)
 
         with self.assertRaises(LftpError) as ctx:
-            lftp.queue("x", False)
+            lftp.queue("x", False, "/local")
         self.assertIn("not synchronized", str(ctx.exception))
         # No queue command reached lftp while the stream was unsynchronized.
         self.assertFalse(any(s.startswith("queue ") for s in stream.sent))

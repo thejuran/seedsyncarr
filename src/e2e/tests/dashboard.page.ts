@@ -66,7 +66,9 @@ export class DashboardPage extends App {
         return this.page.locator('app-bulk-actions-bar .bulk-actions-bar');
     }
 
-    getActionButton(name: 'Queue' | 'Stop' | 'Extract' | 'Delete Local' | 'Delete Remote'): Locator {
+    getActionButton(
+        name: 'Queue' | 'Stop' | 'Extract' | 'Dismiss notice' | 'Delete Local' | 'Delete staged copy' | 'Delete Remote'
+    ): Locator {
         return this.page.locator('app-bulk-actions-bar').getByRole('button', { name, exact: true });
     }
 
@@ -74,7 +76,9 @@ export class DashboardPage extends App {
         return this.page.locator('.segment-filters button.btn-segment').getByText(name, { exact: true });
     }
 
-    getSubButton(name: 'Pending' | 'Syncing' | 'Queued' | 'Extracting' | 'Downloaded' | 'Extracted' | 'Failed' | 'Deleted'): Locator {
+    getSubButton(
+        name: 'Pending' | 'Syncing' | 'Queued' | 'Extracting' | 'Downloaded' | 'Extracted' | 'Failed' | 'Deleted' | 'Held'
+    ): Locator {
         return this.page.locator('.segment-filters button.btn-sub').getByText(name, { exact: true });
     }
 

@@ -672,6 +672,68 @@ describe("Testing model file service", () => {
         httpMock.expectOne(r => r.url === "/server/command/delete_local/%252Ftest%252Fleadingslash" && r.method === "DELETE").flush("done");
     }));
 
+    it("should send a doubly encoded DELETE on delete staged command", fakeAsync(() => {
+        modelFileService.notifyConnected();
+
+        let modelFile = new ModelFile({
+            name: "Pack",
+            state: ModelFile.State.HELD,
+            children: Immutable.Set<ModelFile>()
+        });
+        let count = 0;
+        modelFileService.deleteStaged(modelFile).subscribe({
+            next: reaction => {
+                expect(reaction.success).toBe(true);
+                count++;
+            }
+        });
+        httpMock.expectOne(r => r.url === "/server/command/delete_staged/Pack" && r.method === "DELETE").flush("done");
+        tick();
+        expect(count).toBe(1);
+
+        modelFile = new ModelFile({
+            name: "a/b 100%",
+            state: ModelFile.State.HELD,
+            children: Immutable.Set<ModelFile>()
+        });
+        modelFileService.deleteStaged(modelFile).subscribe(DoNothing);
+        httpMock.expectOne(
+            r => r.url === "/server/command/delete_staged/a%252Fb%2520100%2525" && r.method === "DELETE"
+        ).flush("done");
+        httpMock.verify();
+    }));
+
+    it("should send a doubly encoded POST on dismiss notice command", fakeAsync(() => {
+        modelFileService.notifyConnected();
+
+        let modelFile = new ModelFile({
+            name: "Pack",
+            state: ModelFile.State.HELD,
+            children: Immutable.Set<ModelFile>()
+        });
+        let count = 0;
+        modelFileService.dismissNotice(modelFile).subscribe({
+            next: reaction => {
+                expect(reaction.success).toBe(true);
+                count++;
+            }
+        });
+        httpMock.expectOne(r => r.url === "/server/command/dismiss_notice/Pack" && r.method === "POST").flush("done");
+        tick();
+        expect(count).toBe(1);
+
+        modelFile = new ModelFile({
+            name: "a/b 100%",
+            state: ModelFile.State.HELD,
+            children: Immutable.Set<ModelFile>()
+        });
+        modelFileService.dismissNotice(modelFile).subscribe(DoNothing);
+        httpMock.expectOne(
+            r => r.url === "/server/command/dismiss_notice/a%252Fb%2520100%2525" && r.method === "POST"
+        ).flush("done");
+        httpMock.verify();
+    }));
+
     it("should send a DELETE on delete remote command", fakeAsync(() => {
         // Connect the service
         modelFileService.notifyConnected();

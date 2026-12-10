@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from controller.webhook_manager import WebhookManager
 
@@ -273,3 +273,63 @@ class TestWebhookManager(unittest.TestCase):
         self.assertNotIn("\n", logged_msg)
         self.assertNotIn("\r", logged_msg)
         self.assertIn("Root\\r\\nX", logged_msg)
+
+    # --- Arrival time and the current claim (D-16) ---
+
+    def _stale_info_calls(self):
+        return [
+            c for c in self.manager.logger.info.call_args_list
+            if "received before the current transfer" in c[0][0]
+        ]
+
+    def test_not_before_event_received_before_claim_is_ignored(self):
+        with patch("controller.webhook_manager.time.monotonic", side_effect=[100.0]):
+            self.manager.enqueue_import("Sonarr", "File.A", "eventType=Download")
+        result = self.manager.process(self.name_to_paths, not_before={"File.A": 200.0})
+        self.assertEqual([], result)
+        calls = self._stale_info_calls()
+        self.assertEqual(1, len(calls))
+        self.assertIn("'File.A'", calls[0][0][0])
+        self.assertIn("eventType=Download", calls[0][0][0])
+
+    def test_not_before_event_at_claim_time_is_ignored(self):
+        with patch("controller.webhook_manager.time.monotonic", side_effect=[200.0]):
+            self.manager.enqueue_import("Sonarr", "File.A")
+        self.assertEqual([], self.manager.process(self.name_to_paths, not_before={"File.A": 200.0}))
+
+    def test_not_before_event_received_after_claim_is_returned(self):
+        with patch("controller.webhook_manager.time.monotonic", side_effect=[300.0]):
+            self.manager.enqueue_import("Sonarr", "File.A")
+        result = self.manager.process(self.name_to_paths, not_before={"File.A": 200.0})
+        self.assertEqual([("File.A", "File.A")], result)
+        self.assertEqual([], self._stale_info_calls())
+
+    def test_not_before_root_without_entry_unaffected(self):
+        with patch("controller.webhook_manager.time.monotonic", side_effect=[100.0]):
+            self.manager.enqueue_import("Sonarr", "File.A")
+        result = self.manager.process(self.name_to_paths, not_before={"File.B": 500.0})
+        self.assertEqual([("File.A", "File.A")], result)
+        self.assertEqual([], self._stale_info_calls())
+
+    def test_not_before_applies_to_child_matches_by_root(self):
+        lookup = _lookup(("ep1.mkv", "Pack/ep1.mkv", "Pack"))
+        with patch("controller.webhook_manager.time.monotonic", side_effect=[100.0]):
+            self.manager.enqueue_import("Sonarr", "ep1.mkv")
+        self.assertEqual([], self.manager.process(lookup, not_before={"Pack": 200.0}))
+        self.assertEqual(1, len(self._stale_info_calls()))
+
+    def test_not_before_sanitizes_names_in_log(self):
+        lookup = {"file.a\r\nx": {"Root\r\nX": "Root\r\nX"}}
+        with patch("controller.webhook_manager.time.monotonic", side_effect=[100.0]):
+            self.manager.enqueue_import("Sonarr", "File.A\r\nX", "p\nq")
+        self.manager.process(lookup, not_before={"Root\r\nX": 200.0})
+        calls = self._stale_info_calls()
+        self.assertEqual(1, len(calls))
+        self.assertNotIn("\n", calls[0][0][0])
+        self.assertNotIn("\r", calls[0][0][0])
+
+    def test_not_before_omitted_behaves_as_before(self):
+        with patch("controller.webhook_manager.time.monotonic", side_effect=[100.0]):
+            self.manager.enqueue_import("Sonarr", "File.A")
+        self.assertEqual([("File.A", "File.A")], self.manager.process(self.name_to_paths))
+        self.assertEqual([], self._stale_info_calls())

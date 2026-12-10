@@ -37,11 +37,12 @@ class TestLftp(unittest.TestCase):
     def setUp(self):
         os.mkdir(os.path.join(TestLftp.temp_dir, "remote"))
         os.mkdir(os.path.join(TestLftp.temp_dir, "local"))
+        self.local_dir = os.path.join(TestLftp.temp_dir, "local")
 
         # Note: seedsyncarrtest account must be set up. See DeveloperReadme.md for details
         self.lftp = Lftp(address="localhost", port=22, user="seedsyncarrtest", password=None)
         self.lftp.set_base_remote_dir_path(os.path.join(TestLftp.temp_dir, "remote"))
-        self.lftp.set_base_local_dir_path(os.path.join(TestLftp.temp_dir, "local"))
+        self.lftp.set_base_local_dir_path(self.local_dir)
         logger = logging.getLogger()
         logger.setLevel(logging.DEBUG)
         self._test_handler = logging.StreamHandler(sys.stdout)
@@ -87,10 +88,10 @@ class TestLftp(unittest.TestCase):
         self.my_touch(100, "c'c'c'c", "c'''c.txt")
         self.my_touch(200, "d'''d.txt")
 
-        self.lftp.queue("aaa'aaa", True)
-        self.lftp.queue("b''b''b.txt", False)
-        self.lftp.queue("c'c'c'c", True)
-        self.lftp.queue("d'''d.txt", False)
+        self.lftp.queue("aaa'aaa", True, self.local_dir)
+        self.lftp.queue("b''b''b.txt", False, self.local_dir)
+        self.lftp.queue("c'c'c'c", True, self.local_dir)
+        self.lftp.queue("d'''d.txt", False, self.local_dir)
 
         # Wait until all downloads are done
         while self.lftp.status():
@@ -111,10 +112,10 @@ class TestLftp(unittest.TestCase):
         self.my_touch(100, "c\"c\"c\"c", "c\"\"\"c.txt")
         self.my_touch(200, "d\"\"\"d.txt")
 
-        self.lftp.queue("aaa\"aaa", True)
-        self.lftp.queue("b\"\"b\"\"b.txt", False)
-        self.lftp.queue("c\"c\"c\"c", True)
-        self.lftp.queue("d\"\"\"d.txt", False)
+        self.lftp.queue("aaa\"aaa", True, self.local_dir)
+        self.lftp.queue("b\"\"b\"\"b.txt", False, self.local_dir)
+        self.lftp.queue("c\"c\"c\"c", True, self.local_dir)
+        self.lftp.queue("d\"\"\"d.txt", False, self.local_dir)
 
         # Wait until all downloads are done
         while self.lftp.status():
@@ -135,10 +136,10 @@ class TestLftp(unittest.TestCase):
         self.my_touch(100, "'c\" c \" 'c' \"c\"", "c' \" ' \" ' \"c.txt")
         self.my_touch(200, "d\" ' \" ' \"d.txt")
 
-        self.lftp.queue("a' aa\"aaa", True)
-        self.lftp.queue("\"b ' \"b\" ' \"b.txt", False)
-        self.lftp.queue("'c\" c \" 'c' \"c\"", True)
-        self.lftp.queue("d\" ' \" ' \"d.txt", False)
+        self.lftp.queue("a' aa\"aaa", True, self.local_dir)
+        self.lftp.queue("\"b ' \"b\" ' \"b.txt", False, self.local_dir)
+        self.lftp.queue("'c\" c \" 'c' \"c\"", True, self.local_dir)
+        self.lftp.queue("d\" ' \" ' \"d.txt", False, self.local_dir)
 
         # Wait until all downloads are done
         while self.lftp.status():
@@ -159,10 +160,10 @@ class TestLftp(unittest.TestCase):
         self.my_touch(100, "c -o c", "c -o c.txt")
         self.my_touch(200, "d -o d.txt")
 
-        self.lftp.queue("a -o a", True)
-        self.lftp.queue("b -o b.txt", False)
-        self.lftp.queue("c -o c", True)
-        self.lftp.queue("d -o d.txt", False)
+        self.lftp.queue("a -o a", True, self.local_dir)
+        self.lftp.queue("b -o b.txt", False, self.local_dir)
+        self.lftp.queue("c -o c", True, self.local_dir)
+        self.lftp.queue("d -o d.txt", False, self.local_dir)
 
         # Wait until all downloads are done
         while self.lftp.status():

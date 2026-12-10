@@ -1,6 +1,7 @@
 import logging
 from abc import ABC, abstractmethod
 import multiprocessing
+import time
 from datetime import datetime
 from typing import List, Optional, Tuple
 import queue
@@ -45,13 +46,18 @@ class ScannerResult:
                  failed: bool = False,
                  error_message: Optional[str] = None,
                  total_bytes: Optional[int] = None,
-                 used_bytes: Optional[int] = None):
+                 used_bytes: Optional[int] = None,
+                 monotonic_start: Optional[float] = None):
         self.timestamp = timestamp
         self.files = files
         self.failed = failed
         self.error_message = error_message
         self.total_bytes = total_bytes
         self.used_bytes = used_bytes
+        # time.monotonic() at the scan's start, read in the scanner process.
+        # One system-wide clock per boot, so it can be compared with readings
+        # of the controller process; None when the result carries none.
+        self.monotonic_start = monotonic_start
 
 class ScannerProcess(AppProcess):
     """
@@ -84,6 +90,7 @@ class ScannerProcess(AppProcess):
     @overrides(AppProcess)
     def run_loop(self):
         timestamp_start = datetime.now()
+        monotonic_start = time.monotonic()
         if self.verbose:
             self.logger.debug("Running a scan")
         try:
@@ -91,7 +98,8 @@ class ScannerProcess(AppProcess):
             result = ScannerResult(timestamp=timestamp_start,
                                    files=files,
                                    total_bytes=total_bytes,
-                                   used_bytes=used_bytes)
+                                   used_bytes=used_bytes,
+                                   monotonic_start=monotonic_start)
         except ScannerError as e:
             # Non-recoverable errors continue up as a fatal error
             if not e.recoverable:
@@ -99,7 +107,8 @@ class ScannerProcess(AppProcess):
             result = ScannerResult(timestamp=timestamp_start,
                                    files=[],
                                    failed=True,
-                                   error_message=str(e))
+                                   error_message=str(e),
+                                   monotonic_start=monotonic_start)
         self.__queue.put(result)
         delta_in_s = (datetime.now() - timestamp_start).total_seconds()
         delta_in_ms = int(delta_in_s * 1000)

@@ -13,6 +13,8 @@ class SerializeStatusJson:
     __KEY_CONTROLLER_LATEST_REMOTE_SCAN_TIME = "latest_remote_scan_time"
     __KEY_CONTROLLER_LATEST_REMOTE_SCAN_FAILED = "latest_remote_scan_failed"
     __KEY_CONTROLLER_LATEST_REMOTE_SCAN_ERROR = "latest_remote_scan_error"
+    __KEY_CONTROLLER_SAFE_PUBLISH_AVAILABLE = "safe_publish_available"
+    __KEY_CONTROLLER_STAGING_AVAILABLE = "staging_available"
     __KEY_STORAGE = "storage"
     __KEY_STORAGE_LOCAL_TOTAL = "local_total"
     __KEY_STORAGE_LOCAL_USED = "local_used"
@@ -40,6 +42,10 @@ class SerializeStatusJson:
             status.controller.latest_remote_scan_failed
         json_dict[SerializeStatusJson.__KEY_CONTROLLER][SerializeStatusJson.__KEY_CONTROLLER_LATEST_REMOTE_SCAN_ERROR] = \
             status.controller.latest_remote_scan_error
+        json_dict[SerializeStatusJson.__KEY_CONTROLLER][SerializeStatusJson.__KEY_CONTROLLER_SAFE_PUBLISH_AVAILABLE] = \
+            status.controller.safe_publish_available
+        json_dict[SerializeStatusJson.__KEY_CONTROLLER][SerializeStatusJson.__KEY_CONTROLLER_STAGING_AVAILABLE] = \
+            status.controller.staging_available
 
         json_dict[SerializeStatusJson.__KEY_STORAGE] = dict()
         json_dict[SerializeStatusJson.__KEY_STORAGE][SerializeStatusJson.__KEY_STORAGE_LOCAL_TOTAL] = \

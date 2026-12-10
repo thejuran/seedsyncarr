@@ -419,3 +419,209 @@ BUNDLE_VERSION_ONLY same=19 main=main-PNOY3NS3.js:main-IUJV4FYG.js bytes_changed
 - Open Dependabot PRs: #154, #153, #151, #149, #147, #146, #145. 7 PRs.
 
 Identical to the Plan 01 snapshot. No new alert or PR, so there is no new owner item. The soupsieve alerts close only after the release merges to `main`.
+
+### CI
+
+Branch pushed with `git push -u origin release/1.8.1`. PR [#157](https://github.com/thejuran/seedsyncarr/pull/157) opened into `main` (`gh pr create --base main --head release/1.8.1 --title "Release 1.8.1"`; body = `release-notes.md` with `{{VERSION}}` replaced by `1.8.1`, plus the Claude Code attribution line).
+
+RELEASE_HEAD=37486d57f60ac719341f9d795467d2578aa7ee75
+
+`git rev-parse origin/release/1.8.1` and `gh pr view release/1.8.1 --json headRefOid` both equal `RELEASE_HEAD`. Every result below is for `RELEASE_HEAD`.
+
+- **CI run:** https://github.com/thejuran/seedsyncarr/actions/runs/45065188386 (conclusion `success`; `gh run watch 45065188386 --exit-status` exited 0)
+- **CodeQL run:** https://github.com/thejuran/seedsyncarr/actions/runs/45065184510 (conclusion `success`; `Analyze (actions)`, `Analyze (javascript-typescript)` and `Analyze (python)` all pass)
+
+| Gate job | Conclusion |
+|----------|------------|
+| Release metadata verifier tests | success |
+| Python unit tests | success |
+| Angular unit tests | success |
+| Lint (Python) | success |
+| Verify Python package | success |
+| Lint (Angular) | success |
+| Build Docker Image | success |
+| End-to-end tests on Docker Image (amd64) | success |
+| Verify release metadata | success |
+| Publish Docker Image / Publish to PyPI / Publish Documentation / Publish GitHub Release / Publish Docker Image (:dev) | skipped (PR, not a tag push; expected) |
+
+`gh pr checks 157`: 13 pass, 5 skipping, 0 failing, 0 pending.
+
+Safety: `git ls-remote --heads origin main` = `9d89848c68e670a03c97331eca612f932003c933` (the #156 merge, unchanged); `git tag -l v1.8.1` and `git ls-remote --tags origin v1.8.1` print nothing. Nothing merged, nothing tagged. This commit and the ones after it are planning-only and stay local; Plan 04 carries them to `main` after the merge.
+
+## Owner decision (Plan 130-04 Task 1, 2026-11-22)
+
+Verbatim (2026-11-22): "Approve as drafted"
+
+How it was given: the owner answered a question dialog (AskUserQuestion) put by the
+orchestrator in the owner's own session, presenting the Task 1 packet (readiness, CHANGELOG and
+release notes, D-07 dependency list including the D-03 correction and the three-way exposure
+statement, the minimatch decline, the bundle rule-5 CSP loader-hash exception, the secret-save
+wording question, the sandbox plan with the Radarr key copy-then-remove, wud pause, and
+irreversibility). The 130-04 executor correctly refused to act on a relayed approval
+(T-130-17), so the orchestrator, which received the owner's answer directly, runs Tasks 2 and 3
+itself under this record.
+
+Interpretation: approve publishing 1.8.1 **as drafted**. The secret-save CHANGELOG line is left out
+(the owner chose "as drafted" over "approve + add line"). Authorizes: pause wud, merge PR #157
+keeping history bound to `RELEASE_HEAD`, tag `v1.8.1` (publishes the Docker image as `1.8.1` and
+`latest`, a GitHub release, and PyPI 1.8.1). Production is not changed by this decision. The
+release date in CHANGELOG (2026-11-22) equals today, so no date commit or extra push is needed;
+`RELEASE_HEAD` from Plan 03 stands.
+
+OWNER_DECISION=approve
+
+## Dependabot re-check at tag time (D-07): pre-merge
+
+Observed 2026-11-22T20:40:10Z, before `gh pr merge`:
+
+```
+open alerts: 5
+108 soupsieve medium runtime
+109 soupsieve high runtime
+110 minimatch medium development
+111 soupsieve medium runtime
+112 soupsieve high runtime
+Dependabot PRs (7): #154, #153, #151, #149, #147, #146, #145
+```
+
+Identical to the 130-01 snapshot and the 130-03 pre-push re-check. No alert on a runtime/shipped
+dependency outside what 1.8.1 addresses (soupsieve #108/#109/#111/#112 are fixed by the release;
+#110 left open by owner decision). No stop.
+
+## wud pause (D-18)
+
+Before: `running 2026-11-20T00:27:05.111882591Z`. Trigger variable names only:
+WUD_TRIGGER_DOCKERCOMPOSE_LOCAL_DRYRUN, WUD_TRIGGER_DOCKERCOMPOSE_LOCAL_FILE,
+WUD_TRIGGER_DOCKERCOMPOSE_LOCAL_PRUNE, WUD_TRIGGER_DOCKERCOMPOSE_V5TEST_DRYRUN,
+WUD_TRIGGER_DOCKERCOMPOSE_V5TEST_FILE, WUD_TRIGGER_DOCKERCOMPOSE_V5TEST_PRUNE.
+
+Production fingerprint (read-only, before):
+`34470550b27f231b8acd67543e3336aaa4b3a131e2e099aaeb7408370d0dca39 ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f15865d7d9f68f8d8d42e8daccbe49f6fe888f3b1e3c1fe4fe4879aa7 2026-11-20T00:25:51.31866987Z running`
+
+`docker compose stop wud` -> `Container wud Stopped`; after: `exited 2026-11-22T20:40:34.716633538Z`.
+
+## Merge and tag
+
+Pre-merge re-read (immediately before the merge command):
+`gh pr view 157` -> `OPEN MERGEABLE CLEAN 37486d57f60ac719341f9d795467d2578aa7ee75`;
+`gh pr checks 157` -> 13 pass, 5 skipping (tag-only publish jobs), 0 fail, 0 pending;
+`git rev-parse origin/release/1.8.1` -> `37486d57f60ac719341f9d795467d2578aa7ee75` (= RELEASE_HEAD).
+
+`gh pr merge 157 --merge --match-head-commit 37486d57f60ac719341f9d795467d2578aa7ee75 --subject "Merge 1.8.1 release (#157)"` -> MERGED.
+
+MERGE_SHA=f94fc0a85ca61bd7d2d406db286ed8bcace1aeb8 (from `gh pr view 157 --json mergeCommit`)
+Parents: `9d89848c68e670a03c97331eca612f932003c933 37486d57f60ac719341f9d795467d2578aa7ee75` (two parents; second = RELEASE_HEAD).
+`origin/main` = MERGE_SHA after fetch (ancestor check OK).
+
+## Dependabot re-check after merge
+
+```
+poll 1 2026-11-22T20:41:20Z open=[108 soupsieve medium runtime;109 soupsieve high runtime;110 minimatch medium development;111 soupsieve medium runtime;112 soupsieve high runtime;] soupsieve_open=4
+poll 2 2026-11-22T20:43:21Z open=[110 minimatch medium development;] soupsieve_open=0
+```
+
+Soupsieve alerts #108, #109, #111, #112 closed after GitHub re-scanned main. Remaining open: #110
+minimatch (dev-only; left open by owner decision in 130-02). No new alert. Dependabot PR #151:
+CLOSED by Dependabot itself (main resolves a newer fixed version). #154, #153, #149, #147, #146, #145
+left open as decided.
+
+## Tag
+
+Pre-tag: wud `exited`; production fingerprint unchanged
+(`34470550b27f… ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f… 2026-11-20T00:25:51.31866987Z running`).
+
+TAG_TARGET=f94fc0a85ca61bd7d2d406db286ed8bcace1aeb8 (MERGE_SHA from the PR record, not local main)
+`git tag -a v1.8.1 -m "SeedSyncarr 1.8.1 - Arr key and shutdown fixes" f94fc0a8…`
+`git cat-file -t v1.8.1` -> `tag`; `git rev-parse v1.8.1^{commit}` -> `f94fc0a85ca61bd7d2d406db286ed8bcace1aeb8`
+`git push origin v1.8.1` -> `[new tag] v1.8.1 -> v1.8.1`; remote tag object `d3df04e33dcd00aad5ab11633487c0ea07092173`.
+
+## Tag CI and publish verification (130-04 Task 3)
+
+Tag CI run: https://github.com/thejuran/seedsyncarr/actions/runs/45068049498 (`v1.8.1`, head f94fc0a8), `gh run watch --exit-status` -> 0. Jobs:
+
+```
+success Angular unit tests
+success Lint (Python)
+success Release metadata verifier tests
+success Verify release metadata
+success Verify Python package
+success Lint (Angular)
+success Python unit tests
+success Build Docker Image
+success End-to-end tests on Docker Image (amd64)
+success End-to-end tests on Docker Image (arm64)
+success Publish Docker Image
+success Publish Documentation
+success Publish to PyPI
+skipped Publish Docker Image (:dev)
+success Publish GitHub Release
+```
+
+### GHCR digest
+
+Method A (`docker buildx imagetools inspect ghcr.io/thejuran/seedsyncarr:1.8.1`): index `sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba`; linux/amd64 `sha256:09a218b3d9396ce0e2420f54640c836639ffb7baa8f866f5791c76a83b6d8894`, linux/arm64 `sha256:304e888cfe506b60e265629abb113520d70c10bb3b3e89ab851e451870e2e958`, plus one attestation manifest.
+Method B (anonymous pull token, not recorded; `curl -I` of `/v2/thejuran/seedsyncarr/manifests/1.8.1` with the OCI index Accept header): `docker-content-digest: sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba`. Methods agree.
+
+RELEASE_DIGEST=sha256:0e832764d2652704ce32eac042dc614d4a58c7081d1f56db0ccc99b6fda34cba
+
+`:latest`: index digest `sha256:49275e37b7e35d38c4b85ad2fb730821f6e340382e59fecefa356c0e846ef043` (differs at index level, as in 1.8.0: attestation manifests), but its per-platform manifests are the same `09a218b3…` (amd64) and `304e888c…` (arm64) as `:1.8.1`.
+
+### GitHub release
+
+`v1.8.1 — SeedSyncarr | v1.8.1 | https://github.com/thejuran/seedsyncarr/releases/tag/v1.8.1 | draft=false pre=false`; body contains `blob/v1.8.1/CHANGELOG.md`: true; contains `{{VERSION}}`: false.
+
+### PyPI
+
+Clean venv (`/opt/homebrew/bin/python3.12 -m venv`, scratch dir), `pip install --no-cache-dir seedsyncarr==1.8.1` on first try:
+INSTALL_EXIT=0
+`pip show seedsyncarr` -> `Name: seedsyncarr` / `Version: 1.8.1`
+
+### Published image contents (D-03, D-04, D-05)
+
+`docker run --rm --entrypoint sh ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764… -c 'pip list | grep -iE "soupsieve|beautifulsoup|webtest|paste|pytz"; python3 -c "import soupsieve"'`:
+
+```
+Paste              3.10.1
+pytz               2026.5
+ModuleNotFoundError: No module named 'soupsieve'
+```
+
+Matches what the owner was told.
+
+### Bundle version-only check: published 1.8.1 vs published 1.8.0
+
+OLD = `/app/html` from `ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f…`; NEW = `/app/html` from `ghcr.io/thejuran/seedsyncarr:1.8.1@sha256:0e832764…` (`docker create` + `docker cp`, scratch dir outside the repo). Same fixed pairing script as Plan 03:
+
+```
+manifest old=21 new=21
+SAME=19
+CHANGED=index.html
+OLD_ONLY=main-PNOY3NS3.js
+NEW_ONLY=main-IUJV4FYG.js
+OLD_MAIN=main-PNOY3NS3.js bytes=592784
+NEW_MAIN=main-IUJV4FYG.js bytes=592784
+diff offset=810 old=60 new=61
+cmp normalized main exit=0
+cmp normalized index exit=1
+RULE_FAIL rule5 normalized index differs
+```
+
+Rules 1-4 pass as written (one differing byte, `1.8.0` -> `1.8.1`). Rule 5 fails as written for the same reason as in Plan 03, and is evaluated under the same narrowly scoped exception
+the owner was shown at the 130-04 checkpoint (only the CSP sha256 of the first inline loader
+script may differ, recomputed from both files). Exception checker (inline scripts and CSP hashes
+recomputed from each file; loader equal after name mapping; second inline script identical;
+exactly one CSP hash differs and it is the loader's; full index byte-identical after mapping name
+and that hash back):
+
+```
+RULE5_EXCEPTION ok old_hash=YfYMCWXRDftdQRERu89sZc+aoYHCHgh2z5zmg8GktJc= new_hash=4GfT9xUl0t4kuYbns0ZgR+hF//73QnZXVhi2jZeexK4= cmp_exit=0
+```
+
+The published main file name and loader hash are identical to the Plan 03 local build, so the published UI is what was gated.
+
+BUNDLE_VERSION_ONLY same=19 main=main-PNOY3NS3.js:main-IUJV4FYG.js bytes_changed=1
+
+### NAS after publish
+
+wud `exited`; production fingerprint unchanged
+(`34470550b27f… ghcr.io/thejuran/seedsyncarr:1.8.0@sha256:6e8d453f… 2026-11-20T00:25:51.31866987Z running`).

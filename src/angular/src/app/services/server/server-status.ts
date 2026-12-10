@@ -14,6 +14,8 @@ interface IServerStatus {
         latestRemoteScanTime: Date | null;
         latestRemoteScanFailed: boolean;
         latestRemoteScanError: string;
+        safePublishAvailable: boolean;
+        stagingAvailable: boolean;
     };
 
     storage: {
@@ -32,7 +34,9 @@ const DefaultServerStatus: IServerStatus = {
         latestLocalScanTime: null,
         latestRemoteScanTime: null,
         latestRemoteScanFailed: false,
-        latestRemoteScanError: ""
+        latestRemoteScanError: "",
+        safePublishAvailable: true,
+        stagingAvailable: true
     },
     storage: {
         localTotal: null,
@@ -53,6 +57,8 @@ export class ServerStatus extends ServerStatusRecord implements IServerStatus {
         latestRemoteScanTime: Date | null;
         latestRemoteScanFailed: boolean;
         latestRemoteScanError: string;
+        safePublishAvailable: boolean;
+        stagingAvailable: boolean;
     };
 
     storage!: {
@@ -91,7 +97,11 @@ export namespace ServerStatus {
                 latestLocalScanTime: latestLocalScanTime,
                 latestRemoteScanTime: latestRemoteScanTime,
                 latestRemoteScanFailed: json.controller.latest_remote_scan_failed,
-                latestRemoteScanError: json.controller.latest_remote_scan_error
+                latestRemoteScanError: json.controller.latest_remote_scan_error,
+                // An older server omits the key; treat that as available
+                safePublishAvailable: json.controller.safe_publish_available ?? true,
+                // An older server omits the key; treat that as available
+                stagingAvailable: json.controller.staging_available ?? true
             },
             storage: {
                 localTotal: json.storage?.local_total ?? null,
@@ -118,6 +128,8 @@ export interface ServerStatusJson {
         latest_remote_scan_time: string;
         latest_remote_scan_failed: boolean;
         latest_remote_scan_error: string;
+        safe_publish_available?: boolean;
+        staging_available?: boolean;
     };
 
     storage?: {

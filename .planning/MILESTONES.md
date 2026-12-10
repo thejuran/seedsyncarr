@@ -1,5 +1,22 @@
 # Project Milestones: SeedSync
 
+## v1.8.1 Configuration and Shutdown Correctness (Shipped: 2026-11-29; tag `v1.8.1`; deployed `1.8.1`)
+
+**Phases completed:** 4 phases (127–130), 13 plans, 32 tasks. Requirements 11/11 (DOC-01..04, ARR-01..03, WEB-01/02, REL-07/08). No milestone audit; every phase verified (`passed`). Timeline 2026-11-18 → 2026-11-29, 160 commits, `src/` 16 files +1,702/−43 (v1.8.0..v1.8.1). PRs #155, #156, #157. NAS production runs `:1.8.1@sha256:0e832764…`.
+
+**Key accomplishments:**
+
+- The README links all six repository guides from a Documentation section, says which protections stay off until configured (API auth, webhook verification, encryption at rest), states that Sonarr/Radarr cannot send the webhook signature, warns that port 8800 is published on all interfaces, and conditions every cleanup promise (DOC-01..04).
+- Sonarr/Radarr API keys follow one rule on save, Test Connection and queue checks. A key saved with stray spaces now works for queue checks without resaving, and a missing or invalid key holds the download instead of deciding. Save responses no longer echo any secret setting (ARR-01..03).
+- Each web-service shutdown step runs independently, so one failure no longer skips the rest. Steps that do not apply after a partial startup are skipped quietly, and the thread wait is bounded at 5 s inside the Docker stop grace (WEB-01/02).
+- 1.8.1 rolled in soupsieve 4.1.3 (4 Dependabot alerts closed), was published to GHCR, GitHub and PyPI, passed 9/9 smoke checks on the exact digest (padded keys on Sonarr v4 and Radarr, a real transfer, clean stop/restart) and was deployed to NAS production by that digest with a successful scan and a probe queue check (REL-07/08).
+
+**Known deferred items at close:** the same 3 open verification artifacts from earlier milestones (Phases 119, 123, 124; see STATE.md Deferred Items). Owner-accepted SA-01 (idle paste worker after an in-app restart with a stuck request); SA-02 parked as backlog 999.10. Dependabot #110 (minimatch) declined by the owner; paste, pytz and some dev-only alerts left open with reasons.
+
+**Operator follow-ups carried:** api_token rotation, 1.7.6 credential rotation confirmation, sandbox `sonarr-v5` key rotation, sandbox test-torrent removal.
+
+---
+
 ## v1.8.0 Reliability (Shipped: 2026-10-28; tag `v1.8.0`; deployed `1.8.0`)
 
 **Phases completed:** 6 phases (121–126), 52 plans, 124 tasks. Requirements 13/13 (SEC-02, SAFE-01/02, LOG-01/02, LIFE-01/02, STRM-01/02, LAN-01/02, REL-05/06). No milestone audit; every phase verified, with live sandbox evidence where it applied. Timeline 2026-10-21 → 2026-10-28, 309 commits, `src/` 53 files +5,837/−852. PRs #132, #134, #137, #139, #140, #142, #143. NAS production runs `:1.8.0@sha256:6e8d453f…`.

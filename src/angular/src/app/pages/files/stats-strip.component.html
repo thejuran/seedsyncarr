@@ -90,10 +90,10 @@
       <span class="stat-label">Download Speed</span>
     </div>
     <div class="stat-value-row">
-      <span class="stat-value">{{ stats.totalSpeedBps | fileSize:1:'value' }}</span>
-      <span class="stat-unit">{{ stats.totalSpeedBps | fileSize:1:'unit' }}/s</span>
+      <span class="stat-value">{{ stats.totalSpeedBps | fileSize:3:'value' }}</span>
+      <span class="stat-unit">{{ stats.totalSpeedBps | fileSize:3:'unit' }}/s</span>
     </div>
-    <div class="stat-sub">Peak: {{ stats.peakSpeedBps | fileSize:1 }}/s</div>
+    <div class="stat-sub">Peak: {{ stats.peakSpeedBps | fileSize:3 }}/s</div>
   </div>
 
   <!-- Active Tasks -->

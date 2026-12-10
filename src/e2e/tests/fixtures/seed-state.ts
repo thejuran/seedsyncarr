@@ -34,12 +34,16 @@ const ENDPOINT = {
 // DELETED seeds use local-delete only, so the file still exists remotely with
 // no local content — that state renders the "Skipped (remote)" badge, not the
 // plain "Deleted" badge (which requires the remote copy to be gone too).
+// HELD has no seed: the harness seeds only through lftp and commands and cannot place
+// a file in the container's downloads folder. Held rendering is covered by the Angular
+// unit tests (transfer-row.component.spec.ts, view-file.service.spec.ts).
 const LABEL = {
     DOWNLOADED:  'Synced',
     STOPPED:     'Failed',
     DELETED:     'Skipped (remote)',
     DOWNLOADING: 'Syncing',
     QUEUED:      'Queued',
+    HELD: 'Held',
 } as const;
 
 // Rate limit applied before the STOPPED seed loop to ensure lftp downloads
@@ -61,6 +65,12 @@ async function expectOk(page: Page, url: string, method: 'POST' | 'DELETE' | 'GE
         throw new Error(`Seed call ${method} ${url} failed: ${res.status()} ${await res.text()}`);
     }
 }
+
+// A finished staged transfer is moved into the downloads folder (and shows
+// as Synced) only after a seedbox scan that started after the transfer ended
+// has confirmed it, so reaching DOWNLOADED can take up to one remote scan
+// interval (30s on the harness, seedsyncarr.py) on top of the transfer itself.
+const DOWNLOADED_TIMEOUT = 75_000;
 
 // Row-scoped badge polling. Mirrors dashboard.page.ts:53-58 Locator-chain shape
 // (anchored ^...$ regex to avoid joke/joke.png prefix collisions). Default 30s
@@ -106,7 +116,7 @@ export async function extractFile(page: Page, name: string): Promise<void> {
 export async function seedStatus(page: Page, file: string, target: SeedTarget): Promise<void> {
     if (target === 'DOWNLOADED') {
         await expectOk(page, ENDPOINT.queue(file), 'POST');
-        await waitForBadge(page, file, LABEL.DOWNLOADED);
+        await waitForBadge(page, file, LABEL.DOWNLOADED, DOWNLOADED_TIMEOUT);
         return;
     }
     if (target === 'STOPPED') {
@@ -125,7 +135,7 @@ export async function seedStatus(page: Page, file: string, target: SeedTarget): 
                     return;
                 }
                 if (attempt < MAX_ATTEMPTS) {
-                    await waitForBadge(page, file, LABEL.DOWNLOADED, 30_000);
+                    await waitForBadge(page, file, LABEL.DOWNLOADED, DOWNLOADED_TIMEOUT);
                     await expectOk(page, ENDPOINT.deleteLocal(file), 'DELETE');
                     await waitForBadge(page, file, LABEL.DELETED);
                 }
@@ -147,7 +157,7 @@ export async function seedStatus(page: Page, file: string, target: SeedTarget): 
         // AND state was DEFAULT). Local-delete only — chaining a remote
         // delete purges the row on the next model diff tick.
         await expectOk(page, ENDPOINT.queue(file), 'POST');
-        await waitForBadge(page, file, LABEL.DOWNLOADED);
+        await waitForBadge(page, file, LABEL.DOWNLOADED, DOWNLOADED_TIMEOUT);
         await expectOk(page, ENDPOINT.deleteLocal(file), 'DELETE');
         await waitForBadge(page, file, LABEL.DELETED);
         return;
