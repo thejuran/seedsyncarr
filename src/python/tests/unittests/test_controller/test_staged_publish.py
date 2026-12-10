@@ -4036,3 +4036,193 @@ class TestSupportCheckWhileStagingUnavailable(_PublisherCase):
         self._assert_records(records)
         self.assertEqual([], os.listdir(self.tmp))
         self._remount()
+
+    # A postponed check repeated by the controller cycle (D-75)
+
+    def _recheck(self):
+        """Call the cycle's re-check; an AssertionError, not an AttributeError, while it is absent."""
+        recheck = getattr(self.pub, "recheck_postponed", None)
+        self.assertIsNotNone(recheck)
+        recheck()
+
+    def _clock(self, start=1000.0):
+        """A monotonic clock moved by hand through self.now."""
+        self.now = start
+        clock = patch.object(staged_publish, "_monotonic", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def _postponed(self):
+        """A transfer recorded in staging, the staging root missing, and the first check postponed."""
+        self._seed_file()
+        shutil.rmtree(self._staging_root())
+        self._unknown()
+        self.assertIs(False, self.pub.probe())
+        self.assertEqual("unknown", self.own.safe_publish_status)
+
+    def _root_back(self):
+        os.mkdir(self._staging_root(), 0o700)
+        os.chmod(self._staging_root(), 0o700)
+
+    def test_a_postponed_check_runs_again_by_itself_once_the_staging_folder_is_back(self):
+        """D-75, D-55: no check while the staging folder is away, one check once it is back."""
+        self._postponed()
+        listing = sorted(os.listdir(self.tmp))
+        check = MagicMock(wraps=staged_publish.probe_no_replace)
+        with patch.object(staged_publish, "probe_no_replace", check):
+            self._recheck()
+            self._recheck()
+            self.assertEqual(0, check.call_count)
+            self.assertEqual("unknown", self.own.safe_publish_status)
+            self.assertEqual(listing, sorted(os.listdir(self.tmp)))
+            self._root_back()
+            self._recheck()
+            self.assertEqual(1, check.call_count)
+            self.assertIs(False, check.call_args.kwargs.get("create_root"))
+            self.assertEqual("available", self.own.safe_publish_status)
+            self._recheck()
+            self.assertEqual(1, check.call_count)
+
+    def test_a_check_that_was_never_postponed_is_not_run_again_by_itself(self):
+        """D-75, D-50: a real failure that was never postponed is repeated on demand only."""
+        self._clock()
+        self._unknown()
+        check = MagicMock(return_value=False)
+        with patch.object(staged_publish, "probe_no_replace", check):
+            self._recheck()
+            self.assertEqual(0, check.call_count)
+            self.assertEqual("unknown", self.own.safe_publish_status)
+            self.assertIs(False, self.pub.probe())
+            self.assertEqual("unavailable", self.own.safe_publish_status)
+            self.assertEqual(1, check.call_count)
+            self.now += 31.0
+            self._recheck()
+            self.assertEqual(1, check.call_count)
+            self.assertIs(False, self.pub.ensure_probed())
+            self.assertEqual(2, check.call_count)
+
+    def test_a_postponed_check_that_fails_is_repeated_only_after_the_recheck_interval_until_it_passes(self):
+        """D-75: after a postponement a failing check is repeated every _REPROBE_SECONDS, exactly, until it passes."""
+        self._clock()
+        self._postponed()
+        self._root_back()
+        check = MagicMock(return_value=False)
+        with patch.object(staged_publish, "probe_no_replace", check):
+            self._recheck()
+            self.assertEqual(1, check.call_count)
+            self.assertEqual("unavailable", self.own.safe_publish_status)
+            self.now += 29.0
+            self._recheck()
+            self.assertEqual(1, check.call_count)
+            self.now += 1.0
+            self._recheck()
+            self.assertEqual(2, check.call_count)
+            self.assertEqual("unavailable", self.own.safe_publish_status)
+            check.return_value = True
+            self.now += 29.0
+            self._recheck()
+            self.assertEqual(2, check.call_count)
+            self.now += 1.0
+            self._recheck()
+            self.assertEqual(3, check.call_count)
+            self.assertEqual("available", self.own.safe_publish_status)
+            self.own.set_safe_publish_available(False)
+            self.now += 31.0
+            self._recheck()
+            self.assertEqual(3, check.call_count)
+            self.assertEqual("unavailable", self.own.safe_publish_status)
+
+    def test_a_postponed_check_that_passed_on_a_queue_is_owed_no_more(self):
+        """D-75, D-50: after a pass on demand a later failure is repeated on demand only."""
+        self._clock()
+        self._postponed()
+        self._root_back()
+        self.assertIs(True, self.pub.ensure_probed())
+        self.own.set_safe_publish_available(False)
+        self.now += 31.0
+        check = MagicMock(return_value=True)
+        with patch.object(staged_publish, "probe_no_replace", check):
+            self._recheck()
+        self.assertEqual(0, check.call_count)
+        self.assertEqual("unavailable", self.own.safe_publish_status)
+
+    def test_a_postponement_while_safe_moves_were_available_leaves_nothing_owed(self):
+        """D-75, D-50: a postponement while safe moves are available owes no check to the cycle."""
+        self._clock()
+        self._seed_file()
+        self._unknown()
+        self.assertIs(True, self.pub.probe())
+        shutil.rmtree(self._staging_root())
+        self.assertIs(True, self.pub.probe())
+        self.assertEqual("available", self.own.safe_publish_status)
+        self._root_back()
+        self._recheck()
+        self.own.set_safe_publish_available(False)
+        self.now += 31.0
+        check = MagicMock(return_value=True)
+        with patch.object(staged_publish, "probe_no_replace", check):
+            self._recheck()
+        self.assertEqual(0, check.call_count)
+        self.assertEqual("unavailable", self.own.safe_publish_status)
+
+    def test_a_postponement_after_a_failed_check_waits_out_the_recheck_interval(self):
+        """D-75, D-55: a postponement keeps the time of the last real check, so the repeat waits out its interval."""
+        self._clock()
+        self._postponed()
+        self._root_back()
+        failing = MagicMock(return_value=False)
+        with patch.object(staged_publish, "probe_no_replace", failing):
+            self._recheck()
+            self.assertEqual(1, failing.call_count)
+            self.assertEqual("unavailable", self.own.safe_publish_status)
+        self.assertEqual(1000.0, self.pub._last_probe)
+        shutil.rmtree(self._staging_root())
+        check = MagicMock(wraps=staged_publish.probe_no_replace)
+        with patch.object(staged_publish, "probe_no_replace", check):
+            self.now += 10.0
+            self.assertIs(False, self.pub.probe())
+            self.assertEqual(1, check.call_count)
+            self.assertIs(False, check.call_args.kwargs.get("create_root"))
+            self.assertEqual(1000.0, self.pub._last_probe)
+            self._recheck()
+            self.assertEqual(1, check.call_count)
+            self._root_back()
+            self.now += 10.0
+            self._recheck()
+            self.assertEqual(1, check.call_count)
+            self.assertEqual("unavailable", self.own.safe_publish_status)
+            self.now += 10.0
+            self._recheck()
+            self.assertEqual(2, check.call_count)
+            self.assertIs(False, check.call_args.kwargs.get("create_root"))
+            self.assertEqual("available", self.own.safe_publish_status)
+
+    def test_a_postponed_check_creates_nothing_when_the_staging_folder_goes_away_just_before_it(self):
+        """D-75, D-55: a staging folder lost between the look and the check is not created; the check stays owed."""
+        self._postponed()
+        self._root_back()
+        listing = sorted(n for n in os.listdir(self.tmp) if n != Constants.TRANSFER_STAGING_DIR_NAME)
+        real = self.own.staging_unavailable
+        looks = []
+
+        def vanishing():
+            answer = real()
+            looks.append(answer)
+            shutil.rmtree(self._staging_root())
+            return answer
+        check = MagicMock(wraps=staged_publish.probe_no_replace)
+        with patch.object(staged_publish, "probe_no_replace", check):
+            with patch.object(self.own, "staging_unavailable", vanishing):
+                self._recheck()
+            self.assertEqual([False], looks)
+            self.assertEqual(1, check.call_count)
+            self.assertIs(False, check.call_args.kwargs.get("create_root"))
+            self.assertEqual("unknown", self.own.safe_publish_status)
+            self.assertFalse(os.path.lexists(self._staging_root()))
+            self.assertEqual(listing, sorted(os.listdir(self.tmp)))
+            self._recheck()
+            self.assertEqual(1, check.call_count)
+            self._root_back()
+            self._recheck()
+            self.assertEqual(2, check.call_count)
+            self.assertEqual("available", self.own.safe_publish_status)

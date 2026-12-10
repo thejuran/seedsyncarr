@@ -37,6 +37,7 @@ AutoQueue on that controller.
 """
 
 import contextlib
+import copy
 import os
 import shutil
 from unittest.mock import MagicMock, patch
@@ -45,6 +46,7 @@ from datetime import timedelta
 
 from common import Constants
 from controller import AutoQueue, AutoQueuePersist, Controller
+from controller import staged_publish
 from controller.command_processor import REFUSAL_STAGING_UNAVAILABLE
 from controller.controller_persist import ControllerPersist
 from controller.delete.delete_process import DeleteStagedProcess
@@ -840,6 +842,50 @@ class TestStagingUnavailablePause(_UnmountedFolderHelpers, StagedScenarioBase):
         self._unmount()
         self._cycle()
         self.assertIs(True, self._staging_available())
+
+    def _safe_publish_available(self):
+        return self.mock_context.status.controller.safe_publish_available
+
+    def _safe_move_status_recovers(self, away, back):
+        """A user-stopped transfer in staging, a start with the staging folder away, then the folder back."""
+        self._remote(PARTIAL, 10)
+        self._seed(PARTIAL, is_dir=False)
+        self._stage_partial(PARTIAL, PARTIAL, 4)
+        self.persist.stopped_file_names.add(PARTIAL)
+        self._save_state()
+        record = copy.deepcopy(self._record(PARTIAL))
+        away()
+        self._restart()
+        check = MagicMock(wraps=staged_publish.probe_no_replace)
+        with patch.object(staged_publish, "probe_no_replace", check):
+            for _ in range(3):
+                self._cycle()
+                self.assertIs(False, self._safe_publish_available())
+                self.assertIs(False, self._staging_available())
+            self.assertEqual(0, check.call_count)
+            back()
+            self._cycle()
+            self.assertIs(True, self._staging_available())
+            self.assertIs(True, self._safe_publish_available())
+            self.assertEqual(1, check.call_count)
+            self._cycles(3)
+            self.assertEqual(1, check.call_count)
+        self.assertEqual("available", self._own().safe_publish_status)
+        self.mock_lftp_manager.queue.assert_not_called()
+        self.assertEqual(record, self._record(PARTIAL))
+
+    def test_safe_move_status_recovers_by_itself_when_the_share_is_back_and_nothing_is_queued(self):
+        """D-75, D-55: with the whole downloads folder away at start, the status clears without a Queue."""
+        self._safe_move_status_recovers(self._unmount, self._remount)
+
+    def test_safe_move_status_recovers_by_itself_when_the_staging_folder_is_renamed_back_and_nothing_is_queued(self):
+        """D-75, D-55: with only the staging folder renamed away at start, the status clears without a Queue."""
+        def away():
+            os.rename(self._staging_root(), self._staging_root() + "-away")
+
+        def back():
+            os.rename(self._staging_root() + "-away", self._staging_root())
+        self._safe_move_status_recovers(away, back)
 
     # Delete staged copy as the way out
 

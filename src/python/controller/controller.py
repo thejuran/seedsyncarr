@@ -915,7 +915,10 @@ class Controller:
 
         # True only after a support check passed (D-50); written every cycle,
         # next to the scan status, because a failed move or a later re-check
-        # can change it.
+        # can change it. A check that was postponed while the staging folder
+        # was missing is repeated here once the folder is back, so the status
+        # clears without a Queue (D-75).
+        self.__publisher.recheck_postponed()
         self.__context.status.controller.safe_publish_available = self.__ownership.safe_publish_available
 
         # The D-55 pause: False while a transfer is recorded in staging and the
