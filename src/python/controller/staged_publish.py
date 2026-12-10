@@ -721,6 +721,11 @@ class StagedPublisher:
         # whether a Held label is removed (D-73).
         self._gone_path_holds: Set[str] = set()
         self._last_probe: Optional[float] = None
+        # A support check was postponed because the staging folder was missing
+        # (D-55) and no check has passed since, so the controller cycle owes it
+        # (D-75). In memory only and never saved: a restart starts with nothing
+        # owed. Used only on the controller thread.
+        self._probe_postponed = False
 
     # Support check (D-50)
 
@@ -731,7 +736,8 @@ class StagedPublisher:
         While a record is in phase transferring or publishing the check may
         only open the staging root (D-55); when the root is missing the check
         is postponed: the status is left as it was, the re-check interval is
-        not started, and the current availability is returned.
+        not started, and the current availability is returned. The postponed
+        check is remembered until a check passes (recheck_postponed, D-75).
         """
         downloads = self._ownership.downloads_dir()
         if not downloads:
@@ -746,10 +752,13 @@ class StagedPublisher:
         else:
             answer = probe_no_replace(downloads)
         if answer is None:
+            self._probe_postponed = True
             self.logger.debug("Safe-move check postponed while the staging folder is unavailable")
             return self._ownership.safe_publish_available
         self._last_probe = _monotonic()
         available = bool(answer)
+        if available:
+            self._probe_postponed = False
         self._ownership.set_safe_publish_available(available)
         return available
 
@@ -758,15 +767,33 @@ class StagedPublisher:
         True when safe publication is available.
 
         Otherwise the support check is run again, at most once every
-        _REPROBE_SECONDS; this is the only way availability comes back. A
-        check postponed under D-55 starts no interval, so the real check runs
-        as soon as the staging folder is back.
+        _REPROBE_SECONDS. Availability comes back on demand through this
+        method and, for a postponed check, through recheck_postponed from the
+        controller cycle. A check postponed under D-55 starts no interval, so
+        the real check runs as soon as the staging folder is back.
         """
         if self._ownership.safe_publish_available:
             return True
         if self._last_probe is not None and _monotonic() - self._last_probe < _REPROBE_SECONDS:
             return False
         return self.probe()
+
+    def recheck_postponed(self) -> None:
+        """
+        Repeat a postponed support check once the staging folder is back (D-75); called once per controller cycle.
+
+        No check runs while staging_unavailable() is True (D-55), and checks
+        keep the _REPROBE_SECONDS spacing of ensure_probed until one passes.
+        The owed check is kept in memory only, not across a restart.
+        """
+        if not self._probe_postponed:
+            return
+        if self._ownership.safe_publish_available:
+            self._probe_postponed = False
+            return
+        if self._ownership.staging_unavailable() is True:
+            return
+        self.ensure_probed()
 
     # Counters
 
