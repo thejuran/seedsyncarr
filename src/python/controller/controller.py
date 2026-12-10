@@ -402,10 +402,12 @@ class Controller:
         # Before any command: check that the downloads folder's filesystem
         # can move without replacing (only when the folder is there; safe
         # publication is never assumed, so without it the status stays
-        # unknown and the publisher's rate-limited re-check establishes it
-        # later), then resolve publications a crash interrupted and retire
-        # incomplete records from before transfer staging (with or without
-        # the downloads folder). Recovery saves its own changes.
+        # unknown, nothing is owed and nothing is scheduled, and a check can
+        # run on demand (a Queue, or a finished transfer ready to be moved)
+        # or at the next start if the folder is there then), then resolve
+        # publications a crash interrupted and retire incomplete records from
+        # before transfer staging (with or without the downloads folder).
+        # Recovery saves its own changes.
         recovered: List[str] = []
         try:
             downloads = self.__ownership.downloads_dir()
@@ -413,8 +415,10 @@ class Controller:
                 self.__publisher.probe()
             else:
                 self.logger.info(
-                    "The safe-move check of the downloads folder is postponed until the folder is available; "
-                    "new transfers wait for it")
+                    "The safe-move check of the downloads folder was not run because the folder is missing or "
+                    "is not a folder; new transfers do not start until a check passes. A check can run when a "
+                    "transfer is queued, when a finished transfer is ready to be moved, and at the next start "
+                    "if the folder is there then; no check is scheduled on a timer")
             recovered = self.__publisher.recover_at_startup()
         except Exception:
             self.logger.exception("Startup check of staged transfers failed")
