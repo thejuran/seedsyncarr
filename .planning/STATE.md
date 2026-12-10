@@ -3,14 +3,14 @@ gsd_state_version: 1.0
 milestone: v1.8.2
 milestone_name: Pruning and Webhook Trust
 status: executing
-stopped_at: "Phase 131.1 UAT 14 passed (CI at af1e5e96), UAT 15 issue (D-74/D-75); gap plans 131.1-50 and 131.1-51 planned and reviewed, ready for /bm:execute-phase 131.1 --gaps-only"
-last_updated: "2026-12-09T00:00:00.000Z"
-last_activity: 2026-12-08 -- Phase 131.1 UAT 14-15, gap plans 50-51 planned
+stopped_at: "Phase 131.1 gap plans 131.1-50 and 131.1-51 executed (D-74, D-75); code re-review 131.1-50 info only plus SA-01, owner ruled D-76 fix before the tag; next: /bm:plan-phase 131.1 --gaps for D-76"
+last_updated: "2026-12-10T04:30:00.000Z"
+last_activity: 2026-12-09 -- Phase 131.1 gap plans 50-51 executed; owner ruling D-76
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 72
-  completed_plans: 70
+  completed_plans: 72
   percent: 17
 ---
 
@@ -26,14 +26,15 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 131.1 (staging-based-transfer-ownership) — EXECUTING
-Plan: 50 of 51 (planned, not started)
+Plan: 51 of 51 (all executed; D-76 gap plan to be planned)
 Status: Executing Phase 131.1
-Last activity: 2026-12-08 -- Phase 131.1 gap plans 50-51 planned after UAT 15
+Last activity: 2026-12-09 -- Phase 131.1 gap plans 50-51 executed; owner ruling D-76
 
 ## Accumulated Context
 
 ### Roadmap Evolution
 
+- 2026-12-09: Phase 131.1 gap plans 131.1-50 (TDD: a postponed safe-move check is remembered in memory and re-run by the controller cycle once the staging folder is back, spaced by _REPROBE_SECONDS, never while staging_unavailable() holds; D-75) and 131.1-51 (mutations M122-M132 all caught; D-74 wording in CONFIGURATION.md, CHANGELOG and UI-SPEC contract 7; VALIDATION section; UAT items 19 and 20) executed. Post-merge gate: six staging modules 623 passed, whole-tree ruff clean; full local suite failures only in the load-sensitive test_app_process.py (also fails on the pre-plan commit; Linux PR CI is the authority). Code re-review 131.1-50-REVIEW.md: 0 critical, 0 warning, IN-01 (no test for owed check with downloads folder missing), SA-01 (start before the downloads share is mounted is not marked owed; same sticky notice as UAT 15; startup log line misleading). Owner ruling D-76: fix SA-01 before the 1.8.2 tag (131.1-CONTEXT.md). Phase re-verification deferred until the D-76 gap plan is executed.
 - 2026-12-08: Phase 131.1 UAT 14 passed: PR #160 CI run 47961478820 at af1e5e96 green on attempt 2 (attempt 1: one real-lftp timeout flake). UAT 15 on production pinned to PR CI image :470 (owner-approved one-off; sandbox retired; wud stopped; compose backup docker-compose.yml.bak-pre-131-1-uat15-20261207-204840): sizes/speeds and the still-reading question passed; the outage question skipped by the owner; the pause notice clears by itself but shows only in the bell menu, and a red safe-move notice stays after the staging folder returns until a Queue. Owner rulings D-74 (keep the bell, fix the docs) and D-75 (fix before the tag: the postponed safe-move check re-runs by itself). Gap plans 131.1-50 (TDD, R1-R7, C1-C2) and 131.1-51 (mutations M122-M132, docs, UAT items 19-20). Plan checker: round 1 three warnings, round 2 two warnings (text, fixed directly); Codex: round 1 LOW (three MEDIUM), round 2 no concerns. Production rolled back to 1.8.1 (scan OK), wud restarted. Nothing implemented.
 - 2026-12-07: Phase 131.1 owner rulings: UAT 17 (review WR-01 of 131.1-47-REVIEW.md) fix before the tag as D-72 (a gone-path staged_invalid hold clears when the seedbox lists the release again; D-69 mismatch holds never clear); UAT 18 (SA-01, unstable-inode storage label) accepted; D-73 the gone-path marker is in memory only (restart limitation accepted, no backlog). Gap plans 131.1-48 (TDD: narrow clear with snapshot refresh, marker set _gone_path_holds, tests W1-W9) and 131.1-49 (mutations M115-M121, suites, UAT 17 fix note). Plan checker: round 1 two blockers, round 2 one (M116 must-fail list; checker ran all mutations in scratch), round 3 one warning (YAML quoting, fixed); Codex: round 1 MEDIUM (one HIGH, same as checker), rounds 2-3 LOW. Roadmap line for 131.1 corrected: it had been marked complete in 37737f51 although the phase is open. Nothing implemented.
 - 2026-12-07: Phase 131.1 gap plans 131.1-42 (TDD: checked release with changed/linked staged copy and seedbox copy gone held as staged_invalid; SECURITY.md item 6, CONFIGURATION.md links sentence), 131.1-43 (TDD: Queue refused while the arr queue is still being read says 'Still checking Sonarr's queue', refusal kind completion_pending; a real outage keeps 'Sonarr unavailable'), 131.1-44 (status flag controller.staging_available and a page notice while new transfers are paused for a missing staging folder), 131.1-45 (row size/speed bindings at 3 significant digits; storage cards unchanged), 131.1-46 (dashboard Release dialog says the queue is still being read when every 428 is completion_pending) and 131.1-47 (mutations M93-M114, suites, UAT items 14-16: Linux PR CI at the new head, dashboard look, header version at the release step). Owner rulings during review: D-70 (dialog changes too), D-71 (3 significant digits). Plan checker: round 1 three blockers, round 2 two, round 3 three (verify-command defects only), confirmation round PASSED; Codex: round 1 MEDIUM (one HIGH), rounds 2-3 LOW, round 4 no concerns. Nothing implemented.
