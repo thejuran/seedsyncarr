@@ -330,7 +330,7 @@ Plans:
 
 **Wave 36** *(gap closure; blocked on Wave 35 completion)*
 
-- [ ] 131.1-51-PLAN.md — Gate for plan 131.1-50: mutation checks M122 to M129, the suites on the result, the validation record; the configuration notes, release notes and UI contract say the pause notice is in the Notifications menu (D-74); UAT items for the Linux PR CI run at the new head and a look at the red notice
+- [ ] 131.1-51-PLAN.md — Gate for plan 131.1-50: mutation checks M122 to M132, the suites on the result, the validation record; the configuration notes, release notes and UI contract say the pause notice is in the Notifications menu (D-74); UAT items for the Linux PR CI run at the new head and a look at the red notice
 
 ### Phase 132: Arr-Compatible Webhook Authentication
 
